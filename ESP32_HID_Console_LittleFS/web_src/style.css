@@ -69,10 +69,7 @@ button, input, select, textarea { font-family: inherit; }
 }
 .brand { display: flex; align-items: center; gap: 10px; margin-right: auto; }
 .brand-logo {
-  width: 34px; height: 34px; border-radius: 10px;
-  background: linear-gradient(135deg, #2563eb, #06b6d4);
-  color: #fff; font-weight: 800; font-size: 14px;
-  display: grid; place-items: center; letter-spacing: -0.5px;
+  width: 34px; height: 34px; border-radius: 10px; display: block; object-fit: cover;
 }
 .brand-title { font-weight: 700; font-size: 16px; line-height: 1.2; }
 .brand-meta { font-size: 11px; color: var(--muted); display: flex; gap: 6px; align-items: center; }

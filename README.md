@@ -18,7 +18,7 @@ SG-DUCK（V11）是一个基于 **ESP32-S3（推荐 16MB Flash + 8MB OPI PSRAM +
 - **三模统一控板（USB Serial / BLE 5.0 NUS / Wi-Fi HTTP）**：支持 1MB PSRAM 大包缓冲、6 档打字速度（最低 0ms 硬件极速）、中文 `\uXXXX` 转义、文件自动 gzip 转 Base64（PowerShell / Bash / TXT 一键还原）。
 - **虚拟触控板 & 实时键盘 & DuckyScript 宏库**：板载 LittleFS 持久化存储快捷宏，手机端可直连 BLE 5.0 当目标机无线触控板使用。
 - **物理按键盲操 & RGB 状态灯 & Web OTA**：`BOOT (GPIO0)` 短按切保活/退出透传、中按 1.5s 一键进透传、长按 5s 恢复出厂；支持局域网 Web OTA 无线升级与 LittleFS 在线文件管理。
-- **Flutter 移动控制台 App（`sg_duck_app/`）**：定制赛博极客鸭图标，内置 GitHub Actions 免费云端自动编译 Android APK。
+- **Flutter 移动控制台 App（`sg_duck_app/`）**：定制橡皮鸭图标，内置 GitHub Actions 免费云端自动编译 Android APK。
 
 ---
 

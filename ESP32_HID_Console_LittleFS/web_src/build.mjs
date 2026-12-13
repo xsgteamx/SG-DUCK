@@ -10,12 +10,14 @@ const style = fs.readFileSync(path.join(__dirname, "style.css"), "utf8");
 const codec = fs.readFileSync(path.join(__dirname, "codec.js"), "utf8");
 const transport = fs.readFileSync(path.join(__dirname, "transport.js"), "utf8");
 const app = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+const logo = "data:image/png;base64," + fs.readFileSync(path.join(__dirname, "logo.png")).toString("base64");
 
 const combinedJs = [codec, transport, app].join("\n\n");
 
 function buildTarget({ outPath, webVersion, targetMode }) {
   const html = template
     .replace("__STYLE__", () => style)
+    .replaceAll("__LOGO__", () => logo)
     .replace("__WEB_VERSION__", () => webVersion)
     .replace("__TARGET_MODE__", () => targetMode)
     .replace("__SCRIPT__", () => combinedJs);

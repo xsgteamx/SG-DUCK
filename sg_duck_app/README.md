@@ -79,7 +79,8 @@ App 与 V11 固件采用完全统一的双模 JSON 协议，无需修改固件�
 
 ```text
 sg_duck_app/
-├── assets/icon/sg_duck_icon.png          # 1024×1024 赛博极客鸭主图标
+├── assets/icon/sg_duck_icon.png          # 1024×1024 橡皮鸭主图标（母版）
+├── assets/icon/export_icons.py           # 从母版导出 Android mipmap 与 Web logo
 ├── android/                              # Android 原生配置（BLE 权限、明文 HTTP、全密度自适应图标）
 └── lib/
     ├── main.dart                         # 入口、赛博深色/浅色双主题与 5 页导航壳
