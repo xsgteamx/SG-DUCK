@@ -47,6 +47,7 @@ class BleTransport {
   bool get connected => _connected && _rxChar != null;
   int get mtu => _mtu;
   String get deviceName => _deviceName;
+  String get deviceId => _device?.remoteId.str ?? '';
 
   BleTransport({
     required this.onMessage,
@@ -151,13 +152,45 @@ class BleTransport {
     return list;
   }
 
-  Future<void> connect(BluetoothDevice device, {String? displayName}) async {
+  /// 启动时按上次保存的地址直连一次：不弹权限框、不自动开蓝牙，条件不满足直接抛错。
+  Future<void> reconnect(String remoteId, {String? displayName}) async {
+    if (Platform.isAndroid && !await Permission.bluetoothConnect.isGranted) {
+      throw StateError('未授予蓝牙连接权限');
+    }
+    final state = await FlutterBluePlus.adapterState
+        .where((s) => s != BluetoothAdapterState.unknown)
+        .first
+        .timeout(const Duration(seconds: 3));
+    if (state != BluetoothAdapterState.on) {
+      throw StateError('手机蓝牙未开启');
+    }
+    await connect(
+      BluetoothDevice.fromId(remoteId),
+      displayName: displayName,
+      timeout: const Duration(seconds: 8),
+    );
+  }
+
+  Future<void> connect(
+    BluetoothDevice device, {
+    String? displayName,
+    Duration timeout = const Duration(seconds: 15),
+  }) async {
     await disconnect(silent: true);
     _device = device;
     _deviceName = displayName ?? (device.platformName.isNotEmpty ? device.platformName : 'SG_Duck');
     onLog('正在连接 BLE 5.0: $_deviceName ...');
+    try {
+      await _connectAndSetup(device, timeout);
+    } catch (_) {
+      // 只清理本次尝试；若期间用户已连上别的设备则不动它
+      if (_device == device) await disconnect(silent: true);
+      rethrow;
+    }
+  }
 
-    await device.connect(timeout: const Duration(seconds: 15), autoConnect: false);
+  Future<void> _connectAndSetup(BluetoothDevice device, Duration timeout) async {
+    await device.connect(timeout: timeout, autoConnect: false);
 
     _connSub = device.connectionState.listen((state) {
       if (state == BluetoothConnectionState.disconnected && _connected) {
@@ -190,7 +223,6 @@ class BleTransport {
     }
 
     if (foundRx == null || foundTx == null) {
-      await disconnect(silent: true);
       throw StateError('未发现 SG-DUCK NUS GATT 服务，请确认设备为 V10+ 固件');
     }
 

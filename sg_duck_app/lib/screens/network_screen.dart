@@ -136,7 +136,9 @@ class _NetworkScreenState extends State<NetworkScreen> {
                         borderRadius: BorderRadius.circular(8),
                       ),
                       child: Text(
-                        c.isBleConnected ? '已连 MTU ${c.bleTx.mtu}' : '未连接',
+                        c.isBleConnected
+                            ? '已连 MTU ${c.bleTx.mtu}'
+                            : (c.isRestoring && c.mode == ControlMode.ble ? '恢复中...' : '未连接'),
                         style: TextStyle(
                           fontSize: 11,
                           fontWeight: FontWeight.w700,
@@ -156,7 +158,7 @@ class _NetworkScreenState extends State<NetworkScreen> {
                   children: [
                     Expanded(
                       child: FilledButton.icon(
-                        onPressed: c.isScanningBle
+                        onPressed: c.isScanningBle || c.isRestoring
                             ? null
                             : () async {
                                 try {

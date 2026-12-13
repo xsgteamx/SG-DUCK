@@ -64,6 +64,11 @@ class SgController extends ChangeNotifier {
   bool isScanningBle = false;
   List<BleScanEntry> bleScanList = [];
 
+  // 启动时自动恢复上次连接
+  bool isRestoring = false;
+  String lastBleId = '';
+  String lastBleName = '';
+
   late final BleTransport bleTx;
   late final WifiTransport wifiTx;
   SharedPreferences? _prefs;
@@ -107,10 +112,35 @@ class SgController extends ChangeNotifier {
     b64AutoGzip = _prefs?.getBool('b64AutoGzip') ?? true;
     padSensitivity = _prefs?.getDouble('padSensitivity') ?? 1.8;
     hapticEnabled = _prefs?.getBool('hapticEnabled') ?? true;
+    lastBleId = _prefs?.getString('lastBleId') ?? '';
+    lastBleName = _prefs?.getString('lastBleName') ?? '';
 
     typingConfig.applyPreset(SpeedPreset.byKey(speedPresetKey));
     addLog('SG-DUCK 移动端控制台已就绪 (V11 兼容版)');
     notifyListeners();
+    unawaited(_restoreLastConnection());
+  }
+
+  /// 按上次的通道尝试连接一次；失败就停在待连接状态，不重试。
+  Future<void> _restoreLastConnection() async {
+    final useBle = mode == ControlMode.ble;
+    if (useBle ? lastBleId.isEmpty : !wifiTx.hasEndpoint) return;
+    isRestoring = true;
+    notifyListeners();
+    try {
+      if (useBle) {
+        addLog('尝试恢复上次 BLE 连接: ${lastBleName.isEmpty ? lastBleId : lastBleName}');
+        await bleTx.reconnect(lastBleId, displayName: lastBleName.isEmpty ? null : lastBleName);
+      } else {
+        addLog('尝试恢复上次 Wi-Fi 连接: $wifiIp');
+        await testWifiConnection();
+      }
+    } catch (e) {
+      addLog('自动恢复连接失败，请手动连接: $e');
+    } finally {
+      isRestoring = false;
+      notifyListeners();
+    }
   }
 
   Future<void> _savePrefs() async {
@@ -129,6 +159,8 @@ class SgController extends ChangeNotifier {
     await p.setBool('b64AutoGzip', b64AutoGzip);
     await p.setDouble('padSensitivity', padSensitivity);
     await p.setBool('hapticEnabled', hapticEnabled);
+    await p.setString('lastBleId', lastBleId);
+    await p.setString('lastBleName', lastBleName);
   }
 
   void addLog(String msg) {
@@ -196,6 +228,8 @@ class SgController extends ChangeNotifier {
   void _onBleStateChanged(bool connected) {
     if (connected) {
       mode = ControlMode.ble;
+      lastBleId = bleTx.deviceId;
+      lastBleName = bleTx.deviceName;
       _savePrefs();
       queryStatus().catchError((_) => <String, dynamic>{});
       loadMacros().catchError((_) {});
@@ -236,6 +270,10 @@ class SgController extends ChangeNotifier {
   }
 
   Future<void> disconnectBle() async {
+    // 手动断开 = 不希望下次自动连回去
+    lastBleId = '';
+    lastBleName = '';
+    _savePrefs();
     await bleTx.disconnect();
     notifyListeners();
   }

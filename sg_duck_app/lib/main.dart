@@ -173,7 +173,9 @@ class _MainShellState extends State<MainShell> {
     final statusColor = c.isDeviceBusy
         ? const Color(0xFFA855F7)
         : (connected ? const Color(0xFF10B981) : const Color(0xFFF59E0B));
-    final modeText = c.mode == ControlMode.ble
+    final modeText = c.isRestoring
+        ? '恢复连接中'
+        : c.mode == ControlMode.ble
         ? (c.isBleConnected ? 'BLE 在线' : 'BLE 未连')
         : (c.wifiReachable ? 'Wi-Fi 在线' : (c.wifiIp.isEmpty ? '未填 IP' : 'Wi-Fi 待测'));
 
