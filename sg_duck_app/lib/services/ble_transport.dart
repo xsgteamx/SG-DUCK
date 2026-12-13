@@ -36,7 +36,6 @@ class BleTransport {
 
   BluetoothDevice? _device;
   BluetoothCharacteristic? _rxChar;
-  BluetoothCharacteristic? _txChar;
   StreamSubscription<List<int>>? _notifySub;
   StreamSubscription<BluetoothConnectionState>? _connSub;
   Future<void> _writeChain = Future<void>.value();
@@ -196,7 +195,6 @@ class BleTransport {
     }
 
     _rxChar = foundRx;
-    _txChar = foundTx;
     _framer.reset();
 
     await foundTx.setNotifyValue(true);
@@ -230,7 +228,6 @@ class BleTransport {
     _connSub?.cancel();
     _connSub = null;
     _rxChar = null;
-    _txChar = null;
     _device = null;
     _framer.reset();
     if (notifyUi) onStateChange(false);
