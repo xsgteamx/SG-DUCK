@@ -56,11 +56,27 @@ jobs:
       - name: Install Flutter dependencies
         run: flutter pub get
 
+      - name: Set up fixed release signing key
+        env:
+          SG_KEYSTORE_BASE64: ${{ secrets.SG_KEYSTORE_BASE64 }}
+          SG_KEYSTORE_PASSWORD: ${{ secrets.SG_KEYSTORE_PASSWORD }}
+          SG_KEY_ALIAS: ${{ secrets.SG_KEY_ALIAS }}
+          SG_KEY_PASSWORD: ${{ secrets.SG_KEY_PASSWORD }}
+        run: |
+          # 没有固定密钥就拒绝构建：否则每次都是随机 debug 签名，手机上无法覆盖升级
+          if [ -z "$SG_KEYSTORE_BASE64" ]; then
+            echo "::error::Missing secret SG_KEYSTORE_BASE64 (Settings -> Secrets and variables -> Actions)"
+            exit 1
+          fi
+          echo "$SG_KEYSTORE_BASE64" | base64 -d > android/app/release.jks
+          printf 'storeFile=release.jks\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
+            "$SG_KEYSTORE_PASSWORD" "$SG_KEY_ALIAS" "$SG_KEY_PASSWORD" > android/key.properties
+
       - name: Static analysis check
         run: flutter analyze --no-fatal-infos
 
       - name: Build Release APK
-        run: flutter build apk --release
+        run: flutter build apk --release --build-number=${{ github.run_number }}
 
       - name: Prepare direct Release APK
         run: |

@@ -13,3 +13,7 @@ android/app/release/
 android/gradlew
 android/gradlew.bat
 android/gradle/wrapper/gradle-wrapper.jar
+# Release signing (written by CI from GitHub Secrets; never commit)
+android/key.properties
+*.jks
+*.keystore
