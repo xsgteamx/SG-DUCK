@@ -5,6 +5,7 @@ on:
     branches: [ main, master ]
     paths:
       - 'sg_duck_app/**'
+      - '!sg_duck_app/**/*.md'
       - '.github/workflows/build-apk.yml'
   workflow_dispatch:
 
