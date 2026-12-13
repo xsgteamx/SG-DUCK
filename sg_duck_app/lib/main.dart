@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'models/sg_models.dart';
+import 'services/external_links.dart';
 import 'services/sg_controller.dart';
 import 'screens/workspace_screen.dart';
 import 'screens/live_screen.dart';
@@ -247,6 +248,11 @@ class _MainShellState extends State<MainShell> {
                 label: const Text('急停', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
               ),
             ),
+          IconButton(
+            tooltip: 'GitHub 仓库 (xsgteamx/SG-DUCK)',
+            onPressed: () => SgLinks.openUrl(context, SgLinks.repoUrl),
+            icon: const Icon(Icons.code_rounded, size: 20),
+          ),
           IconButton(
             tooltip: '切换深浅主题',
             onPressed: c.toggleTheme,

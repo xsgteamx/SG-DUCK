@@ -2,6 +2,7 @@ import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import '../models/sg_models.dart';
+import '../services/external_links.dart';
 import '../services/sg_controller.dart';
 
 class DeviceScreen extends StatefulWidget {
@@ -442,10 +443,53 @@ class _DeviceScreenState extends State<DeviceScreen> {
                     ),
                   ),
                 ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 10),
+
+        // 开源项目与 GitHub 链接卡
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text('关于 SG-DUCK 开源项目', style: TextStyle(fontWeight: FontWeight.w800)),
+                const SizedBox(height: 6),
+                InkWell(
+                  onTap: () => SgLinks.openUrl(context, SgLinks.repoUrl),
+                  child: Text(
+                    SgLinks.repoUrl,
+                    style: TextStyle(
+                      fontSize: 13,
+                      color: cs.primary,
+                      decoration: TextDecoration.underline,
+                    ),
+                  ),
+                ),
                 const SizedBox(height: 10),
-                Text(
-                  '开源项目: https://github.com/xsgteamx/SG-DUCK',
-                  style: TextStyle(fontSize: 11, color: cs.onSurface.withValues(alpha: 0.55)),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    FilledButton.tonalIcon(
+                      onPressed: () => SgLinks.openUrl(context, SgLinks.repoUrl),
+                      icon: const Icon(Icons.open_in_new, size: 16),
+                      label: const Text('打开 GitHub 仓库'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: () => SgLinks.openUrl(context, SgLinks.releasesUrl),
+                      icon: const Icon(Icons.download_rounded, size: 16),
+                      label: const Text('Releases 下载新版 APK'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: () => SgLinks.copyUrl(context, SgLinks.repoUrl),
+                      icon: const Icon(Icons.copy, size: 16),
+                      label: const Text('复制地址'),
+                    ),
+                  ],
                 ),
               ],
             ),

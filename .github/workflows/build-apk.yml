@@ -8,6 +8,14 @@ on:
       - '!sg_duck_app/**/*.md'
       - '.github/workflows/build-apk.yml'
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release 标签名（默认 app-latest，直接覆盖更新最新包）'
+        required: false
+        default: 'app-latest'
+
+permissions:
+  contents: write
 
 defaults:
   run:
@@ -54,14 +62,47 @@ jobs:
       - name: Build Release APK
         run: flutter build apk --release
 
-      - name: Prepare named APK artifact
+      - name: Prepare direct Release APK
         run: |
           mkdir -p dist
-          cp build/app/outputs/flutter-apk/app-release.apk dist/SG-DUCK-v1.0.0-release.apk
+          TAG="${{ github.event.inputs.release_tag || 'app-latest' }}"
+          if [ "${TAG}" = "app-latest" ]; then
+            APK_NAME="SG-DUCK-latest.apk"
+            TITLE="SG-DUCK Android APK (Latest)"
+          else
+            APK_NAME="SG-DUCK-${TAG}.apk"
+            TITLE="SG-DUCK ${TAG}"
+          fi
+          cp build/app/outputs/flutter-apk/app-release.apk "dist/${APK_NAME}"
+          echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
+          echo "APK_NAME=${APK_NAME}" >> "$GITHUB_ENV"
+          echo "RELEASE_TITLE=${TITLE}" >> "$GITHUB_ENV"
 
-      - name: Upload SG-DUCK APK Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: SG-DUCK-Android-APK
-          path: sg_duck_app/dist/SG-DUCK-v1.0.0-release.apk
-          retention-days: 30
+      - name: Publish direct APK to GitHub Release (no zip)
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          APK_PATH="sg_duck_app/dist/${APK_NAME}"
+          SHORT_SHA="${GITHUB_SHA::7}"
+          NOTES_FILE="/tmp/release_notes.md"
+          printf '%s\n' \
+            "🚀 **SG-DUCK V11 Android 移动控制台**（Commit \`${SHORT_SHA}\`）" \
+            "" \
+            "直接点击下方 **\`${APK_NAME}\`** 即可下载安装，**无需解压 zip**！" \
+            "" \
+            "- 📦 项目主页：https://github.com/xsgteamx/SG-DUCK" \
+            "- 🌐 在线网页控制台：https://xsgteamx.github.io/SG-DUCK/" \
+            "- 🔐 首次连接请在「连接」页填写固件 \`secrets.h\` 中配置的 \`WEB_PASSWORD\`" > "${NOTES_FILE}"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f "${RELEASE_TAG}"
+          git push -f origin "${RELEASE_TAG}"
+
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" "${APK_PATH}" --clobber
+            gh release edit "${RELEASE_TAG}" --title "${RELEASE_TITLE}" --notes-file "${NOTES_FILE}" --latest
+          else
+            gh release create "${RELEASE_TAG}" "${APK_PATH}" --title "${RELEASE_TITLE}" --notes-file "${NOTES_FILE}" --latest
+          fi

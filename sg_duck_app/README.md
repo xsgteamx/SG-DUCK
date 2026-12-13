@@ -12,7 +12,7 @@
 ![Firmware](https://img.shields.io/badge/Firmware-V11%20Compatible-2563EB)
 ![License](https://img.shields.io/badge/License-MIT-slate)
 
-[返回主仓库说明](../README.md) · [在线网页控制台](https://xsgteamx.github.io/SG-DUCK/) · [下载云端构建 APK](https://github.com/xsgteamx/SG-DUCK/actions/workflows/build-apk.yml)
+[返回主仓库说明](../README.md) · [在线网页控制台](https://xsgteamx.github.io/SG-DUCK/) · [直接下载最新 APK (Releases)](https://github.com/xsgteamx/SG-DUCK/releases)
 
 </div>
 
@@ -26,14 +26,12 @@
 
 ---
 
-## 📦 下载与安装 Android APK（无需本地环境）
+## 📦 直接下载与安装 Android APK（无需解压 zip）
 
-本仓库已内置 GitHub Actions 云端自动构建流水线（[`.github/workflows/build-apk.yml`](../.github/workflows/build-apk.yml)），完全免费自动打包：
+本仓库已配置 GitHub Actions 自动发版流水线（[`.github/workflows/build-apk.yml`](../.github/workflows/build-apk.yml)），构建完成后**直接把裸 `.apk` 发布到 GitHub Releases**：
 
-1. 打开仓库的 **[Actions → Build SG-DUCK Android APK](https://github.com/xsgteamx/SG-DUCK/actions/workflows/build-apk.yml)** 页面。
-2. 点击最新一条绿色通过（✓）的构建记录，进入左侧 **Summary（摘要）** 页（注意不是具体的 `build-apk` 日志页）。
-3. 滚动到页面最底部的 **Artifacts** 区域，点击下载 **`SG-DUCK-Android-APK`**。
-4. 解压下载的 `.zip` 文件，得到 **`SG-DUCK-v1.0.0-release.apk`**，传到安卓手机直接安装即可（首次安装请允许“安装未知来源应用”）。
+1. 打开 **[GitHub Releases 页面](https://github.com/xsgteamx/SG-DUCK/releases)**（或直接点直链：[`SG-DUCK-latest.apk`](https://github.com/xsgteamx/SG-DUCK/releases/download/app-latest/SG-DUCK-latest.apk)）。
+2. 在手机浏览器直接下载 `.apk` 安装即可，**完全不用下载和解压 `.zip`**（首次安装请允许“安装未知来源应用”）。
 
 > **权限说明**：Android 12+ 扫描蓝牙时请授予「附近设备」权限；Android 11 及以下按系统要求需开启定位权限以扫描 BLE 广播。
 

@@ -92,9 +92,9 @@ python ESP32_HID_Console_LittleFS/tools/sg_serial_bridge.py tunnel \
 ssh -p 2222 user@127.0.0.1
 ```
 
-### 4. 获取 Android APK（零本机环境，云端免费自动打包）
-- 每当 `sg_duck_app/**` 发生更新，或在仓库顶部 **Actions → Build SG-DUCK Android APK** 手动点击 **Run workflow**，GitHub Actions 会自动编译 Release APK。
-- 构建完成后在底部 **Artifacts** 下载 `SG-DUCK-Android-APK` 解压即可安装到手机；在 App「连接」页填写你在 `secrets.h` 中设置的 `WEB_PASSWORD` 即可经 BLE 5.0 或 Wi-Fi 控制开发板。
+### 4. 获取 Android APK（直接下载 `.apk`，无需解压）
+- 每次更新 `sg_duck_app/**` 或手动运行 **Actions → Build SG-DUCK Android APK**，GitHub Actions 会自动编译并**直接发布裸 `.apk` 到 GitHub Releases**。
+- 打开 **[Releases 页面](https://github.com/xsgteamx/SG-DUCK/releases)** 或直接下载最新包：[`SG-DUCK-latest.apk`](https://github.com/xsgteamx/SG-DUCK/releases/download/app-latest/SG-DUCK-latest.apk)，在手机上安装即可（无需解压 zip）。
 
 ---
 

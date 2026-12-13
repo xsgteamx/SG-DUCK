@@ -38,6 +38,7 @@
       <div class="topbar-actions">
         <button class="btn btn-primary btn-sm" id="topConnectBtn" onclick="quickConnectAction()">连接</button>
         <button class="btn btn-danger btn-sm" id="topStopBtn" onclick="stopTyping()" disabled title="快捷键 Esc">紧急停止</button>
+        <a class="btn btn-ghost btn-sm" href="https://github.com/xsgteamx/SG-DUCK" target="_blank" rel="noopener" title="打开 GitHub 开源仓库">GitHub</a>
         <button class="btn btn-ghost btn-sm" id="themeBtn" onclick="toggleTheme()" title="切换浅色/深色主题">主题</button>
         <a class="btn btn-ghost btn-sm hidden" id="logoutBtn" href="/logout">退出</a>
       </div>
@@ -555,6 +556,13 @@
       </div>
     </section>
   </main>
+
+  <footer style="max-width:1200px;margin:8px auto 26px;padding:0 16px;text-align:center;font-size:12px;opacity:.72">
+    SG-DUCK 开源项目：
+    <a href="https://github.com/xsgteamx/SG-DUCK" target="_blank" rel="noopener" style="color:inherit;text-decoration:underline">https://github.com/xsgteamx/SG-DUCK</a>
+    ·
+    <a href="https://github.com/xsgteamx/SG-DUCK/releases" target="_blank" rel="noopener" style="color:inherit;text-decoration:underline">Android APK 下载 (Releases)</a>
+  </footer>
 
   <script>
     const WEB_VERSION = "__WEB_VERSION__";
