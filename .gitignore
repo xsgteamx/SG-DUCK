@@ -1,19 +1,44 @@
-# Local config
-src/secrets.h
+# ===================== Local Secrets (NEVER commit) =====================
 secrets.h
+**/secrets.h
 .env
-.env.local
+.env.*
 *.local
+*.key
+*.pem
+*.jks
+*.keystore
 
-# Arduino / PlatformIO build output
+# ===================== Firmware & Flash Dumps =====================
+backups/
+**/backups/
+*.bin
+*.elf
+*.map
+*.tmp
+*.bak
 build/
 dist/
 .pio/
 
-# IDE
+# ===================== Flutter & Android Build Outputs =====================
+sg_duck_app/.dart_tool/
+sg_duck_app/.packages
+sg_duck_app/.pub/
+sg_duck_app/build/
+sg_duck_app/dist/
+sg_duck_app/android/local.properties
+sg_duck_app/android/.gradle/
+sg_duck_app/android/app/debug/
+sg_duck_app/android/app/profile/
+sg_duck_app/android/app/release/
+sg_duck_app/android/gradlew
+sg_duck_app/android/gradlew.bat
+sg_duck_app/android/gradle/wrapper/gradle-wrapper.jar
+
+# ===================== IDE & OS =====================
 .vscode/
 .idea/
-
-# OS
+*.iml
 .DS_Store
 Thumbs.db

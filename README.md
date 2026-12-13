@@ -1,170 +1,103 @@
-# 🦆 ESP-DUCK
+# 🦆 SG-DUCK
 
-ESP32-S3 USB HID keyboard sender with Web Console.
+**ESP32-S3 All-in-One Wireless HID Console, Zero-NIC Dual-Serial Bridge & Mobile App**
 
-ESP-DUCK 是一个基于 ESP32 / ESP32-S3 的 USB HID 控制项目，可通过 Web Console 控制开发板向目标电脑发送键盘输入、命令文本或脚本内容。
+SG-DUCK（V11）是一个基于 **ESP32-S3（推荐 16MB Flash + 8MB OPI PSRAM + 双 Type-C）** 的多合一开源硬件工具套件，集成了 **USB 串口 / BLE 5.0 / Wi-Fi 三模无线键鼠控制**、**零新增网卡双机高速串口隧道**、**板载 DuckyScript 宏库**、**Web OTA** 以及配套的 **Flutter 移动控制台 App**。
 
-适用于个人开发、内网调试、自动化输入和受限环境下的文本传送测试。
+- 🌐 **在线控制台（GitHub Pages）**：https://xsgteamx.github.io/SG-DUCK/
+- 📦 **开源仓库**：https://github.com/xsgteamx/SG-DUCK
 
-## ✨ Features
+---
 
-* ⌨️ USB HID 虚拟键盘输入
-* 🌐 Web Console 控制发送内容
-* 📦 设备内置 WebUI，适合无外部网络环境使用
-* 🔌 支持 USB Serial / Wi-Fi 两种控制方式
-* 🧾 支持普通文本、命令、脚本片段发送
-* ⚙️ 支持发送延迟、分块、行延迟、倒计时等参数
-* 🧊 支持保活动作，例如鼠标移动、点击、F5、点击 + F5
-* 📶 支持 Wi-Fi 扫描、保存、清空配置
-* 🀄 支持中文内容预处理，例如跳过中文或拼音转写后发送
-* 💾 支持 LittleFS / SPIFFS 存放设备内置页面
-* 🔐 使用 `secrets.h` 管理本地密码和 Token，避免敏感信息进入仓库
+## ✨ 核心特性（V11）
 
-## 📁 Project Structure
+- **三合一原生 USB OTG 复合设备**：同时枚举为 `USB CDC (/dev/ttyACM0) + HID 键盘 + HID 鼠标`，**目标机零新增虚拟网卡**。
+- **V11 零网卡双串口透传（CH343 ↔ 原生 USB CDC）**：
+  - 最高支持 `2,000,000 bps`（推荐 `921600 bps`），透传期间 BLE 5.0 / Wi-Fi 带外监控与启停依然在线。
+  - 配套纯 Python 桥接工具 [`sg_serial_bridge.py`](ESP32_HID_Console_LittleFS/tools/sg_serial_bridge.py)（COBS + CRC32 + 滑动窗口重传），支持 **免网卡多路并发 TCP 隧道（SSH / SCP / SFTP / VS Code Remote）** 与 **免 SSH 双向文件直传（SHA-256 校验）**。
+- **三模统一控板（USB Serial / BLE 5.0 NUS / Wi-Fi HTTP）**：支持 1MB PSRAM 大包缓冲、6 档打字速度（最低 0ms 硬件极速）、中文 `\uXXXX` 转义、文件自动 gzip 转 Base64（PowerShell / Bash / TXT 一键还原）。
+- **虚拟触控板 & 实时键盘 & DuckyScript 宏库**：板载 LittleFS 持久化存储快捷宏，手机端可直连 BLE 5.0 当目标机无线触控板使用。
+- **物理按键盲操 & RGB 状态灯 & Web OTA**：`BOOT (GPIO0)` 短按切保活/退出透传、中按 1.5s 一键进透传、长按 5s 恢复出厂；支持局域网 Web OTA 无线升级与 LittleFS 在线文件管理。
+- **Flutter 移动控制台 App（`sg_duck_app/`）**：定制赛博极客鸭图标，内置 GitHub Actions 免费云端自动编译 Android APK。
 
-    .
-    ├── README.md
-    ├── LICENSE
-    ├── .gitignore
-    ├── index.html
-    ├── src/
-    │   ├── main.ino
-    │   └── secrets.example.h
-    └── data/
-        └── index.html
+---
 
-本地开发时，需要额外创建但不要提交：
+## 📁 Monorepo 目录结构
 
-    src/secrets.h
+```text
+SG-DUCK/
+├── index.html                                  # 外部 Web 控制台（供 GitHub Pages 部署）
+├── .github/workflows/build-apk.yml             # GitHub Actions 云端自动打包 Android APK
+├── ESP32_HID_Console_LittleFS/                 # V11 ESP32-S3 固件 + 内置网页 + 串口桥工具
+│   ├── ESP32_HID_Console_LittleFS.ino          # 主固件源码
+│   ├── secrets.example.h                       # 密码/热点/设备名配置模板（不含真实密钥）
+│   ├── partitions.csv                          # 16MB Flash 分区表（双 6.25MB OTA + LittleFS）
+│   ├── data/index.html                         # 烧录进 LittleFS 的设备内置网页
+│   ├── web_src/                                # 网页前端源码与构建脚本（build.mjs）
+│   └── tools/sg_serial_bridge.py               # V11 零网卡双机 TCP 隧道与文件传输工具
+└── sg_duck_app/                                # Flutter 移动端控制台（Android APK / iOS 通用架构）
+```
 
-## 🔐 Local Secrets
+---
 
-仓库只提交 `src/secrets.example.h`，真实密码写在本地的 `src/secrets.h`。
+## 🔐 本地密码配置（重要）
 
-复制示例文件：
+仓库**严禁提交真实密码与密钥**，仅提供模板文件 [`ESP32_HID_Console_LittleFS/secrets.example.h`](ESP32_HID_Console_LittleFS/secrets.example.h)。
 
-    cp src/secrets.example.h src/secrets.h
+首次编译固件前，请先复制模板创建本地配置（`secrets.h` 已加入 `.gitignore`，不会被提交）：
 
-然后修改 `src/secrets.h`：
+```bash
+cp ESP32_HID_Console_LittleFS/secrets.example.h ESP32_HID_Console_LittleFS/secrets.h
+```
 
-    const char* WEB_PASSWORD = "CHANGE_ME_WEB_PASSWORD";
-    const char* SETUP_AP_SSID = "SG_Duck";
-    const char* SETUP_AP_PASS = "CHANGE_ME_12345678";
-    const char* DEVICE_NAME = "SG_Duck";
+编辑 `secrets.h`，将 `WEB_PASSWORD` 和 `SETUP_AP_PASS` 修改为你自己的密码：
 
-说明：
+```cpp
+const char* WEB_PASSWORD  = "YOUR_STRONG_PASSWORD"; // Web 登录、/api/message、BLE 与 OTA 鉴权 Token
+const char* SETUP_AP_SSID = "SG_Duck";              // 配网热点名称
+const char* SETUP_AP_PASS = "YOUR_AP_PASSWORD_8+";  // 配网热点密码（至少 8 位）
+const char* DEVICE_NAME   = "SG_Duck";              // 设备名称 & BLE 广播名
+```
 
-* `WEB_PASSWORD`：设备 Web 登录密码，同时也是 `/api/message` Token
-* `SETUP_AP_SSID`：开发板配置热点名称
-* `SETUP_AP_PASS`：开发板配置热点密码，至少 8 位
-* `DEVICE_NAME`：设备显示名称
+---
 
-`src/secrets.h` 已加入 `.gitignore`，不要提交到公开仓库。
+## 🚀 快速上手
 
-如果真实密码或 Token 曾经提交到公开仓库，请直接更换。
+### 1. 烧录 ESP32-S3 固件（Arduino IDE）
+- 依赖库：`ArduinoJson`（v7）、`NimBLE-Arduino`（v2）。
+- 推荐板卡配置（ESP32-S3 N16R8）：
+  - `USB Mode`: `USB-OTG (TinyUSB)`
+  - **`USB CDC On Boot`: `Disabled`**（重要：保证 `Serial` 指向 CH343，`USBSerial` 指向原生 USB OTG）
+  - `PSRAM`: `OPI PSRAM`
+  - `Flash Size`: `16MB`，分区表使用目录内的 `partitions.csv`
+- 编译上传 `ESP32_HID_Console_LittleFS/ESP32_HID_Console_LittleFS.ino`，并使用 LittleFS 插件上传 `ESP32_HID_Console_LittleFS/data/` 目录。
 
-## 🚀 Usage
+### 2. 重新构建 Web 控制台（可选）
+修改 `ESP32_HID_Console_LittleFS/web_src/` 后，运行即可同步生成内置页与根目录 GitHub Pages 页：
+```bash
+node ESP32_HID_Console_LittleFS/web_src/build.mjs
+```
 
-### 1. Prepare
+### 3. 使用 V11 零网卡双机串口隧道
+```bash
+# 目标机（Linux /dev/ttyACM0）放行本地 SSH
+python3 ESP32_HID_Console_LittleFS/tools/sg_serial_bridge.py tunnel \
+  --port /dev/ttyACM0 --allow ssh=127.0.0.1:22
 
-推荐使用：
+# 控制机（Windows COMx）自动进出透传并映射本地 2222 端口
+python ESP32_HID_Console_LittleFS/tools/sg_serial_bridge.py tunnel \
+  --port COM3 --auto-bridge --listen 127.0.0.1:2222=ssh
 
-* Arduino IDE
-* PlatformIO，使用 Arduino framework
+# 连接目标机 SSH（零新增网卡）
+ssh -p 2222 user@127.0.0.1
+```
 
-请确认已经安装：
+### 4. 获取 Android APK（零本机环境，云端免费自动打包）
+- 每当 `sg_duck_app/**` 发生更新，或在仓库顶部 **Actions → Build SG-DUCK Android APK** 手动点击 **Run workflow**，GitHub Actions 会自动编译 Release APK。
+- 构建完成后在底部 **Artifacts** 下载 `SG-DUCK-Android-APK` 解压即可安装到手机；在 App「连接」页填写你在 `secrets.h` 中设置的 `WEB_PASSWORD` 即可经 BLE 5.0 或 Wi-Fi 控制开发板。
 
-* ESP32 / ESP32-S3 开发板支持
-* ArduinoJson
-* LittleFS / SPIFFS 上传工具
+---
 
-说明：这是 `.ino` 项目，不是原生 ESP-IDF 工程。直接用 ESP-IDF 编译并不合适，除非你自行改成 ESP-IDF + Arduino component 结构。
+## 📄 License & Disclaimer
 
-### 2. Configure Secrets
-
-首次使用前先创建本地密钥文件：
-
-    cp src/secrets.example.h src/secrets.h
-
-然后打开 `src/secrets.h` 修改密码、热点名称和设备名。
-
-### 3. Build & Upload
-
-PlatformIO 示例：
-
-    pio run
-    pio run --target upload
-
-上传 WebUI 文件：
-
-    pio run --target uploadfs
-
-Arduino IDE 用户可打开 `src/main.ino` 编译上传。上传 `data/` 目录时，请使用 LittleFS / SPIFFS 上传插件。
-
-### 4. Open Web Console
-
-开发板启动后，通过串口日志查看访问地址。
-
-打开设备 WebUI 后，即可发送文本、命令或脚本片段。
-
-### 5. Online Console
-
-根目录 `index.html` 是外部控制台页面，可部署到 GitHub Pages / Vercel。
-
-注意：公网 HTTPS 页面访问局域网 HTTP 设备时，可能受到浏览器 mixed content、CORS 或 Private Network Access 限制。遇到拦截时，建议直接使用设备内置 WebUI。
-
-## 📝 Notes
-
-### 🧊 Browser freezes after connection
-
-如果刚连接开发板后浏览器明显卡顿，优先检查：
-
-* Web 页面是否重复注册 reader / listener / timer
-* 串口读取循环是否没有正确释放
-* 日志是否持续追加到 DOM
-* 设备端是否在高速输出日志
-* 页面是否缺少日志数量限制或输出限流
-
-建议先用最简连接页面测试，只保留连接、断开和少量日志输出。
-
-### 🀄 Chinese input
-
-USB HID 键盘输入不适合直接发送中文。
-
-推荐方案：
-
-* 中文转拼音
-* 中文转英文
-* Base64 后再传输
-* 在目标环境内再还原内容
-
-如果设备内置页要使用“中文转拼音”，需要将 `pinyin-pro.js` 放入 LittleFS / SPIFFS 根目录，或改为在线 CDN 版本。
-
-## 🧭 Roadmap
-
-* [x] USB HID 虚拟键盘输入
-* [x] 设备内置 WebUI
-* [x] USB Serial 控制
-* [x] Wi-Fi 局域网控制
-* [x] 文本暂存
-* [x] 发送速度档位
-* [x] Base64 纯输出模式
-* [x] Wi-Fi 扫描与配置
-* [x] 保活模式
-* [x] 本地 secrets 配置
-* [ ] 优化 Web 串口连接稳定性
-* [ ] 增加日志输出限流
-* [ ] 增加断开连接后的资源释放
-* [ ] 支持上电恢复默认配置
-* [ ] 支持物理按键快捷操作
-* [ ] 支持配置导入和导出
-
-## 📄 License
-
-MIT License.
-
-## ⚠️ Disclaimer
-
-本项目仅用于个人学习、自动化输入测试、内网调试和合法授权环境。
-
-请勿用于未授权设备、未授权系统或任何违反法律法规的场景。
+MIT License. 本项目仅用于个人学习、内网开发调试、自动化效率与合法授权环境，请勿用于未授权设备或任何违法场景。

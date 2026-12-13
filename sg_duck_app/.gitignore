@@ -1,0 +1,15 @@
+.DS_Store
+.dart_tool/
+.packages
+.pub/
+build/
+.idea/
+*.iml
+android/local.properties
+android/.gradle/
+android/app/debug/
+android/app/profile/
+android/app/release/
+android/gradlew
+android/gradlew.bat
+android/gradle/wrapper/gradle-wrapper.jar

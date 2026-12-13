@@ -1,0 +1,66 @@
+name: Build SG-DUCK Android APK
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'sg_duck_app/**'
+      - '.github/workflows/build-apk.yml'
+  workflow_dispatch:
+
+defaults:
+  run:
+    working-directory: sg_duck_app
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Flutter 3.27.4
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.27.4'
+          channel: stable
+          cache: true
+
+      - name: Bootstrap Gradle Wrapper
+        run: |
+          if [ ! -f android/gradle/wrapper/gradle-wrapper.jar ]; then
+            flutter create --platforms=android /tmp/sg_tpl
+            cp /tmp/sg_tpl/android/gradlew android/gradlew
+            cp /tmp/sg_tpl/android/gradlew.bat android/gradlew.bat
+            mkdir -p android/gradle/wrapper
+            cp /tmp/sg_tpl/android/gradle/wrapper/gradle-wrapper.jar android/gradle/wrapper/gradle-wrapper.jar
+            chmod +x android/gradlew
+          fi
+
+      - name: Install Flutter dependencies
+        run: flutter pub get
+
+      - name: Static analysis check
+        run: flutter analyze --no-fatal-infos
+
+      - name: Build Release APK
+        run: flutter build apk --release
+
+      - name: Prepare named APK artifact
+        run: |
+          mkdir -p dist
+          cp build/app/outputs/flutter-apk/app-release.apk dist/SG-DUCK-v1.0.0-release.apk
+
+      - name: Upload SG-DUCK APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SG-DUCK-Android-APK
+          path: sg_duck_app/dist/SG-DUCK-v1.0.0-release.apk
+          retention-days: 30

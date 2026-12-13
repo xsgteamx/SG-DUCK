@@ -1,0 +1,16 @@
+# Local secrets (never commit)
+secrets.h
+.env
+.env.local
+
+# Flash backup binaries (16MB full dumps)
+backups/*.bin
+*.bin
+*.elf
+*.map
+
+# Build artifacts & IDE temp files
+build/
+.vscode/
+*.tmp
+*.bak

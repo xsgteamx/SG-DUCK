@@ -1,0 +1,278 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math' as math;
+import 'dart:typed_data';
+import 'package:flutter_blue_plus/flutter_blue_plus.dart';
+import 'package:permission_handler/permission_handler.dart';
+import 'json_framer.dart';
+
+class BleScanEntry {
+  final BluetoothDevice device;
+  final String name;
+  final int rssi;
+  final bool isSgDuck;
+
+  const BleScanEntry({
+    required this.device,
+    required this.name,
+    required this.rssi,
+    required this.isSgDuck,
+  });
+}
+
+class BleTransport {
+  static final Guid serviceUuid = Guid('6e400001-b5a3-f393-e0a9-e50e24dcca9e');
+  static final Guid rxCharUuid = Guid('6e400002-b5a3-f393-e0a9-e50e24dcca9e');
+  static final Guid txCharUuid = Guid('6e400003-b5a3-f393-e0a9-e50e24dcca9e');
+
+  final void Function(Map<String, dynamic> obj) onMessage;
+  final void Function(bool connected) onStateChange;
+  final void Function(String msg) onLog;
+  final String Function() getToken;
+
+  final ResponseQueue _queue = ResponseQueue();
+  late final JsonStreamFramer _framer;
+
+  BluetoothDevice? _device;
+  BluetoothCharacteristic? _rxChar;
+  BluetoothCharacteristic? _txChar;
+  StreamSubscription<List<int>>? _notifySub;
+  StreamSubscription<BluetoothConnectionState>? _connSub;
+  Future<void> _writeChain = Future<void>.value();
+
+  bool _connected = false;
+  int _mtu = 23;
+  String _deviceName = '';
+
+  bool get connected => _connected && _rxChar != null;
+  int get mtu => _mtu;
+  String get deviceName => _deviceName;
+
+  BleTransport({
+    required this.onMessage,
+    required this.onStateChange,
+    required this.onLog,
+    required this.getToken,
+  }) {
+    _framer = JsonStreamFramer(
+      onJson: (obj) {
+        _queue.resolve(obj);
+        onMessage(obj);
+      },
+      onLog: onLog,
+    );
+  }
+
+  Future<bool> ensurePermissions() async {
+    if (!Platform.isAndroid) return true;
+    try {
+      final statuses = await [
+        Permission.bluetoothScan,
+        Permission.bluetoothConnect,
+        Permission.locationWhenInUse,
+      ].request();
+      final scanOk = statuses[Permission.bluetoothScan]?.isGranted == true ||
+          statuses[Permission.locationWhenInUse]?.isGranted == true;
+      final connOk = statuses[Permission.bluetoothConnect]?.isGranted != false;
+      if (!scanOk || !connOk) {
+        onLog('请授予蓝牙扫描与连接权限后再试');
+        return false;
+      }
+      return true;
+    } catch (e) {
+      onLog('蓝牙权限检查异常: $e');
+      return true;
+    }
+  }
+
+  Future<List<BleScanEntry>> scan({
+    Duration timeout = const Duration(seconds: 5),
+    void Function(List<BleScanEntry>)? onUpdate,
+  }) async {
+    final permOk = await ensurePermissions();
+    if (!permOk) return [];
+
+    final adapterState = await FlutterBluePlus.adapterState.first;
+    if (adapterState != BluetoothAdapterState.on) {
+      if (Platform.isAndroid) {
+        try {
+          await FlutterBluePlus.turnOn();
+        } catch (_) {}
+      }
+      final after = await FlutterBluePlus.adapterState.first;
+      if (after != BluetoothAdapterState.on) {
+        throw StateError('请先开启手机蓝牙');
+      }
+    }
+
+    final Map<String, BleScanEntry> found = {};
+    final sub = FlutterBluePlus.scanResults.listen((results) {
+      for (final r in results) {
+        final advName = r.advertisementData.advName.isNotEmpty
+            ? r.advertisementData.advName
+            : r.device.platformName;
+        final hasNus = r.advertisementData.serviceUuids.any(
+          (u) => u == serviceUuid,
+        );
+        final isDuck = advName.toLowerCase().contains('sg_duck') ||
+            advName.toLowerCase().contains('sg-duck') ||
+            hasNus;
+        if (advName.isEmpty && !hasNus) continue;
+        final id = r.device.remoteId.str;
+        found[id] = BleScanEntry(
+          device: r.device,
+          name: advName.isEmpty ? 'SG_Duck ($id)' : advName,
+          rssi: r.rssi,
+          isSgDuck: isDuck,
+        );
+      }
+      final list = _sortScanEntries(found.values.toList());
+      onUpdate?.call(list);
+    });
+
+    try {
+      await FlutterBluePlus.startScan(timeout: timeout);
+      await Future.delayed(timeout + const Duration(milliseconds: 200));
+    } finally {
+      try {
+        await FlutterBluePlus.stopScan();
+      } catch (_) {}
+      await sub.cancel();
+    }
+
+    return _sortScanEntries(found.values.toList());
+  }
+
+  List<BleScanEntry> _sortScanEntries(List<BleScanEntry> list) {
+    list.sort((a, b) {
+      if (a.isSgDuck != b.isSgDuck) return a.isSgDuck ? -1 : 1;
+      return b.rssi.compareTo(a.rssi);
+    });
+    return list;
+  }
+
+  Future<void> connect(BluetoothDevice device, {String? displayName}) async {
+    await disconnect(silent: true);
+    _device = device;
+    _deviceName = displayName ?? (device.platformName.isNotEmpty ? device.platformName : 'SG_Duck');
+    onLog('正在连接 BLE 5.0: $_deviceName ...');
+
+    await device.connect(timeout: const Duration(seconds: 15), autoConnect: false);
+
+    _connSub = device.connectionState.listen((state) {
+      if (state == BluetoothConnectionState.disconnected && _connected) {
+        onLog('BLE 5.0 连接已断开');
+        _cleanup(notifyUi: true);
+      }
+    });
+
+    if (Platform.isAndroid) {
+      try {
+        _mtu = await device.requestMtu(512);
+        onLog('BLE MTU 协商完成: $_mtu');
+      } catch (e) {
+        _mtu = 23;
+        onLog('BLE MTU 协商跳过: $e');
+      }
+    }
+
+    final services = await device.discoverServices();
+    BluetoothCharacteristic? foundRx;
+    BluetoothCharacteristic? foundTx;
+
+    for (final svc in services) {
+      if (svc.uuid == serviceUuid) {
+        for (final ch in svc.characteristics) {
+          if (ch.uuid == rxCharUuid) foundRx = ch;
+          if (ch.uuid == txCharUuid) foundTx = ch;
+        }
+      }
+    }
+
+    if (foundRx == null || foundTx == null) {
+      await disconnect(silent: true);
+      throw StateError('未发现 SG-DUCK NUS GATT 服务，请确认设备为 V10+ 固件');
+    }
+
+    _rxChar = foundRx;
+    _txChar = foundTx;
+    _framer.reset();
+
+    await foundTx.setNotifyValue(true);
+    _notifySub = foundTx.onValueReceived.listen((bytes) {
+      if (bytes.isEmpty) return;
+      final text = utf8.decode(bytes, allowMalformed: true);
+      _framer.push(text);
+    });
+
+    _connected = true;
+    onStateChange(true);
+    onLog('BLE 5.0 已连接: $_deviceName (MTU=$_mtu)');
+  }
+
+  Future<void> disconnect({bool silent = false}) async {
+    final dev = _device;
+    _cleanup(notifyUi: !silent);
+    if (dev != null) {
+      try {
+        await dev.disconnect();
+      } catch (_) {}
+    }
+    if (!silent) onLog('BLE 已主动断开');
+  }
+
+  void _cleanup({required bool notifyUi}) {
+    _connected = false;
+    _queue.clear('BLE 连接已断开');
+    _notifySub?.cancel();
+    _notifySub = null;
+    _connSub?.cancel();
+    _connSub = null;
+    _rxChar = null;
+    _txChar = null;
+    _device = null;
+    _framer.reset();
+    if (notifyUi) onStateChange(false);
+  }
+
+  Future<void> _writeChunked(Uint8List bytes) async {
+    final rx = _rxChar;
+    if (rx == null || !_connected) {
+      throw StateError('BLE 未连接');
+    }
+    final maxChunk = math.min(200, math.max(20, _mtu - 3));
+    final useNoResp = rx.properties.writeWithoutResponse;
+
+    for (int off = 0; off < bytes.length; off += maxChunk) {
+      final end = math.min(off + maxChunk, bytes.length);
+      final slice = bytes.sublist(off, end);
+      await rx.write(slice, withoutResponse: useNoResp);
+      if (useNoResp && bytes.length > maxChunk) {
+        await Future.delayed(const Duration(milliseconds: 6));
+      }
+    }
+  }
+
+  Future<Map<String, dynamic>> send(Map<String, dynamic> obj) {
+    if (!connected) {
+      return Future.error(StateError('请先连接 BLE 5.0 设备'));
+    }
+    final payload = Map<String, dynamic>.from(obj);
+    payload['token'] = getToken();
+    final pkt = buildFramedPacket(payload);
+    final isSilent = obj['silent'] == true;
+    final waitFuture = isSilent
+        ? Future<Map<String, dynamic>>.value({'ok': true})
+        : _queue.wait(estimateBleTimeoutMs(obj, pkt.length), obj['type']?.toString());
+
+    _writeChain = _writeChain
+        .then((_) => _writeChunked(pkt))
+        .catchError((Object err) {
+          onLog('BLE 分片写入失败: $err');
+          throw err;
+        });
+
+    return _writeChain.then((_) => waitFuture);
+  }
+}

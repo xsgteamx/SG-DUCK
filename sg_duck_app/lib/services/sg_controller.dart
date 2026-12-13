@@ -1,0 +1,942 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import '../models/sg_models.dart';
+import 'ble_transport.dart';
+import 'wifi_transport.dart';
+
+class SgController extends ChangeNotifier {
+  ControlMode mode = ControlMode.ble;
+  ThemeMode themeMode = ThemeMode.dark;
+
+  String authToken = '';
+  String wifiIp = '';
+  bool wifiReachable = false;
+
+  // 工作台状态
+  String draftText = '';
+  String sendContentMode = 'text'; // text | base64
+  String chineseMode = 'unicode'; // unicode | keep | skip
+  String speedPresetKey = 'extreme';
+  String b64DecodeTarget = 'ps'; // ps | bash | transfer_txt | raw
+  String b64TargetFile = 'sg_file.bin';
+  bool b64AutoGzip = true;
+  bool b64IsGzipped = false;
+  String? b64SourceName;
+  Uint8List? b64SourceBytes;
+  String b64InfoText = '支持选择手机任意文件转 Base64（压缩后 ≤ 512 KB，原始 ≤ 2 MB）';
+
+  // 触控板
+  double padSensitivity = 1.8;
+  bool hapticEnabled = true;
+
+  // 发送与进度状态
+  bool isDeviceBusy = false;
+  String? alertLevel; // ok | warn | err
+  String alertTitle = '';
+  String alertText = '';
+  double? alertProgress;
+  Timer? _countdownTimer;
+  Timer? _statusPollTimer;
+  Timer? _wifiPollTimer;
+  DateTime? _typingStartedAt;
+
+  // 鼠标 35ms 自动合包缓冲
+  double _padDx = 0;
+  double _padDy = 0;
+  double _padWheel = 0;
+  Timer? _padFlushTimer;
+
+  // 设备数据
+  final DeviceStatus status = DeviceStatus();
+  int statusRevision = 0;
+  final TypingConfig typingConfig = TypingConfig();
+  List<MacroItem> macros = [];
+  List<WifiNetworkInfo> wifiNetworks = [];
+  List<FsFileItem> fsFiles = [];
+  int fsUsedKB = 0;
+  int fsTotalKB = 0;
+  final List<String> logs = [];
+
+  // BLE 扫描状态
+  bool isScanningBle = false;
+  List<BleScanEntry> bleScanList = [];
+
+  late final BleTransport bleTx;
+  late final WifiTransport wifiTx;
+  SharedPreferences? _prefs;
+
+  SgController() {
+    bleTx = BleTransport(
+      onMessage: _onDeviceMessage,
+      onStateChange: _onBleStateChanged,
+      onLog: addLog,
+      getToken: () => authToken.trim(),
+    );
+    wifiTx = WifiTransport(
+      onMessage: _onDeviceMessage,
+      onLog: addLog,
+      getEndpoint: () => wifiIp.trim(),
+      getToken: () => authToken.trim(),
+    );
+  }
+
+  bool get isBleConnected => bleTx.connected;
+  bool get isCurrentConnected =>
+      mode == ControlMode.ble ? bleTx.connected : (wifiTx.hasEndpoint && wifiReachable);
+
+  bool get canSendNow =>
+      mode == ControlMode.ble ? bleTx.connected : wifiTx.hasEndpoint;
+
+  Future<void> init() async {
+    _prefs = await SharedPreferences.getInstance();
+    authToken = _prefs?.getString('authToken') ?? '';
+    wifiIp = _prefs?.getString('wifiIp') ?? '';
+    final savedMode = _prefs?.getString('mode') ?? 'ble';
+    mode = savedMode == 'wifi' ? ControlMode.wifi : ControlMode.ble;
+    final savedTheme = _prefs?.getString('theme') ?? 'dark';
+    themeMode = savedTheme == 'light' ? ThemeMode.light : ThemeMode.dark;
+    draftText = _prefs?.getString('draftText') ?? '';
+    sendContentMode = _prefs?.getString('sendContentMode') ?? 'text';
+    chineseMode = _prefs?.getString('chineseMode') ?? 'unicode';
+    speedPresetKey = _prefs?.getString('speedPresetKey') ?? 'extreme';
+    b64DecodeTarget = _prefs?.getString('b64DecodeTarget') ?? 'ps';
+    b64TargetFile = _prefs?.getString('b64TargetFile') ?? 'sg_file.bin';
+    b64AutoGzip = _prefs?.getBool('b64AutoGzip') ?? true;
+    padSensitivity = _prefs?.getDouble('padSensitivity') ?? 1.8;
+    hapticEnabled = _prefs?.getBool('hapticEnabled') ?? true;
+
+    typingConfig.applyPreset(SpeedPreset.byKey(speedPresetKey));
+    addLog('SG-DUCK 移动端控制台已就绪 (V11 兼容版)');
+    notifyListeners();
+  }
+
+  Future<void> _savePrefs() async {
+    final p = _prefs;
+    if (p == null) return;
+    await p.setString('authToken', authToken);
+    await p.setString('wifiIp', wifiIp);
+    await p.setString('mode', mode == ControlMode.wifi ? 'wifi' : 'ble');
+    await p.setString('theme', themeMode == ThemeMode.light ? 'light' : 'dark');
+    await p.setString('draftText', draftText);
+    await p.setString('sendContentMode', sendContentMode);
+    await p.setString('chineseMode', chineseMode);
+    await p.setString('speedPresetKey', speedPresetKey);
+    await p.setString('b64DecodeTarget', b64DecodeTarget);
+    await p.setString('b64TargetFile', b64TargetFile);
+    await p.setBool('b64AutoGzip', b64AutoGzip);
+    await p.setDouble('padSensitivity', padSensitivity);
+    await p.setBool('hapticEnabled', hapticEnabled);
+  }
+
+  void addLog(String msg) {
+    final now = DateTime.now();
+    final ts =
+        '${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}:${now.second.toString().padLeft(2, '0')}';
+    logs.add('[$ts] $msg');
+    if (logs.length > 200) {
+      logs.removeRange(0, logs.length - 150);
+    }
+    notifyListeners();
+  }
+
+  void clearLogs() {
+    logs.clear();
+    notifyListeners();
+  }
+
+  void toggleTheme() {
+    themeMode = themeMode == ThemeMode.dark ? ThemeMode.light : ThemeMode.dark;
+    _savePrefs();
+    notifyListeners();
+  }
+
+  void setMode(ControlMode next) {
+    mode = next;
+    _savePrefs();
+    addLog('切换主控通道: ${next == ControlMode.ble ? "BLE 5.0" : "Wi-Fi 局域网"}');
+    notifyListeners();
+  }
+
+  void setAuthToken(String v) {
+    authToken = v.trim();
+    _savePrefs();
+    notifyListeners();
+  }
+
+  void setWifiIp(String v) {
+    wifiIp = v.trim();
+    wifiReachable = false;
+    _savePrefs();
+    notifyListeners();
+  }
+
+  void setPadSensitivity(double v) {
+    padSensitivity = v;
+    _savePrefs();
+    notifyListeners();
+  }
+
+  void setHapticEnabled(bool v) {
+    hapticEnabled = v;
+    _savePrefs();
+    notifyListeners();
+  }
+
+  void _hapticLight() {
+    if (hapticEnabled) HapticFeedback.lightImpact();
+  }
+
+  void _hapticMedium() {
+    if (hapticEnabled) HapticFeedback.mediumImpact();
+  }
+
+  void _onBleStateChanged(bool connected) {
+    if (connected) {
+      mode = ControlMode.ble;
+      _savePrefs();
+      queryStatus().catchError((_) => <String, dynamic>{});
+      loadMacros().catchError((_) {});
+    } else if (mode == ControlMode.ble) {
+      isDeviceBusy = false;
+      _stopTimers();
+    }
+    notifyListeners();
+  }
+
+  // ===================== BLE & Wi-Fi Connection =====================
+  Future<void> scanBle() async {
+    if (isScanningBle) return;
+    isScanningBle = true;
+    bleScanList = [];
+    notifyListeners();
+    try {
+      final list = await bleTx.scan(
+        onUpdate: (partial) {
+          bleScanList = partial;
+          notifyListeners();
+        },
+      );
+      bleScanList = list;
+      addLog('BLE 扫描完成，发现 ${list.length} 个设备');
+    } catch (e) {
+      addLog('BLE 扫描失败: $e');
+      rethrow;
+    } finally {
+      isScanningBle = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> connectBle(BleScanEntry entry) async {
+    await bleTx.connect(entry.device, displayName: entry.name);
+    notifyListeners();
+  }
+
+  Future<void> disconnectBle() async {
+    await bleTx.disconnect();
+    notifyListeners();
+  }
+
+  Future<bool> testWifiConnection() async {
+    if (!wifiTx.hasEndpoint) {
+      throw StateError('请先填写开发板 IP');
+    }
+    mode = ControlMode.wifi;
+    _savePrefs();
+    notifyListeners();
+    try {
+      await wifiTx.send({'type': 'status'});
+      wifiReachable = true;
+      addLog('Wi-Fi HTTP 连接成功: ${wifiTx.getBaseUrl()}');
+      loadMacros().catchError((_) {});
+      refreshFsList().catchError((_) {});
+      notifyListeners();
+      return true;
+    } catch (e) {
+      wifiReachable = false;
+      addLog('Wi-Fi HTTP 连接失败: $e');
+      notifyListeners();
+      rethrow;
+    }
+  }
+
+  Future<Map<String, dynamic>> sendMessage(Map<String, dynamic> obj) async {
+    if (mode == ControlMode.ble) {
+      return bleTx.send(obj);
+    }
+    final res = await wifiTx.send(obj);
+    wifiReachable = true;
+    return res;
+  }
+
+  Future<Map<String, dynamic>> sendViaAnyTransport(Map<String, dynamic> obj) async {
+    if (mode == ControlMode.ble) {
+      if (bleTx.connected) return bleTx.send(obj);
+      if (wifiTx.hasEndpoint) return wifiTx.send(obj);
+    } else {
+      if (wifiTx.hasEndpoint) {
+        try {
+          return await wifiTx.send(obj);
+        } catch (_) {
+          if (bleTx.connected) return bleTx.send(obj);
+          rethrow;
+        }
+      }
+      if (bleTx.connected) return bleTx.send(obj);
+    }
+    throw StateError('请先连接 BLE 5.0 或填写开发板 Wi-Fi IP');
+  }
+
+  // ===================== Text / Base64 Workbench =====================
+  void updateDraftText(String text, {bool clearFile = true}) {
+    draftText = text;
+    if (clearFile) {
+      b64SourceBytes = null;
+      b64SourceName = null;
+      b64IsGzipped = false;
+    }
+    _savePrefs();
+    notifyListeners();
+  }
+
+  void setSendContentMode(String v) {
+    sendContentMode = v;
+    _savePrefs();
+    notifyListeners();
+  }
+
+  void setChineseMode(String v) {
+    chineseMode = v;
+    _savePrefs();
+    notifyListeners();
+  }
+
+  void setSpeedPreset(String key) {
+    speedPresetKey = key;
+    typingConfig.applyPreset(SpeedPreset.byKey(key));
+    _savePrefs();
+    if (b64SourceBytes != null) {
+      _rebuildBase64FromFile();
+    }
+    notifyListeners();
+  }
+
+  void setB64Target(String target) {
+    b64DecodeTarget = target;
+    _savePrefs();
+    if (b64SourceBytes != null) _rebuildBase64FromFile();
+    notifyListeners();
+  }
+
+  void setB64TargetFile(String name) {
+    b64TargetFile = name;
+    _savePrefs();
+    notifyListeners();
+  }
+
+  void setB64AutoGzip(bool v) {
+    b64AutoGzip = v;
+    _savePrefs();
+    if (b64SourceBytes != null) _rebuildBase64FromFile();
+    notifyListeners();
+  }
+
+  void loadLocalFileForBase64(String name, Uint8List bytes) {
+    if (bytes.isEmpty) {
+      b64InfoText = '所选文件为空';
+      notifyListeners();
+      return;
+    }
+    if (bytes.length > SgCodec.maxB64PickBytes) {
+      b64InfoText = '文件超过 2 MB 上限 (${SgCodec.formatBytes(bytes.length)})';
+      setAlert('err', '文件过大', b64InfoText);
+      return;
+    }
+    sendContentMode = 'base64';
+    b64SourceName = SgCodec.sanitizeTargetFilename(name);
+    b64SourceBytes = bytes;
+    b64TargetFile = b64SourceName!;
+    _rebuildBase64FromFile();
+    addLog('载入本地文件: $b64SourceName (${SgCodec.formatBytes(bytes.length)})');
+  }
+
+  void _rebuildBase64FromFile() {
+    final raw = b64SourceBytes;
+    if (raw == null) return;
+    final wantGz = b64AutoGzip && b64DecodeTarget != 'transfer_txt';
+    final res = SgCodec.maybeGzip(raw, wantGz);
+    if (res.bytes.length > SgCodec.maxB64FinalBytes) {
+      b64InfoText =
+          '${res.gzipped ? "gzip 压缩后仍" : "文件"}超过 512 KB 上限 (${SgCodec.formatBytes(res.bytes.length)})';
+      setAlert('err', '文件超限', b64InfoText);
+      notifyListeners();
+      return;
+    }
+    b64IsGzipped = res.gzipped;
+    final b64 = SgCodec.normalizeBase64(base64Encode(res.bytes));
+    draftText = b64;
+    final est = SgCodec.estimateTypingSeconds(b64.length, typingConfig);
+    final note = b64DecodeTarget == 'transfer_txt'
+        ? 'TXT 原始字节 + SHA-256'
+        : (res.gzipped
+            ? 'gzip → ${SgCodec.formatBytes(res.bytes.length)} (省 ${((1 - res.bytes.length / raw.length) * 100).round()}%)'
+            : '未压缩');
+    b64InfoText =
+        '已载入 $b64SourceName (${SgCodec.formatBytes(raw.length)} · $note) · 预计 ${SgCodec.formatDuration(est)}';
+    _savePrefs();
+    notifyListeners();
+  }
+
+  String getProcessedPayload() {
+    if (sendContentMode == 'base64') {
+      final pure = SgCodec.normalizeBase64(draftText);
+      if (pure.isEmpty) return '';
+      return SgCodec.wrapBase64DecodeCommand(
+        pureB64: pure,
+        target: b64DecodeTarget,
+        filename: b64TargetFile,
+        gzipped: b64IsGzipped,
+        originalRawBytes: b64SourceBytes,
+      );
+    }
+    if (chineseMode == 'skip') return SgCodec.skipChineseChars(draftText);
+    if (chineseMode == 'unicode') return SgCodec.convertChineseToUnicode(draftText);
+    return draftText;
+  }
+
+  void setAlert(String? level, String title, String text, {double? progress}) {
+    alertLevel = level;
+    alertTitle = title;
+    alertText = text;
+    alertProgress = progress;
+    notifyListeners();
+  }
+
+  void _stopTimers() {
+    _countdownTimer?.cancel();
+    _countdownTimer = null;
+    _statusPollTimer?.cancel();
+    _statusPollTimer = null;
+  }
+
+  void _startCountdown(int ms, String label) {
+    _countdownTimer?.cancel();
+    int remain = (ms / 1000).ceil();
+    setAlert('warn', label, '倒计时 $remain 秒后开始模拟键盘输出（随时可点右上角急停）', progress: 0);
+    _countdownTimer = Timer.periodic(const Duration(seconds: 1), (t) {
+      remain--;
+      if (remain > 0) {
+        setAlert('warn', label, '倒计时 $remain 秒后开始模拟键盘输出（随时可点右上角急停）', progress: 0);
+      } else {
+        t.cancel();
+        _countdownTimer = null;
+        _typingStartedAt = DateTime.now();
+        setAlert('ok', '正在输出...', '请保持目标窗口聚焦，可随时点击急停。', progress: 0.02);
+      }
+    });
+  }
+
+  void _startProgressPoll() {
+    _statusPollTimer?.cancel();
+    _statusPollTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!canSendNow) {
+        _stopTimers();
+        return;
+      }
+      sendMessage({'type': 'status'}).catchError((_) => <String, dynamic>{});
+    });
+  }
+
+  Future<void> sendWorkbenchText() async {
+    final text = getProcessedPayload();
+    if (text.isEmpty) {
+      setAlert('err', '内容为空', '处理后没有可发送的字符');
+      return;
+    }
+    if (text.length > SgCodec.maxSendPayloadChars) {
+      setAlert('err', '内容超限', '长度 ${text.length} 超过单包上限 ${SgCodec.maxSendPayloadChars}');
+      return;
+    }
+    _hapticMedium();
+    setAlert('warn', '正在下发到开发板...', '总长度 ${text.length} 字符');
+    try {
+      final resp = await sendMessage({
+        'type': 'type',
+        'text': text,
+        'config': typingConfig.toJson(),
+      });
+      if (resp['ok'] == false) {
+        setAlert('err', '设备拒绝', resp['msg']?.toString() ?? 'error');
+        return;
+      }
+      isDeviceBusy = true;
+      _startCountdown(typingConfig.startDelay, '准备输出，请切到目标窗口');
+      _startProgressPoll();
+      addLog('已启动非阻塞输出: ${text.length} 字符');
+      notifyListeners();
+    } catch (e) {
+      isDeviceBusy = false;
+      _stopTimers();
+      setAlert('err', '发送失败', '$e');
+      addLog('发送失败: $e');
+    }
+  }
+
+  Future<void> stopTyping() async {
+    _hapticMedium();
+    setAlert('warn', '正在紧急停止...', '已下发急停并释放所有按键');
+    try {
+      await sendViaAnyTransport({'type': 'type_stop'});
+    } catch (e) {
+      addLog('急停失败: $e');
+    }
+  }
+
+  // ===================== Touchpad & Live Keyboard =====================
+  void queueMouseMove(double dx, double dy, {double wheel = 0}) {
+    _padDx += dx;
+    _padDy += dy;
+    _padWheel += wheel;
+    _padFlushTimer ??= Timer(const Duration(milliseconds: 35), () {
+      _padFlushTimer = null;
+      final mx = _padDx.round();
+      final my = _padDy.round();
+      final mw = _padWheel.round();
+      _padDx = 0;
+      _padDy = 0;
+      _padWheel = 0;
+      if ((mx != 0 || my != 0 || mw != 0) && canSendNow && !isDeviceBusy) {
+        sendMessage({
+          'type': 'hid_mouse',
+          'action': 'move',
+          'dx': mx,
+          'dy': my,
+          'wheel': mw,
+          'silent': true,
+        }).catchError((_) => <String, dynamic>{});
+      }
+    });
+  }
+
+  Future<void> sendMouseAction(String action, {String button = 'left'}) async {
+    if (!canSendNow) return;
+    _hapticLight();
+    try {
+      await sendMessage({
+        'type': 'hid_mouse',
+        'action': action,
+        'button': button,
+        'silent': true,
+      });
+    } catch (e) {
+      addLog('鼠标指令失败: $e');
+    }
+  }
+
+  Future<void> sendKeyCombo(String combo) async {
+    _hapticLight();
+    try {
+      await sendMessage({'type': 'hid_key', 'combo': combo});
+      addLog('已触发组合键: $combo');
+    } catch (e) {
+      addLog('组合键失败: $e');
+      rethrow;
+    }
+  }
+
+  Future<void> sendRawQuickText(String text) async {
+    if (text.isEmpty) return;
+    _hapticLight();
+    // 固件 hid_text_raw 单次上限 64 字符，超长自动分段
+    const maxChunk = 60;
+    for (int i = 0; i < text.length; i += maxChunk) {
+      final end = (i + maxChunk > text.length) ? text.length : i + maxChunk;
+      await sendMessage({
+        'type': 'hid_text_raw',
+        'text': text.substring(i, end),
+      });
+    }
+    addLog('实时直发: ${text.length} 字符');
+  }
+
+  // ===================== Macros =====================
+  Future<void> loadMacros() async {
+    if (!canSendNow) return;
+    final res = await sendMessage({'type': 'macros_get'});
+    if (res['macros'] is List) {
+      macros = (res['macros'] as List)
+          .whereType<Map<String, dynamic>>()
+          .map(MacroItem.fromJson)
+          .toList();
+      notifyListeners();
+    }
+  }
+
+  Future<void> saveMacrosToDevice() async {
+    await sendMessage({
+      'type': 'macros_save',
+      'macros': macros.map((e) => e.toJson()).toList(),
+    });
+    addLog('宏库已同步到板载 LittleFS (${macros.length} 条)');
+    notifyListeners();
+  }
+
+  Future<void> upsertMacro(MacroItem item) async {
+    final idx = macros.indexWhere((e) => e.id == item.id);
+    if (idx >= 0) {
+      macros[idx] = item;
+    } else {
+      macros.add(item);
+    }
+    notifyListeners();
+    await saveMacrosToDevice();
+  }
+
+  Future<void> deleteMacro(int index) async {
+    if (index < 0 || index >= macros.length) return;
+    macros.removeAt(index);
+    notifyListeners();
+    await saveMacrosToDevice();
+  }
+
+  Future<void> runMacro(MacroItem m) async {
+    _hapticMedium();
+    if (m.kind == 'key') {
+      await sendKeyCombo(m.content);
+      return;
+    }
+    if (m.kind == 'text') {
+      final resp = await sendMessage({
+        'type': 'type',
+        'text': m.content,
+        'config': typingConfig.toJson(),
+      });
+      if (resp['ok'] != false) {
+        isDeviceBusy = true;
+        _startCountdown(typingConfig.startDelay, '执行文本宏: ${m.name}');
+        _startProgressPoll();
+        notifyListeners();
+      }
+      return;
+    }
+    final resp = await sendMessage({
+      'type': 'macro_run',
+      'script': m.content,
+      'startDelay': 1200,
+    });
+    if (resp['ok'] != false) {
+      isDeviceBusy = true;
+      _startCountdown(1200, '执行宏脚本: ${m.name}');
+      _startProgressPoll();
+      notifyListeners();
+    }
+    addLog('已触发宏: ${m.name}');
+  }
+
+  // ===================== Device / Bridge / Wi-Fi / FS / OTA =====================
+  Future<Map<String, dynamic>> queryStatus() async {
+    return sendViaAnyTransport({'type': 'status'});
+  }
+
+  Future<void> saveKeepAliveSettings({
+    required bool enabled,
+    required int interval,
+    required String action,
+  }) async {
+    await sendViaAnyTransport({
+      'type': 'settings',
+      'keepAliveEnabled': enabled,
+      'keepAliveInterval': interval.clamp(10, 86400),
+      'keepAliveAction': action,
+    });
+    status.keepAliveEnabled = enabled;
+    status.keepAliveInterval = interval;
+    status.keepAliveAction = action;
+    addLog('保活设置已保存');
+    notifyListeners();
+  }
+
+  Future<void> saveHardwareSettings({
+    required bool bleEnabled,
+    required bool rgbEnabled,
+    required int rgbPin,
+    required int rgbBrightness,
+  }) async {
+    await sendViaAnyTransport({
+      'type': 'settings',
+      'bleEnabled': bleEnabled,
+      'rgbEnabled': rgbEnabled,
+      'rgbPin': rgbPin,
+      'rgbBrightness': rgbBrightness.clamp(0, 255),
+    });
+    status.bleEnabled = bleEnabled;
+    status.rgbEnabled = rgbEnabled;
+    status.rgbPin = rgbPin;
+    status.rgbBrightness = rgbBrightness;
+    addLog('硬件设置（BLE / RGB）已保存');
+    notifyListeners();
+  }
+
+  Future<void> startSerialBridge(int baud) async {
+    _hapticMedium();
+    final res = await sendViaAnyTransport({
+      'type': 'bridge_start',
+      'baud': baud,
+      'save': true,
+    });
+    status.updateFromJson(res);
+    addLog('已开启 V11 双串口透传 ($baud bps)');
+    notifyListeners();
+  }
+
+  Future<void> stopSerialBridge() async {
+    _hapticMedium();
+    final res = await sendViaAnyTransport({'type': 'bridge_stop'});
+    status.updateFromJson(res);
+    addLog('已停止双串口透传，恢复 115200 控制台');
+    notifyListeners();
+  }
+
+  Future<void> refreshBridgeStatus() async {
+    final res = await sendViaAnyTransport({'type': 'bridge_status'});
+    status.updateFromJson(res);
+    notifyListeners();
+  }
+
+  Future<void> saveBridgeDefaults(int baud, bool autoStart) async {
+    await sendViaAnyTransport({
+      'type': 'settings',
+      'bridgeBaud': baud,
+      'bridgeAutoStart': autoStart,
+    });
+    status.bridgeBaud = baud;
+    status.bridgeAutoStart = autoStart;
+    addLog('透传默认配置已保存: $baud bps，开机自启=${autoStart ? "开" : "关"}');
+    notifyListeners();
+  }
+
+  Future<void> scanDeviceWifi() async {
+    final res = await sendViaAnyTransport({'type': 'wifi_scan'});
+    if (res['networks'] is List) {
+      wifiNetworks = (res['networks'] as List)
+          .whereType<Map<String, dynamic>>()
+          .map(WifiNetworkInfo.fromJson)
+          .toList()
+        ..sort((a, b) => b.rssi.compareTo(a.rssi));
+      addLog('开发板扫描到 ${wifiNetworks.length} 个 2.4GHz Wi-Fi');
+      notifyListeners();
+    }
+  }
+
+  Future<void> saveDeviceWifi(String ssid, String password) async {
+    await sendViaAnyTransport({
+      'type': 'wifi_save',
+      'ssid': ssid.trim(),
+      'password': password,
+    });
+    addLog('已提交配网: $ssid，正在等待开发板回传 IP...');
+    _startWifiPoll();
+  }
+
+  Future<void> clearDeviceWifi() async {
+    await sendViaAnyTransport({'type': 'wifi_clear'});
+    addLog('已清空开发板 Wi-Fi 配置（切回 SG_Duck 配网热点）');
+    notifyListeners();
+  }
+
+  void _startWifiPoll() {
+    _wifiPollTimer?.cancel();
+    int tries = 0;
+    _wifiPollTimer = Timer.periodic(const Duration(milliseconds: 1600), (t) {
+      if (++tries > 12) {
+        t.cancel();
+        _wifiPollTimer = null;
+        return;
+      }
+      sendViaAnyTransport({'type': 'wifi_status'}).catchError((_) => <String, dynamic>{});
+    });
+  }
+
+  Future<void> refreshFsList() async {
+    if (!canSendNow) return;
+    final res = await sendViaAnyTransport({'type': 'fs_list'});
+    if (res['files'] is List) {
+      fsFiles = (res['files'] as List)
+          .whereType<Map<String, dynamic>>()
+          .map(FsFileItem.fromJson)
+          .toList();
+      fsUsedKB = (res['usedKB'] is num) ? (res['usedKB'] as num).toInt() : fsUsedKB;
+      fsTotalKB = (res['totalKB'] is num) ? (res['totalKB'] as num).toInt() : fsTotalKB;
+      notifyListeners();
+    }
+  }
+
+  Future<void> deleteFsFile(String path) async {
+    await sendViaAnyTransport({'type': 'fs_delete', 'path': path});
+    addLog('已删除板载文件: $path');
+    await refreshFsList();
+  }
+
+  Future<Map<String, dynamic>> uploadOtaFirmware(
+    String filename,
+    Uint8List bytes,
+    void Function(double) onProgress,
+  ) async {
+    final res = await wifiTx.uploadMultipart(
+      endpointPath: '/api/ota',
+      fieldName: 'firmware',
+      filename: filename,
+      bytes: bytes,
+      onProgress: onProgress,
+    );
+    addLog('Web OTA 结果: ${res['msg'] ?? res}');
+    return res;
+  }
+
+  Future<Map<String, dynamic>> uploadFsFile(
+    String filename,
+    Uint8List bytes,
+  ) async {
+    final res = await wifiTx.uploadMultipart(
+      endpointPath: '/api/fs/upload',
+      fieldName: 'file',
+      filename: filename,
+      bytes: bytes,
+    );
+    addLog('LittleFS 上传结果: ${res['path'] ?? res['msg']}');
+    await refreshFsList();
+    return res;
+  }
+
+  Future<void> rebootDevice() async {
+    await sendViaAnyTransport({'type': 'reboot'});
+    addLog('已发送重启指令');
+  }
+
+  // ===================== Incoming JSON Message Handler =====================
+  void _onDeviceMessage(Map<String, dynamic> obj) {
+    final type = obj['type']?.toString() ?? '';
+    if (obj['firmware'] != null) {
+      status.firmware = obj['firmware'].toString();
+    }
+
+    if (type == 'type_done') {
+      isDeviceBusy = false;
+      _stopTimers();
+      final total = obj['total'] ?? 0;
+      final sent = obj['sent'] ?? total;
+      setAlert(
+        'ok',
+        obj['msg'] == 'macro_done' ? '宏脚本执行完成' : '输入完成',
+        '已完成 $sent / $total',
+        progress: 1.0,
+      );
+      addLog('任务完成: $sent / $total');
+      notifyListeners();
+      return;
+    }
+
+    if (type == 'type_stop') {
+      isDeviceBusy = false;
+      _stopTimers();
+      setAlert(
+        'warn',
+        '已紧急停止',
+        '已中止输出并释放所有按键 (${obj['sent'] ?? 0}/${obj['total'] ?? 0})',
+      );
+      addLog('设备已急停');
+      notifyListeners();
+      return;
+    }
+
+    if (type == 'status') {
+      final wasBusy = isDeviceBusy;
+      status.updateFromJson(obj);
+      statusRevision++;
+      isDeviceBusy = status.typingActive;
+
+      if (status.wifiConnected && status.ip.isNotEmpty && status.ip != wifiIp) {
+        wifiIp = status.ip;
+        _savePrefs();
+        addLog('已自动同步开发板 Wi-Fi IP: $wifiIp');
+      }
+
+      if (isDeviceBusy && (status.typingState == 'typing' || status.typingState == 'macro')) {
+        _countdownTimer?.cancel();
+        _countdownTimer = null;
+        final done = status.typingProgress;
+        final total = status.typingTotal > 0 ? status.typingTotal : 1;
+        final pct = (done / total).clamp(0.0, 1.0);
+        final elapsed = _typingStartedAt != null
+            ? DateTime.now().difference(_typingStartedAt!).inMilliseconds / 1000.0
+            : 1.0;
+        final rate = (elapsed > 0.5 && done > 0) ? (done / elapsed).round() : 0;
+        final eta = rate > 0
+            ? ' · 约剩 ${SgCodec.formatDuration(((total - done) / rate).ceil())}'
+            : '';
+        setAlert(
+          'ok',
+          status.typingState == 'macro' ? '正在运行宏脚本' : '正在模拟键盘输出',
+          '进度: $done / $total${rate > 0 ? " ($rate 字/秒$eta)" : ""}',
+          progress: pct,
+        );
+      } else if (!isDeviceBusy && wasBusy && _statusPollTimer != null) {
+        _stopTimers();
+        setAlert('ok', '输出完成', '开发板已完成全部输出任务', progress: 1.0);
+      }
+      notifyListeners();
+      return;
+    }
+
+    if (type == 'wifi_status' || type == 'wifi_save') {
+      final ipStr = obj['ip']?.toString() ?? '';
+      if (ipStr.isNotEmpty && ipStr != wifiIp) {
+        wifiIp = ipStr;
+        _savePrefs();
+        addLog('已自动同步开发板 IP: $wifiIp');
+      }
+      if (obj['connected'] == true) {
+        _wifiPollTimer?.cancel();
+        _wifiPollTimer = null;
+        status.wifiConnected = true;
+        status.ip = ipStr;
+        status.wifiSsid = obj['ssid']?.toString() ?? status.wifiSsid;
+        addLog('开发板已连入 Wi-Fi: ${status.wifiSsid} ($ipStr)');
+      }
+      notifyListeners();
+      return;
+    }
+
+    if (type == 'bridge_status' || type == 'bridge_start' || type == 'bridge_stop') {
+      status.updateFromJson(obj);
+      statusRevision++;
+      notifyListeners();
+      return;
+    }
+
+    if (type == 'settings') {
+      status.updateFromJson(obj);
+      statusRevision++;
+      addLog('设备配置同步: ${obj['msg'] ?? 'ok'}');
+      notifyListeners();
+      return;
+    }
+
+    if (obj['ok'] == false) {
+      addLog('设备错误: ${obj['msg'] ?? obj}');
+    }
+  }
+
+  @override
+  void dispose() {
+    _stopTimers();
+    _wifiPollTimer?.cancel();
+    _padFlushTimer?.cancel();
+    bleTx.disconnect(silent: true);
+    super.dispose();
+  }
+}

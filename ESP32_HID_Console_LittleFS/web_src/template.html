@@ -1,0 +1,565 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SG-DUCK Console</title>
+  <style>__STYLE__</style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-logo">SG</div>
+        <div>
+          <div class="brand-title">SG-DUCK Console</div>
+          <div class="brand-meta">
+            <span id="topWebVer">Web</span>
+            <span>·</span>
+            <span id="topFwVer">FW: 未知</span>
+            <span>·</span>
+            <a href="https://github.com/xsgteamx/SG-DUCK" target="_blank" rel="noopener" style="color:inherit;text-decoration:none">GitHub</a>
+          </div>
+        </div>
+      </div>
+
+      <div class="mode-pills" id="modePills">
+        <button data-mode="usb" onclick="switchMode('usb')">USB</button>
+        <button data-mode="ble" onclick="switchMode('ble')">BLE 5.0</button>
+        <button data-mode="wifi" onclick="switchMode('wifi')">Wi-Fi</button>
+      </div>
+      <span class="badge ok hidden" id="localModeBadge">设备内置页</span>
+
+      <div class="conn-pill" id="connPill">
+        <span class="dot" id="connDot"></span>
+        <span id="connText">未连接</span>
+      </div>
+
+      <div class="topbar-actions">
+        <button class="btn btn-primary btn-sm" id="topConnectBtn" onclick="quickConnectAction()">连接</button>
+        <button class="btn btn-danger btn-sm" id="topStopBtn" onclick="stopTyping()" disabled title="快捷键 Esc">紧急停止</button>
+        <button class="btn btn-ghost btn-sm" id="themeBtn" onclick="toggleTheme()" title="切换浅色/深色主题">主题</button>
+        <a class="btn btn-ghost btn-sm hidden" id="logoutBtn" href="/logout">退出</a>
+      </div>
+    </div>
+  </header>
+
+  <nav class="nav-bar">
+    <div class="nav-inner">
+      <button class="nav-tab active" data-page="workspace" onclick="showPage('workspace')">输入工作台</button>
+      <button class="nav-tab" data-page="macros" onclick="showPage('macros')">宏 & 快捷键</button>
+      <button class="nav-tab" data-page="live" onclick="showPage('live')">触控板 & 实时键盘</button>
+      <button class="nav-tab" data-page="network" onclick="showPage('network')">连接 & Wi-Fi</button>
+      <button class="nav-tab" data-page="system" onclick="showPage('system')">设备 & OTA</button>
+    </div>
+  </nav>
+
+  <main class="container">
+    <!-- ==================== 1. 输入工作台 ==================== -->
+    <section class="page active" id="page-workspace">
+      <div class="workbench">
+        <div>
+          <div class="card">
+            <div class="alert hidden" id="sendAlert">
+              <div class="row-between">
+                <div class="alert-title" id="sendAlertTitle">准备就绪</div>
+                <span class="muted" id="sendAlertMeta"></span>
+              </div>
+              <div id="sendAlertText"></div>
+              <div class="progress-track hidden" id="sendProgressWrap">
+                <div class="progress-fill" id="sendProgressFill"></div>
+              </div>
+            </div>
+
+            <div class="grid-3" style="margin-bottom:12px">
+              <div class="field">
+                <label>发送模式</label>
+                <select id="sendContentMode">
+                  <option value="text" selected>普通文本</option>
+                  <option value="base64">Base64 / 文件传输</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>中文处理</label>
+                <select id="chineseMode">
+                  <option value="unicode" selected>中文转 \uXXXX (Unicode)</option>
+                  <option value="keep">保留中文</option>
+                  <option value="skip">跳过中文</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>速度档位</label>
+                <select id="speedPreset">
+                  <option value="safe">保守：20ms/字符</option>
+                  <option value="normal">推荐：10ms/字符</option>
+                  <option value="fast">激进：5ms/字符</option>
+                  <option value="extreme" selected>极限：2ms/字符</option>
+                  <option value="turbo">狂暴：1ms/字符（无分段停顿）</option>
+                  <option value="max">硬件极速：0ms（直跑 USB 极限）</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="b64-box hidden" id="base64FileBox">
+              <div class="grid-3">
+                <div class="field">
+                  <label>选择或拖拽文件（压缩后 ≤ 512 KB，原始 ≤ 2 MB）</label>
+                  <input id="b64FileInput" type="file" onchange="handleBase64FileSelect(this.files[0])">
+                </div>
+                <div class="field">
+                  <label>目标机解码方式</label>
+                  <select id="b64DecodeTarget">
+                    <option value="ps" selected>Windows PowerShell 一键还原</option>
+                    <option value="bash">Linux / macOS (bash) 一键还原</option>
+                    <option value="transfer_txt">TXT 单文本格式（Java 脚本）</option>
+                    <option value="raw">仅纯 Base64（不包命令）</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label>目标文件名</label>
+                  <input id="b64TargetFile" value="sg_file.bin" placeholder="例如 payload.txt">
+                </div>
+              </div>
+              <div class="row-between" style="margin-top:9px">
+                <label class="switch-row">
+                  <input id="b64AutoGzip" type="checkbox" checked>
+                  <span>发送前自动 gzip 压缩（文本提速 3~5 倍；TXT 模式自动关闭）</span>
+                </label>
+              </div>
+              <div class="muted" id="b64FileInfo" style="margin-top:6px">提示：纯浏览器本地转换，不经服务器；也可直接把文件拖到下方文本框。</div>
+            </div>
+
+            <div class="editor-wrap" id="editorWrap">
+              <textarea id="text" class="main-textarea" placeholder="在此输入或粘贴内容（支持直接拖入本地文件自动转 Base64）。&#10;快捷键：Ctrl + Enter 立即发送，Esc 紧急停止。"></textarea>
+            </div>
+
+            <div class="row-between" style="margin-top:8px">
+              <div class="muted" id="draftStatus">自动暂存已开启</div>
+              <div class="row-between" style="gap:10px">
+                <span class="muted" id="counter">0 字符</span>
+                <button class="btn btn-ghost btn-xs" onclick="togglePreview()">预览实际发送内容</button>
+              </div>
+            </div>
+
+            <pre class="preview-box hidden" id="previewBox"></pre>
+
+            <div class="actions">
+              <button class="btn btn-primary" id="sendBtn" onclick="sendText()" disabled>发送并开始倒计时 (Ctrl+Enter)</button>
+              <button class="btn btn-danger" id="stopBtn" onclick="stopTyping()" disabled>紧急停止 (Esc)</button>
+              <button class="btn btn-secondary btn-sm" onclick="saveDraft(true)">暂存</button>
+              <button class="btn btn-secondary btn-sm" onclick="loadDraft(true)">恢复</button>
+              <button class="btn btn-ghost btn-sm" onclick="clearDraft()">清空</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right Quick Rail -->
+        <div>
+          <div class="card">
+            <div class="card-head">
+              <h2>设备状态</h2>
+              <div style="display:flex;gap:6px">
+                <button class="btn btn-ghost btn-xs" id="statusBtn" onclick="queryStatus()" disabled>刷新</button>
+                <button class="btn btn-ghost btn-xs" id="rebootBtn" onclick="sendReboot()" disabled>重启</button>
+              </div>
+            </div>
+            <div class="grid-2">
+              <div class="stat-mini"><div class="k">连接通道</div><div class="v" id="statChannel">USB</div></div>
+              <div class="stat-mini"><div class="k">Wi-Fi / IP</div><div class="v" id="statIp">未连接</div></div>
+              <div class="stat-mini"><div class="k">BLE 5.0</div><div class="v" id="statBle">未知</div></div>
+              <div class="stat-mini"><div class="k">保活状态</div><div class="v" id="statKeepAlive">关闭</div></div>
+              <div class="stat-mini"><div class="k">PSRAM 空闲</div><div class="v" id="statPsram">-</div></div>
+              <div class="stat-mini"><div class="k">LittleFS</div><div class="v" id="statFs">-</div></div>
+              <div class="stat-mini"><div class="k">双串口透传</div><div class="v" id="statBridge">待机</div></div>
+              <div class="stat-mini"><div class="k">OTG CDC</div><div class="v" id="statUsbCdc">未打开</div></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>防锁屏保活</h2>
+              <span class="badge" id="kaBadge">关闭</span>
+            </div>
+            <label class="switch-row" style="margin-bottom:10px">
+              <input id="keepAliveEnabled" type="checkbox">
+              <span>启用保活（也支持短按板载 BOOT 键切换）</span>
+            </label>
+            <div class="grid-2">
+              <div class="field">
+                <label>间隔（秒）</label>
+                <input id="keepAliveInterval" type="number" value="180" min="10" max="86400">
+              </div>
+              <div class="field">
+                <label>保活动作</label>
+                <select id="keepAliveAction">
+                  <option value="shift">轻按 Shift（无侵入推荐）</option>
+                  <option value="mouse_move">鼠标轻微移动</option>
+                  <option value="mouse_click">鼠标左键点击</option>
+                  <option value="f5">按一次 F5</option>
+                  <option value="click_f5" selected>左键点击 + F5</option>
+                  <option value="click_f5_loop">点击+F5 循环10次</option>
+                </select>
+              </div>
+            </div>
+            <div class="actions">
+              <button class="btn btn-primary btn-sm" id="settingsBtn" onclick="sendKeepAliveSettings()" disabled>保存保活设置</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>实时日志</h2>
+              <button class="btn btn-ghost btn-xs" onclick="clearLog()">清空</button>
+            </div>
+            <div class="log-box" id="log"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== 2. 宏 & 快捷键 ==================== -->
+    <section class="page" id="page-macros">
+      <div class="card">
+        <div class="card-head">
+          <h2>常用组合键速发</h2>
+          <span class="muted">点击立即通过 USB HID 触发（无倒计时）</span>
+        </div>
+        <div class="shortcut-bar">
+          <button class="btn btn-secondary btn-sm" onclick="sendKeyCombo('WIN+L')">Win+L 锁屏</button>
+          <button class="btn btn-secondary btn-sm" onclick="sendKeyCombo('WIN+D')">Win+D 桌面</button>
+          <button class="btn btn-secondary btn-sm" onclick="sendKeyCombo('WIN+R')">Win+R 运行</button>
+          <button class="btn btn-secondary btn-sm" onclick="sendKeyCombo('CTRL+SHIFT+ESC')">任务管理器</button>
+          <button class="btn btn-secondary btn-sm" onclick="sendKeyCombo('ALT+TAB')">Alt+Tab 切窗</button>
+          <button class="btn btn-secondary btn-sm" onclick="sendKeyCombo('CTRL+C')">Ctrl+C</button>
+          <button class="btn btn-secondary btn-sm" onclick="sendKeyCombo('CTRL+V')">Ctrl+V</button>
+          <button class="btn btn-secondary btn-sm" onclick="sendKeyCombo('CTRL+A')">Ctrl+A</button>
+          <button class="btn btn-secondary btn-sm" onclick="sendKeyCombo('CTRL+S')">Ctrl+S</button>
+          <button class="btn btn-secondary btn-sm" onclick="sendKeyCombo('F5')">F5 刷新</button>
+          <button class="btn btn-secondary btn-sm" onclick="sendKeyCombo('ENTER')">Enter</button>
+          <button class="btn btn-secondary btn-sm" onclick="sendKeyCombo('ESC')">Esc</button>
+        </div>
+        <div class="actions">
+          <input id="customComboInput" style="max-width:260px;padding:7px 10px;border:1px solid var(--border);border-radius:9px;background:var(--bg-subtle);color:var(--text)" placeholder="自定义组合键，如 CTRL+ALT+DEL">
+          <button class="btn btn-primary btn-sm" onclick="sendCustomCombo()">发送组合键</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>快捷宏库（板载 LittleFS 持久化）</h2>
+          <div style="display:flex;gap:6px">
+            <button class="btn btn-secondary btn-sm" onclick="loadMacrosFromDevice()">从板子读取</button>
+            <button class="btn btn-primary btn-sm" onclick="resetMacroForm()">+ 新建宏</button>
+          </div>
+        </div>
+        <div class="macro-grid" id="macroGrid"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2 id="macroFormTitle">新建 / 编辑宏</h2>
+          <span class="muted">支持 DuckyScript 简易宏语法</span>
+        </div>
+        <div class="grid-3">
+          <div class="field"><label>名称</label><input id="macroName" placeholder="例如：打开 PowerShell"></div>
+          <div class="field">
+            <label>类型</label>
+            <select id="macroKind">
+              <option value="macro">DuckyScript 宏脚本</option>
+              <option value="key">单次组合键</option>
+              <option value="text">纯文本片段</option>
+            </select>
+          </div>
+          <div class="field"><label>备注说明</label><input id="macroDesc" placeholder="简短描述用途"></div>
+        </div>
+        <div class="field" style="margin-top:10px">
+          <label>内容（组合键填如 WIN+R；宏脚本每行一条指令）</label>
+          <textarea id="macroContent" style="min-height:120px;font-family:var(--font-mono)" placeholder="KEY WIN+R&#10;DELAY 400&#10;STRINGLN powershell&#10;DELAY 800&#10;STRINGLN ipconfig"></textarea>
+        </div>
+        <div class="actions">
+          <button class="btn btn-primary btn-sm" onclick="saveMacroItem()">保存并同步到板子</button>
+          <button class="btn btn-secondary btn-sm" onclick="testRunMacroForm()">试运行当前内容</button>
+          <button class="btn btn-ghost btn-sm" onclick="resetMacroForm()">重置表单</button>
+        </div>
+        <div class="hint">
+          <strong>宏指令速查：</strong><code>KEY WIN+R</code>（组合键） · <code>DELAY 500</code>（延时 ms） · <code>STRING 文本</code>（敲字） · <code>STRINGLN 文本</code>（敲字+回车） · <code>MOUSE CLICK LEFT|RIGHT</code> · <code>MOUSE MOVE dx dy</code> · <code>MOUSE SCROLL -3</code> · <code>REM 注释</code>。运行中可随时按 <code>Esc</code> 急停。
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== 3. 虚拟触控板 & 实时键盘 ==================== -->
+    <section class="page" id="page-live">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head">
+            <h2>虚拟触控板</h2>
+            <div style="display:flex;align-items:center;gap:8px">
+              <span class="muted">灵敏度 <strong id="padSensVal">1.8</strong>x</span>
+              <input id="padSens" type="range" min="0.6" max="4.0" step="0.2" value="1.8" style="width:100px" oninput="document.getElementById('padSensVal').innerText=this.value">
+            </div>
+          </div>
+          <div class="touchpad-wrap">
+            <div class="touchpad" id="touchpad">
+              <div>
+                <div style="font-size:15px;font-weight:700;margin-bottom:4px">在此区域滑动控制鼠标</div>
+                <div class="muted">支持电脑拖拽与手机单指滑动 · 轻点=左键 · 35ms 自动合包</div>
+              </div>
+            </div>
+            <div class="scroll-strip" id="scrollStrip" title="上下拖动滚轮">
+              <span>▲</span><span>滚轮</span><span>▼</span>
+            </div>
+          </div>
+          <div class="mouse-btns">
+            <button class="btn btn-secondary" onclick="sendMouseAction('click','left')">左键</button>
+            <button class="btn btn-secondary" onclick="sendMouseAction('dblclick','left')">双击</button>
+            <button class="btn btn-secondary" onclick="sendMouseAction('click','right')">右键</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>实时键盘直通</h2>
+            <span class="muted">聚焦下方框后按键直达目标机</span>
+          </div>
+          <div class="field">
+            <label>实时按键捕获区（点击聚焦后直接敲键盘，支持修饰键与方向键）</label>
+            <input id="liveKeyCapture" placeholder="点此聚焦，按下任意键实时透传..." autocomplete="off">
+          </div>
+          <div class="shortcut-bar" style="margin-top:12px">
+            <button class="btn btn-secondary btn-sm" onclick="sendKeyCombo('ESC')">Esc</button>
+            <button class="btn btn-secondary btn-sm" onclick="sendKeyCombo('TAB')">Tab</button>
+            <button class="btn btn-secondary btn-sm" onclick="sendKeyCombo('BACKSPACE')">Backspace</button>
+            <button class="btn btn-secondary btn-sm" onclick="sendKeyCombo('ENTER')">Enter</button>
+            <button class="btn btn-secondary btn-sm" onclick="sendKeyCombo('UP')">↑</button>
+            <button class="btn btn-secondary btn-sm" onclick="sendKeyCombo('DOWN')">↓</button>
+            <button class="btn btn-secondary btn-sm" onclick="sendKeyCombo('LEFT')">←</button>
+            <button class="btn btn-secondary btn-sm" onclick="sendKeyCombo('RIGHT')">→</button>
+            <button class="btn btn-secondary btn-sm" onclick="sendKeyCombo('HOME')">Home</button>
+            <button class="btn btn-secondary btn-sm" onclick="sendKeyCombo('END')">End</button>
+            <button class="btn btn-secondary btn-sm" onclick="sendKeyCombo('DELETE')">Del</button>
+          </div>
+          <div class="field" style="margin-top:12px">
+            <label>短句直发（回车立即发出，无倒计时，适合手机输入）</label>
+            <div style="display:flex;gap:8px">
+              <input id="liveQuickText" placeholder="输入短文本按回车直发...">
+              <button class="btn btn-primary btn-sm" onclick="sendLiveQuickText()">直发</button>
+            </div>
+          </div>
+          <div class="hint">配合 <strong>BLE 5.0</strong> 或 <strong>Wi-Fi</strong>，手机/平板可直接作为目标机的无线触控板和键盘。</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== 4. 连接 & Wi-Fi ==================== -->
+    <section class="page" id="page-network">
+      <div class="grid-3" id="extConnCards">
+        <div class="card">
+          <div class="card-head">
+            <h2>USB 串口模式</h2>
+            <span class="badge" id="usbBadge">未连接</span>
+          </div>
+          <p class="card-sub">通过 Web Serial 连接 CH343 串口，稳定低延迟，支持 1MB 大包。</p>
+          <div class="actions">
+            <button class="btn btn-primary btn-sm" id="usbReconnectBtn" onclick="usbReconnect()">一键重连已授权</button>
+            <button class="btn btn-secondary btn-sm" id="usbConnectBtn" onclick="usbConnect(false)">首次授权连接</button>
+            <button class="btn btn-ghost btn-sm" id="usbConnectAnyBtn" onclick="usbConnect(true)">全部串口</button>
+            <button class="btn btn-danger btn-sm" id="usbDisconnectBtn" onclick="usbDisconnect()" disabled>断开</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>BLE 5.0 蓝牙模式</h2>
+            <span class="badge ble" id="bleBadge">未连接</span>
+          </div>
+          <p class="card-sub">通过 Web Bluetooth 直连 SG_Duck（NUS GATT 协议），免插串口线、不断外网。</p>
+          <div class="field" style="margin-bottom:8px">
+            <label>BLE / API 鉴权密码 Token（与固件 secrets.h 一致）</label>
+            <input id="authToken" type="password" value="" placeholder="请输入设备访问密码">
+          </div>
+          <div class="actions">
+            <button class="btn btn-ble btn-sm" id="bleConnectBtn" onclick="bleConnect()">扫描并连接 BLE</button>
+            <button class="btn btn-danger btn-sm" id="bleDisconnectBtn" onclick="bleDisconnect()" disabled>断开 BLE</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>Wi-Fi 局域网模式</h2>
+            <span class="badge" id="wifiModeBadge">HTTP</span>
+          </div>
+          <p class="card-sub">填写开发板局域网 IP 后可经 HTTP 控板、Web OTA 升级或直开设备内置页。</p>
+          <div class="field" style="margin-bottom:8px">
+            <label>开发板 IP</label>
+            <input id="wifiDeviceIp" placeholder="例如 192.168.1.123">
+          </div>
+          <div class="actions">
+            <button class="btn btn-primary btn-sm" onclick="testWifiConnection()">测试并切换 Wi-Fi</button>
+            <button class="btn btn-secondary btn-sm" onclick="openDevicePage()">打开设备内置页</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>开发板 Wi-Fi 配网（2.4GHz）</h2>
+          <span class="muted">支持经 USB / BLE / Wi-Fi 任意在线通道配置</span>
+        </div>
+        <div class="alert hidden" id="wifiAlert">
+          <div class="alert-title" id="wifiAlertTitle"></div>
+          <div id="wifiAlertText"></div>
+        </div>
+        <div class="actions" style="margin-top:0">
+          <button class="btn btn-primary btn-sm" onclick="scanWifi()">扫描附近 Wi-Fi</button>
+          <button class="btn btn-secondary btn-sm" onclick="queryWifiStatus()">查询 Wi-Fi 状态</button>
+          <button class="btn btn-danger btn-sm" onclick="clearWifiConfig()">清空 Wi-Fi 配置</button>
+        </div>
+        <div class="list-stack" id="wifiList">
+          <div class="muted" style="padding:8px 0">点击“扫描附近 Wi-Fi”获取 2.4GHz 热点列表。</div>
+        </div>
+        <div class="grid-2" style="margin-top:12px">
+          <div class="field"><label>SSID</label><input id="wifiSsid" placeholder="点击上方列表或手动输入"></div>
+          <div class="field"><label>Wi-Fi 密码</label><input id="wifiPassword" type="password" placeholder="输入 Wi-Fi 密码"></div>
+        </div>
+        <div class="actions">
+          <button class="btn btn-primary btn-sm" onclick="saveWifi()">保存并异步连接</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>双机免网卡串口透传（CH343 ↔ 原生 USB CDC）</h2>
+          <span class="badge" id="bridgeBadge">待机</span>
+        </div>
+        <p class="card-sub">将板载 CH343（接控制机）与原生 USB OTG CDC（接目标机 <code>/dev/ttyACM0</code>）直接双向桥接，零新增网卡；开启后可经 BLE / Wi-Fi 监控流量或随时退出。</p>
+        <div class="grid-3" style="margin-bottom:10px">
+          <div class="stat-mini"><div class="k">OTG CDC 状态</div><div class="v" id="bridgeCdcState">未打开</div></div>
+          <div class="stat-mini"><div class="k">CH343 → OTG</div><div class="v" id="bridgeTxStat">0 B</div></div>
+          <div class="stat-mini"><div class="k">OTG → CH343</div><div class="v" id="bridgeRxStat">0 B</div></div>
+        </div>
+        <div class="grid-2">
+          <div class="field">
+            <label>透传波特率（CH343 侧）</label>
+            <select id="bridgeBaud">
+              <option value="115200">115200 bps（兼容调试）</option>
+              <option value="460800">460800 bps（稳健中速）</option>
+              <option value="921600" selected>921600 bps（推荐，~85 KB/s）</option>
+              <option value="1500000">1500000 bps（高速）</option>
+              <option value="2000000">2000000 bps（极限，需实测）</option>
+            </select>
+          </div>
+          <div class="field" style="display:flex;align-items:flex-end">
+            <label class="switch-row" style="margin-bottom:6px">
+              <input id="bridgeAutoStart" type="checkbox">
+              <span>开机自动进入双串口透传模式</span>
+            </label>
+          </div>
+        </div>
+        <div class="actions">
+          <button class="btn btn-primary btn-sm" onclick="startSerialBridge()">开启双串口透传</button>
+          <button class="btn btn-danger btn-sm" onclick="stopSerialBridge()">停止并恢复控制台</button>
+          <button class="btn btn-secondary btn-sm" onclick="saveBridgeSettings()">保存默认配置</button>
+          <button class="btn btn-ghost btn-sm" onclick="refreshBridgeStatus()">刷新流量</button>
+        </div>
+        <div class="hint">
+          <strong>提示：</strong>经 USB 串口页点击「开启」后会自动释放浏览器串口，避免占用 COM 口影响 PC 桥接脚本；退出方式：点上方停止按钮（经 BLE/Wi-Fi）、脚本发退出魔数、或<strong>短按板载 BOOT 键</strong>。
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== 5. 设备 & OTA ==================== -->
+    <section class="page" id="page-system">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head">
+            <h2>硬件控制（BLE 广播 & RGB 状态灯）</h2>
+          </div>
+          <label class="switch-row" style="margin-bottom:10px">
+            <input id="bleEnabled" type="checkbox" checked>
+            <span>启用板载 BLE 5.0 蓝牙广播（SG_Duck）</span>
+          </label>
+          <label class="switch-row" style="margin-bottom:12px">
+            <input id="rgbEnabled" type="checkbox" checked>
+            <span>启用板载 RGB 状态指示灯</span>
+          </label>
+          <div class="grid-2">
+            <div class="field">
+              <label>RGB LED 引脚</label>
+              <select id="rgbPin">
+                <option value="48" selected>GPIO 48（DevKitC-1 v1.0 默认）</option>
+                <option value="38">GPIO 38（DevKitC-1 v1.1）</option>
+                <option value="0">0（关闭）</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>LED 亮度（<span id="rgbBrightVal">24</span> / 255）</label>
+              <input id="rgbBrightness" type="range" min="0" max="255" value="24" oninput="document.getElementById('rgbBrightVal').innerText=this.value">
+            </div>
+          </div>
+          <div class="actions">
+            <button class="btn btn-primary btn-sm" onclick="sendHardwareSettings()">保存硬件设置</button>
+          </div>
+          <div class="hint">
+            <strong>灯色说明：</strong>蓝呼吸=待机/配网 · 绿常亮=Wi-Fi在线 · 青常亮=BLE在线 · 翠绿呼吸/白青闪=双串口透传 · 黄呼吸=保活运行 · 紫呼吸=打字/跑宏 · 青快闪=OTA升级 · 红=急停/错误。<br>
+            <strong>BOOT(GPIO0) 物理键：</strong>短按=切换保活（透传中短按=退出透传）；中按 1.5s=一键开启透传；长按 5 秒=恢复出厂设置。
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>高级打字时序参数</h2>
+          </div>
+          <div class="grid-2">
+            <div class="field"><label>普通字符延迟 ms</label><input id="charDelay" type="number" value="2" min="0" max="800"></div>
+            <div class="field"><label>特殊字符延迟 ms</label><input id="riskDelay" type="number" value="2" min="0" max="1000"></div>
+            <div class="field"><label>换行后等待 ms</label><input id="lineDelay" type="number" value="20" min="0" max="2000"></div>
+            <div class="field"><label>行首等待 ms</label><input id="lineStartDelay" type="number" value="0" min="0" max="1000"></div>
+            <div class="field"><label>每段字符数</label><input id="chunkSize" type="number" value="76" min="1" max="240"></div>
+            <div class="field"><label>每段暂停 ms</label><input id="chunkDelay" type="number" value="10" min="0" max="1000"></div>
+            <div class="field"><label>发送前倒计时 ms</label><input id="startDelay" type="number" value="2000" min="1000" max="30000"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head">
+            <h2>Web OTA 无线固件升级</h2>
+            <span class="badge">app1 · 6.25 MB</span>
+          </div>
+          <p class="card-sub">选择 Arduino 导出的 <code>.ino.bin</code> 固件文件直接刷入 <code>app1</code> 分区并自动重启（需局域网 HTTP 访问）。</p>
+          <div class="field">
+            <label>固件文件（*.bin）</label>
+            <input id="otaFileInput" type="file" accept=".bin">
+          </div>
+          <div class="progress-track hidden" id="otaProgressWrap"><div class="progress-fill" id="otaProgressFill"></div></div>
+          <div class="muted" id="otaStatus" style="margin-top:8px">待机</div>
+          <div class="actions">
+            <button class="btn btn-primary btn-sm" id="otaBtn" onclick="startWebOta()">开始无线升级 (OTA)</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>LittleFS 在线文件管理</h2>
+            <button class="btn btn-ghost btn-xs" onclick="refreshFsList()">刷新列表</button>
+          </div>
+          <p class="card-sub">直接上传新版 <code>index.html</code> 或自定义资源覆盖板载存储，免重新打包烧录。</p>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <input id="fsUploadInput" type="file" style="flex:1;min-width:180px">
+            <button class="btn btn-primary btn-sm" onclick="uploadFsFile()">上传到 LittleFS</button>
+          </div>
+          <div class="muted" id="fsStatus" style="margin-top:6px"></div>
+          <div class="list-stack" id="fsList"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const WEB_VERSION = "__WEB_VERSION__";
+    const TARGET_MODE = "__TARGET_MODE__";
+    __SCRIPT__
+  </script>
+</body>
+</html>
