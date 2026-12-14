@@ -92,6 +92,13 @@ class _PendingRequest {
 class ResponseQueue {
   final List<_PendingRequest> _pending = [];
 
+  static String normalizeExpectType(String? type) {
+    final t = type ?? '';
+    if (t.startsWith('msc_')) return 'msc_status';
+    if (t == 'hid_led_clear') return 'hid_led_status';
+    return t;
+  }
+
   Future<Map<String, dynamic>> wait(int timeoutMs, String? expectType) {
     final completer = Completer<Map<String, dynamic>>();
     late _PendingRequest item;
@@ -106,18 +113,31 @@ class ResponseQueue {
     item = _PendingRequest(
       completer: completer,
       timer: timer,
-      expectType: expectType ?? '',
+      expectType: normalizeExpectType(expectType),
     );
     _pending.add(item);
     return completer.future;
   }
 
+  bool cancel(Future<Map<String, dynamic>> future) {
+    final idx = _pending.indexWhere((x) => identical(x.completer.future, future));
+    if (idx < 0) return false;
+    final item = _pending.removeAt(idx);
+    item.timer.cancel();
+    return true;
+  }
+
   void resolve(Map<String, dynamic> obj) {
     if (obj['msg'] == 'ready' || obj['type'] == 'type_done') return;
-    final objType = obj['type']?.toString() ?? '';
+    final objType = normalizeExpectType(obj['type']?.toString());
     int idx = objType.isNotEmpty
         ? _pending.indexWhere((x) => x.expectType == objType)
         : -1;
+    if (idx < 0 && objType == 'bridge_status') {
+      idx = _pending.indexWhere(
+        (x) => x.expectType == 'bridge_start' || x.expectType == 'bridge_stop',
+      );
+    }
     if (idx < 0 && (obj['ok'] == false || objType.isEmpty)) {
       idx = 0;
     }

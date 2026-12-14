@@ -1,7 +1,7 @@
 name: sg_duck_app
 description: SG-DUCK V12 移动端控制台（BLE 5.0 无线键鼠、SG-Drop 双向互传、4 MB 虚拟 U 盘、宏库与 OTA 管理）
 publish_to: 'none'
-version: 1.1.0+1
+version: 1.1.1+1
 
 environment:
   sdk: '>=3.5.0 <4.0.0'

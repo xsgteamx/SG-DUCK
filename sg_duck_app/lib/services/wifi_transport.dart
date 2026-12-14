@@ -64,11 +64,15 @@ class WifiTransport {
     required String fieldName,
     required String filename,
     required Uint8List bytes,
+    Map<String, String>? query,
     void Function(double progress)? onProgress,
   }) async {
     final base = getBaseUrl();
-    final token = Uri.encodeQueryComponent(getToken());
-    final uri = Uri.parse('$base$endpointPath?token=$token');
+    final qp = <String, String>{
+      ...?query,
+      'token': getToken(),
+    };
+    final uri = Uri.parse('$base$endpointPath').replace(queryParameters: qp);
 
     final req = http.MultipartRequest('POST', uri);
     req.headers['X-Auth-Token'] = getToken();

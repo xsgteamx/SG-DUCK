@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -63,8 +64,10 @@ class SgController extends ChangeNotifier {
   final List<String> logs = [];
 
   // SG-Drop 双向互传状态（BLE 5.0 无线透传）
+  static const int maxMscFileBytes = 3900 * 1024;
   bool dropConnecting = false;
   bool dropBusy = false;
+  bool _dropPolling = false;
   double dropProgress = 0;
   String dropProgressText = '';
   int dropRev = 0;
@@ -254,11 +257,14 @@ class SgController extends ChangeNotifier {
       _savePrefs();
       queryStatus().catchError((_) => <String, dynamic>{});
       loadMacros().catchError((_) {});
-    } else if (mode == ControlMode.ble) {
-      isDeviceBusy = false;
-      _stopTimers();
+    } else {
       _stopDropPoll();
+      dropPeerOnline = false;
       unawaited(dropClient.disconnect(sendStop: false));
+      if (mode == ControlMode.ble) {
+        isDeviceBusy = false;
+        _stopTimers();
+      }
     }
     notifyListeners();
   }
@@ -939,30 +945,35 @@ class SgController extends ChangeNotifier {
     bool autoMountReadOnly = true,
     void Function(double progress)? onProgress,
   }) async {
-    if (bytes.length > 3950 * 1024) {
-      throw StateError('文件超过 4 MB 虚拟 U 盘可用空间 (${SgCodec.formatBytes(bytes.length)})');
+    if (bytes.length > maxMscFileBytes) {
+      throw StateError('文件超过 4 MB 虚拟 U 盘可用空间 (${SgCodec.formatBytes(bytes.length)} / 3.81 MB)');
     }
     if (wifiTx.hasEndpoint) {
+      bool wifiUploaded = false;
       try {
         final res = await wifiTx.uploadMultipart(
           endpointPath: '/api/msc/upload',
           fieldName: 'file',
           filename: filename,
           bytes: bytes,
+          query: autoMountReadOnly ? const {'mount': '1', 'writable': '0'} : null,
           onProgress: onProgress,
         );
         if (res['ok'] == false) {
           throw StateError('${res['msg'] ?? 'upload_failed'}');
         }
+        wifiUploaded = true;
         _applyMscJson(res);
         addLog('已通过 Wi-Fi 写入 4 MB 虚拟 U 盘: $filename (${SgCodec.formatBytes(bytes.length)})');
+      } catch (e) {
+        if (!bleTx.connected) rethrow;
+        addLog('Wi-Fi 写入失败，尝试改用 BLE 写入虚拟 U 盘: $e');
+      }
+      if (wifiUploaded) {
         if (autoMountReadOnly && !status.mscMounted) {
           await mountMsc(writable: false);
         }
         return;
-      } catch (e) {
-        if (!bleTx.connected) rethrow;
-        addLog('Wi-Fi 写入失败，尝试改用 BLE 写入虚拟 U 盘: $e');
       }
     }
 
@@ -1006,7 +1017,7 @@ class SgController extends ChangeNotifier {
   void _startDropPoll() {
     _stopDropPoll();
     _dropPollTimer = Timer.periodic(const Duration(seconds: 3), (_) {
-      if (!isDropConnected || dropBusy) return;
+      if (!isDropConnected || dropBusy || _dropPolling) return;
       unawaited(pollDrop(silent: true));
     });
   }
@@ -1017,9 +1028,15 @@ class SgController extends ChangeNotifier {
     notifyListeners();
     try {
       await dropClient.connect();
-      final info = await dropClient.fetchInfo();
-      _applyDropSnapshot(info);
-      _startDropPoll();
+      try {
+        final info = await dropClient.fetchInfo();
+        _applyDropSnapshot(info);
+        _startDropPoll();
+      } catch (_) {
+        _stopDropPoll();
+        await dropClient.disconnect(sendStop: true);
+        rethrow;
+      }
     } finally {
       dropConnecting = false;
       notifyListeners();
@@ -1055,7 +1072,8 @@ class SgController extends ChangeNotifier {
   }
 
   Future<void> pollDrop({bool force = false, bool silent = false}) async {
-    if (!isDropConnected) return;
+    if (!isDropConnected || _dropPolling) return;
+    _dropPolling = true;
     try {
       final res = await dropClient.poll(force ? 0 : dropRev);
       dropPeerOnline = res['peerOnline'] == true;
@@ -1069,6 +1087,8 @@ class SgController extends ChangeNotifier {
         addLog('SG-Drop 同步失败: $e');
         rethrow;
       }
+    } finally {
+      _dropPolling = false;
     }
   }
 
@@ -1079,6 +1099,34 @@ class SgController extends ChangeNotifier {
     await dropClient.sendText(clean);
     await pollDrop(force: true, silent: true);
     addLog('SG-Drop 已发送文字 (${clean.length} 字)');
+  }
+
+  Future<void> sendDropFileFromPath(String filename, String filePath, int totalSize) async {
+    if (dropBusy) throw StateError('当前已有传输任务正在进行');
+    dropBusy = true;
+    dropProgress = 0;
+    dropProgressText = '准备发送 $filename ...';
+    notifyListeners();
+    try {
+      final item = await dropClient.uploadFileFromPath(
+        filename,
+        filePath,
+        totalSize,
+        onProgress: (p, txt) {
+          dropProgress = p;
+          dropProgressText = '$filename · $txt';
+          notifyListeners();
+        },
+      );
+      final displaySize = item.size > 0 ? item.size : totalSize;
+      addLog('SG-Drop 已发送文件: $filename (${SgCodec.formatBytes(displaySize)})');
+      await pollDrop(force: true, silent: true);
+    } finally {
+      dropBusy = false;
+      dropProgress = 0;
+      dropProgressText = '';
+      notifyListeners();
+    }
   }
 
   Future<void> sendDropFile(String filename, Uint8List bytes) async {
@@ -1107,24 +1155,26 @@ class SgController extends ChangeNotifier {
     }
   }
 
-  Future<Uint8List> downloadDropFile(DropItem item) async {
+  Future<File> downloadDropFile(DropItem item) async {
     if (dropBusy) throw StateError('当前已有传输任务正在进行');
     dropBusy = true;
     dropProgress = 0;
     dropProgressText = '正在接收 ${item.filename} ...';
     notifyListeners();
     try {
-      final bytes = await dropClient.downloadFile(
+      final tempFile = await dropClient.downloadFileToTemp(
         item.id,
         item.size,
+        item.sha256,
         onProgress: (p) {
           dropProgress = p;
           dropProgressText = '接收 ${item.filename} · ${(p * 100).round()}%';
           notifyListeners();
         },
       );
-      addLog('SG-Drop 已接收文件: ${item.filename} (${SgCodec.formatBytes(bytes.length)})');
-      return bytes;
+      final actualLen = await tempFile.length();
+      addLog('SG-Drop 已接收文件: ${item.filename} (${SgCodec.formatBytes(actualLen)})');
+      return tempFile;
     } finally {
       dropBusy = false;
       dropProgress = 0;

@@ -21,12 +21,39 @@ class BleScanEntry {
   });
 }
 
-class BleTransport {
+abstract class SgBridgeTransport {
+  bool get connected;
+  bool get hasBridgeChars;
+  int get bridgeGeneration;
+  bool get isBridgeWriteBusy;
+  Future<Map<String, dynamic>> send(Map<String, dynamic> obj);
+  Future<StreamSubscription<List<int>>> subscribeBridge(
+    void Function(Uint8List data) onData,
+  );
+  Future<void> unsubscribeBridge();
+  Future<void> writeBridgeRaw(Uint8List bytes, {int? generation});
+}
+
+class _StringSink implements Sink<String> {
+  final void Function(String chunk) _onChunk;
+  _StringSink(this._onChunk);
+
+  @override
+  void add(String data) {
+    if (data.isNotEmpty) _onChunk(data);
+  }
+
+  @override
+  void close() {}
+}
+
+class BleTransport implements SgBridgeTransport {
   static final Guid serviceUuid = Guid('6e400001-b5a3-f393-e0a9-e50e24dcca9e');
   static final Guid rxCharUuid = Guid('6e400002-b5a3-f393-e0a9-e50e24dcca9e');
   static final Guid txCharUuid = Guid('6e400003-b5a3-f393-e0a9-e50e24dcca9e');
   static final Guid bridgeRxCharUuid = Guid('6e400004-b5a3-f393-e0a9-e50e24dcca9e');
   static final Guid bridgeTxCharUuid = Guid('6e400005-b5a3-f393-e0a9-e50e24dcca9e');
+  static const int _maxBridgePendingWrites = 16;
 
   final void Function(Map<String, dynamic> obj) onMessage;
   final void Function(bool connected) onStateChange;
@@ -35,6 +62,7 @@ class BleTransport {
 
   final ResponseQueue _queue = ResponseQueue();
   late final JsonStreamFramer _framer;
+  ByteConversionSink? _utf8Sink;
 
   BluetoothDevice? _device;
   BluetoothCharacteristic? _rxChar;
@@ -48,9 +76,17 @@ class BleTransport {
   bool _connected = false;
   int _mtu = 23;
   String _deviceName = '';
+  int _bridgeGen = 0;
+  int _bridgePendingWrites = 0;
 
+  @override
   bool get connected => _connected && _rxChar != null;
+  @override
   bool get hasBridgeChars => connected && _bridgeRxChar != null && _bridgeTxChar != null;
+  @override
+  int get bridgeGeneration => _bridgeGen;
+  @override
+  bool get isBridgeWriteBusy => _bridgePendingWrites > 0;
   int get mtu => _mtu;
   String get deviceName => _deviceName;
   String get deviceId => _device?.remoteId.str ?? '';
@@ -240,12 +276,14 @@ class BleTransport {
     _bridgeRxChar = foundBridgeRx;
     _bridgeTxChar = foundBridgeTx;
     _framer.reset();
+    _utf8Sink = const Utf8Decoder(allowMalformed: true).startChunkedConversion(
+      _StringSink(_framer.push),
+    );
 
     await foundTx.setNotifyValue(true);
     _notifySub = foundTx.onValueReceived.listen((bytes) {
       if (bytes.isEmpty) return;
-      final text = utf8.decode(bytes, allowMalformed: true);
-      _framer.push(text);
+      _utf8Sink?.add(bytes);
     });
 
     _connected = true;
@@ -266,6 +304,10 @@ class BleTransport {
 
   void _cleanup({required bool notifyUi}) {
     _connected = false;
+    _bridgeGen++;
+    _bridgePendingWrites = 0;
+    _writeChain = Future<void>.value();
+    _bridgeWriteChain = Future<void>.value();
     _queue.clear('BLE 连接已断开');
     _notifySub?.cancel();
     _notifySub = null;
@@ -275,6 +317,7 @@ class BleTransport {
     _bridgeRxChar = null;
     _bridgeTxChar = null;
     _device = null;
+    _utf8Sink = null;
     _framer.reset();
     if (notifyUi) onStateChange(false);
   }
@@ -297,6 +340,7 @@ class BleTransport {
     }
   }
 
+  @override
   Future<Map<String, dynamic>> send(Map<String, dynamic> obj) {
     if (!connected) {
       return Future.error(StateError('请先连接 BLE 5.0 设备'));
@@ -308,17 +352,27 @@ class BleTransport {
     final waitFuture = isSilent
         ? Future<Map<String, dynamic>>.value({'ok': true})
         : _queue.wait(estimateBleTimeoutMs(obj, pkt.length), obj['type']?.toString());
+    if (!isSilent) {
+      waitFuture.ignore();
+    }
 
-    _writeChain = _writeChain
-        .then((_) => _writeChunked(pkt))
-        .catchError((Object err) {
-          onLog('BLE 分片写入失败: $err');
-          throw err;
-        });
+    final op = _writeChain.then((_) => _writeChunked(pkt));
+    _writeChain = op.catchError((Object err) {
+      onLog('BLE 分片写入失败: $err');
+    });
 
-    return _writeChain.then((_) => waitFuture);
+    return op.then(
+      (_) => waitFuture,
+      onError: (Object err, StackTrace st) {
+        if (!isSilent) {
+          _queue.cancel(waitFuture);
+        }
+        return Future<Map<String, dynamic>>.error(err, st);
+      },
+    );
   }
 
+  @override
   Future<StreamSubscription<List<int>>> subscribeBridge(
     void Function(Uint8List data) onData,
   ) async {
@@ -333,7 +387,10 @@ class BleTransport {
     });
   }
 
+  @override
   Future<void> unsubscribeBridge() async {
+    _bridgeGen++;
+    _bridgePendingWrites = 0;
     final btx = _bridgeTxChar;
     if (btx != null && _connected) {
       try {
@@ -342,31 +399,45 @@ class BleTransport {
     }
   }
 
-  Future<void> writeBridgeRaw(Uint8List bytes) {
+  @override
+  Future<void> writeBridgeRaw(Uint8List bytes, {int? generation}) {
     final brx = _bridgeRxChar;
-    if (!connected || brx == null) {
+    final expectedGen = generation ?? _bridgeGen;
+    if (!connected || brx == null || expectedGen != _bridgeGen) {
       return Future.error(StateError('BLE 透传通道未就绪'));
+    }
+    if (_bridgePendingWrites >= _maxBridgePendingWrites) {
+      return Future<void>.value();
     }
     final maxChunk = math.min(240, math.max(20, _mtu - 3));
     final useNoResp = brx.properties.writeWithoutResponse;
 
+    _bridgePendingWrites++;
     Future<void> doWrite() async {
-      if (!_connected || _bridgeRxChar == null) {
-        throw StateError('BLE 已断开');
-      }
-      for (int off = 0; off < bytes.length; off += maxChunk) {
-        final end = math.min(off + maxChunk, bytes.length);
-        final slice = bytes.sublist(off, end);
-        await brx.write(slice, withoutResponse: useNoResp);
-        if (useNoResp && bytes.length > maxChunk) {
-          await Future.delayed(const Duration(milliseconds: 5));
+      try {
+        if (!_connected || _bridgeRxChar == null || expectedGen != _bridgeGen) {
+          return;
+        }
+        for (int off = 0; off < bytes.length; off += maxChunk) {
+          if (!_connected || _bridgeRxChar == null || expectedGen != _bridgeGen) {
+            return;
+          }
+          final end = math.min(off + maxChunk, bytes.length);
+          final slice = bytes.sublist(off, end);
+          await brx.write(slice, withoutResponse: useNoResp);
+          if (useNoResp && bytes.length > maxChunk) {
+            await Future.delayed(const Duration(milliseconds: 5));
+          }
+        }
+      } finally {
+        if (expectedGen == _bridgeGen && _bridgePendingWrites > 0) {
+          _bridgePendingWrites--;
         }
       }
     }
 
-    _bridgeWriteChain = _bridgeWriteChain
-        .catchError((_) {})
-        .then((_) => doWrite());
-    return _bridgeWriteChain;
+    final op = _bridgeWriteChain.then((_) => doWrite());
+    _bridgeWriteChain = op.catchError((_) {});
+    return op;
   }
 }

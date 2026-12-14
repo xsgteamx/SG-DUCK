@@ -10,8 +10,20 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.OutputStream
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 
 class MainActivity : FlutterActivity() {
+    private val ioExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+
+    override fun onDestroy() {
+        ioExecutor.shutdown()
+        super.onDestroy()
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.sgduck.console/browser")
@@ -35,21 +47,41 @@ class MainActivity : FlutterActivity() {
 
                     "saveDownload" -> {
                         val rawName = call.argument<String>("filename") ?: "sg_file.bin"
+                        val filePath = call.argument<String>("filePath")
                         val bytes = call.argument<ByteArray>("bytes")
                         val mimeType = call.argument<String>("mimeType") ?: "application/octet-stream"
-                        if (bytes == null) {
-                            result.error("INVALID_BYTES", "File bytes missing", null)
+                        if (filePath.isNullOrBlank() && bytes == null) {
+                            result.error("INVALID_INPUT", "File path and bytes are both missing", null)
                             return@setMethodCallHandler
                         }
                         val safeName = rawName
                             .replace(Regex("[\\\\/:*?\"<>|\\x00-\\x1f]"), "_")
                             .trim()
                             .ifEmpty { "sg_file.bin" }
-                        try {
-                            val savedPath = saveBytesToDownloads(safeName, bytes, mimeType)
-                            result.success(savedPath)
-                        } catch (e: Exception) {
-                            result.error("SAVE_FAILED", e.message ?: "Save failed", null)
+                        ioExecutor.execute {
+                            try {
+                                val savedPath = if (!filePath.isNullOrBlank()) {
+                                    val srcFile = File(filePath)
+                                    if (!srcFile.exists() || !srcFile.isFile) {
+                                        throw IllegalStateException("Source file not found: $filePath")
+                                    }
+                                    saveToDownloads(safeName, mimeType) { out ->
+                                        FileInputStream(srcFile).use { input ->
+                                            input.copyTo(out, bufferSize = 64 * 1024)
+                                        }
+                                    }
+                                } else {
+                                    val data = bytes!!
+                                    saveToDownloads(safeName, mimeType) { out ->
+                                        out.write(data)
+                                    }
+                                }
+                                runOnUiThread { result.success(savedPath) }
+                            } catch (e: Exception) {
+                                runOnUiThread {
+                                    result.error("SAVE_FAILED", e.message ?: "Save failed", null)
+                                }
+                            }
                         }
                     }
 
@@ -58,7 +90,11 @@ class MainActivity : FlutterActivity() {
             }
     }
 
-    private fun saveBytesToDownloads(filename: String, bytes: ByteArray, mimeType: String): String {
+    private fun saveToDownloads(
+        filename: String,
+        mimeType: String,
+        writePayload: (OutputStream) -> Unit
+    ): String {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = applicationContext.contentResolver
             val values = ContentValues().apply {
@@ -69,13 +105,21 @@ class MainActivity : FlutterActivity() {
             }
             val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                 ?: throw IllegalStateException("MediaStore insert failed")
-            resolver.openOutputStream(uri)?.use { out ->
-                out.write(bytes)
-                out.flush()
-            } ?: throw IllegalStateException("Unable to open output stream")
-            values.clear()
-            values.put(MediaStore.Downloads.IS_PENDING, 0)
-            resolver.update(uri, values, null, null)
+            try {
+                resolver.openOutputStream(uri)?.use { out ->
+                    writePayload(out)
+                    out.flush()
+                } ?: throw IllegalStateException("Unable to open output stream")
+                values.clear()
+                values.put(MediaStore.Downloads.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+            } catch (e: Exception) {
+                try {
+                    resolver.delete(uri, null, null)
+                } catch (_: Exception) {
+                }
+                throw e
+            }
             return "Download/SG-Drop/$filename"
         }
 
@@ -95,7 +139,18 @@ class MainActivity : FlutterActivity() {
                 idx++
             }
         }
-        target.writeBytes(bytes)
+        try {
+            FileOutputStream(target).use { out ->
+                writePayload(out)
+                out.flush()
+            }
+        } catch (e: Exception) {
+            try {
+                target.delete()
+            } catch (_: Exception) {
+            }
+            throw e
+        }
         return target.absolutePath
     }
 }

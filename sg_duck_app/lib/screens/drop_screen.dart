@@ -37,19 +37,15 @@ class _DropScreenState extends State<DropScreen> {
     );
   }
 
-  Future<({String name, Uint8List bytes})?> _pickFile() async {
-    final res = await FilePicker.platform.pickFiles(withData: true);
+  Future<({String name, String? path, Uint8List? bytes, int size})?> _pickFile() async {
+    final res = await FilePicker.platform.pickFiles(withData: false);
     if (res == null || res.files.isEmpty) return null;
     final f = res.files.first;
-    Uint8List? bytes = f.bytes;
-    if (bytes == null && f.path != null) {
-      bytes = await File(f.path!).readAsBytes();
-    }
-    if (bytes == null) {
+    if (f.path == null && f.bytes == null) {
       _snack('无法读取所选文件内容', isErr: true);
       return null;
     }
-    return (name: f.name, bytes: bytes);
+    return (name: f.name, path: f.path, bytes: f.bytes, size: f.size);
   }
 
   Future<void> _onToggleDrop() async {
@@ -76,7 +72,14 @@ class _DropScreenState extends State<DropScreen> {
     final picked = await _pickFile();
     if (picked == null) return;
     try {
-      await c.sendDropFile(picked.name, picked.bytes);
+      if (picked.path != null) {
+        await c.sendDropFileFromPath(picked.name, picked.path!, picked.size);
+      } else if (picked.bytes != null) {
+        await c.sendDropFile(picked.name, picked.bytes!);
+      } else {
+        _snack('无法读取所选文件内容', isErr: true);
+        return;
+      }
       _snack('已发送 ${picked.name} 到 ${c.dropPeerName}');
     } catch (e) {
       _snack('发送失败: $e', isErr: true);
@@ -102,22 +105,54 @@ class _DropScreenState extends State<DropScreen> {
 
   Future<void> _onDownloadDropFile(DropItem item) async {
     final c = widget.ctrl;
+    File? tempFile;
     try {
-      final bytes = await c.downloadDropFile(item);
-      final saved = await SgLinks.saveFileToDownloads(
+      tempFile = await c.downloadDropFile(item);
+      final saved = await SgLinks.saveFilePathToDownloads(
         item.filename,
-        bytes,
+        tempFile.path,
         mimeType: item.mime,
       );
       _snack('已保存至 $saved');
     } catch (e) {
       _snack('接收失败: $e', isErr: true);
+    } finally {
+      if (tempFile != null) {
+        try {
+          if (await tempFile.exists()) {
+            await tempFile.delete();
+          }
+        } catch (_) {}
+      }
     }
   }
 
   Future<void> _onUploadMsc() async {
     final picked = await _pickFile();
     if (picked == null) return;
+    final fileSize = picked.bytes?.length ??
+        (picked.size > 0
+            ? picked.size
+            : (picked.path != null ? await File(picked.path!).length() : 0));
+    if (fileSize > SgController.maxMscFileBytes) {
+      _snack(
+        '文件超过 4 MB 虚拟 U 盘可用空间 (${SgCodec.formatBytes(fileSize)} / 3.81 MB)',
+        isErr: true,
+      );
+      return;
+    }
+    if (!widget.ctrl.wifiTx.hasEndpoint && fileSize > 300 * 1024) {
+      _snack('纯 BLE 写入虚拟 U 盘建议 ≤ 300 KB；更大文件请连 Wi-Fi 或使用 SG-Drop 互传', isErr: true);
+      return;
+    }
+    Uint8List? bytes = picked.bytes;
+    if (bytes == null && picked.path != null) {
+      bytes = await File(picked.path!).readAsBytes();
+    }
+    if (bytes == null) {
+      _snack('无法读取所选文件内容', isErr: true);
+      return;
+    }
     setState(() {
       _mscBusy = true;
       _mscProgress = 0;
@@ -126,7 +161,7 @@ class _DropScreenState extends State<DropScreen> {
     try {
       await widget.ctrl.uploadMscFile(
         picked.name,
-        picked.bytes,
+        bytes,
         autoMountReadOnly: true,
         onProgress: (p) {
           if (mounted) {
@@ -242,7 +277,11 @@ class _DropScreenState extends State<DropScreen> {
                     if (connected)
                       IconButton(
                         tooltip: '手动刷新记录',
-                        onPressed: c.dropBusy ? null : () => c.pollDrop(force: true),
+                        onPressed: c.dropBusy
+                            ? null
+                            : () => c.pollDrop(force: true).catchError(
+                                  (Object e) => _snack('刷新失败: $e', isErr: true),
+                                ),
                         icon: const Icon(Icons.refresh_rounded, size: 20),
                       ),
                   ],

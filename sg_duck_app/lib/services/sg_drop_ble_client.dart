@@ -1,10 +1,23 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 import '../models/sg_models.dart';
 import 'ble_transport.dart';
+
+class _DigestSink implements Sink<Digest> {
+  Digest? value;
+
+  @override
+  void add(Digest data) {
+    value = data;
+  }
+
+  @override
+  void close() {}
+}
 
 class _TxEntry {
   final Uint8List wire;
@@ -30,9 +43,14 @@ class _MuxStream {
   final Completer<void> doneCompleter = Completer<void>();
   final BytesBuilder buffer = BytesBuilder(copy: false);
   void Function(int receivedBytes)? onBytes;
+  bool localEof = false;
+  bool remoteEof = false;
   bool closed = false;
 
-  _MuxStream(this.id, {this.onBytes});
+  _MuxStream(this.id, {this.onBytes}) {
+    openCompleter.future.ignore();
+    doneCompleter.future.ignore();
+  }
 }
 
 /// 纯 Dart 实现的 SG-DUCK BLE 5.0 无线透传 + SG-Drop 双向互传客户端。
@@ -56,16 +74,18 @@ class SgDropBleClient {
   static const int _windowSize = 4;
   static const int _retxMs = 650;
   static const int _uploadChunkSize = 32 * 1024; // BLE 20KB/s 下约 1.6s/片，进度平滑且重试代价小
+  static const int _downloadChunkSize = 64 * 1024; // Range 分片下载，支持断点重试与大文件流式落盘
 
   static final Uint32List _crcTable = _buildCrcTable();
 
-  final BleTransport bleTx;
+  final SgBridgeTransport bleTx;
   final void Function(String msg) onLog;
 
   StreamSubscription<List<int>>? _bridgeSub;
   Timer? _retxTimer;
 
   bool _active = false;
+  int _bridgeGen = 0;
   int _sessionId = 1;
   int _peerSessionId = 0;
   int _txNextSeq = 0;
@@ -178,8 +198,8 @@ class SgDropBleClient {
 
   void _rawWrite(Uint8List wire) {
     if (!_active || !bleTx.connected) return;
-    bleTx.writeBridgeRaw(wire).catchError((Object e) {
-      onLog('BLE 透传写入异常: $e');
+    bleTx.writeBridgeRaw(wire, generation: _bridgeGen).catchError((Object e) {
+      if (_active) onLog('BLE 透传写入异常: $e');
     });
   }
 
@@ -196,7 +216,7 @@ class SgDropBleClient {
     while (_txWindow.length >= _windowSize && _active && bleTx.connected) {
       final rem = deadline.difference(DateTime.now());
       if (rem.isNegative || rem == Duration.zero) {
-        throw TimeoutError('BLE 透传发送窗口已满超时（请确认目标机 sg-duck-bridge 运行中）');
+        throw TimeoutException('BLE 透传发送窗口已满超时（请确认目标机 sg-duck-bridge 运行中）');
       }
       final c = Completer<void>();
       _windowWaiters.add(c);
@@ -371,9 +391,17 @@ class SgDropBleClient {
     } else if (mtype == _msgData) {
       st.buffer.add(body);
       st.onBytes?.call(st.buffer.length);
-    } else if (mtype == _msgEof || mtype == _msgClose) {
-      st.closed = true;
+    } else if (mtype == _msgEof) {
+      st.remoteEof = true;
       if (!st.doneCompleter.isCompleted) st.doneCompleter.complete();
+    } else if (mtype == _msgClose) {
+      st.closed = true;
+      if (!st.openCompleter.isCompleted) {
+        st.openCompleter.completeError(StateError('目标机主动关闭了传输流'));
+      }
+      if (!st.doneCompleter.isCompleted) {
+        st.doneCompleter.completeError(StateError('目标机传输流异常中断 (MSG_CLOSE)'));
+      }
     }
   }
 
@@ -416,10 +444,16 @@ class SgDropBleClient {
     _rxBuf.clear();
     _reasm.clear();
 
-    _bridgeSub = await bleTx.subscribeBridge(_onRawBleBytes);
+    try {
+      _bridgeSub = await bleTx.subscribeBridge(_onRawBleBytes);
+      _bridgeGen = bleTx.bridgeGeneration;
+    } catch (_) {
+      await disconnect(sendStop: true);
+      rethrow;
+    }
 
     _retxTimer = Timer.periodic(const Duration(milliseconds: 100), (_) {
-      if (!_active || !bleTx.connected) return;
+      if (!_active || !bleTx.connected || bleTx.isBridgeWriteBusy) return;
       final now = DateTime.now();
       for (final entry in _txWindow.values) {
         if (now.difference(entry.sentAt).inMilliseconds >= _retxMs) {
@@ -430,7 +464,13 @@ class SgDropBleClient {
     });
 
     // 与目标机 sg_serial_bridge.py 握手复位
-    final ok = await _handshake(timeout: const Duration(seconds: 7));
+    bool ok = false;
+    try {
+      ok = await _handshake(timeout: const Duration(seconds: 7));
+    } catch (_) {
+      await disconnect(sendStop: true);
+      rethrow;
+    }
     if (!ok) {
       await disconnect(sendStop: true);
       throw StateError('未收到目标机握手响应，请确认目标机已运行 sg-duck-bridge 且已开启 drop 服务');
@@ -468,8 +508,12 @@ class SgDropBleClient {
 
     _notifyWindowWaiters();
     for (final st in _streams.values) {
-      if (!st.openCompleter.isCompleted) st.openCompleter.complete('closed');
-      if (!st.doneCompleter.isCompleted) st.doneCompleter.complete();
+      if (!st.openCompleter.isCompleted) {
+        st.openCompleter.completeError(StateError('BLE 互传通道已断开'));
+      }
+      if (!st.doneCompleter.isCompleted) {
+        st.doneCompleter.completeError(StateError('BLE 互传通道已断开'));
+      }
     }
     _streams.clear();
     _txWindow.clear();
@@ -489,6 +533,7 @@ class SgDropBleClient {
     String path, {
     Uint8List? body,
     String? contentType,
+    Map<String, String>? extraHeaders,
     Duration timeout = const Duration(seconds: 45),
     void Function(int receivedBytes)? onReceiveBytes,
   }) async {
@@ -516,6 +561,11 @@ class SgDropBleClient {
       if (contentType != null) {
         reqHdr.write('Content-Type: $contentType\r\n');
       }
+      if (extraHeaders != null) {
+        extraHeaders.forEach((k, v) {
+          reqHdr.write('$k: $v\r\n');
+        });
+      }
       reqHdr.write('\r\n');
       final hdrBytes = Uint8List.fromList(utf8.encode(reqHdr.toString()));
 
@@ -530,13 +580,16 @@ class SgDropBleClient {
         final end = math.min(off + sliceSize, fullReq.length);
         await _sendMux(_msgData, sid, Uint8List.sublistView(fullReq, off, end));
       }
+      await _sendMux(_msgEof, sid);
+      st.localEof = true;
 
       await st.doneCompleter.future.timeout(timeout);
       final rawResp = st.buffer.takeBytes();
       return _parseHttpResponse(rawResp);
     } finally {
       _streams.remove(sid);
-      if (isActive && !st.closed) {
+      final cleanBothEof = st.localEof && st.remoteEof;
+      if (isActive && !st.closed && !cleanBothEof) {
         unawaited(_sendMux(_msgClose, sid).catchError((_) {}));
       }
     }
@@ -566,7 +619,20 @@ class SgDropBleClient {
             lines[i].substring(idx + 1).trim();
       }
     }
-    final body = Uint8List.sublistView(raw, sepIdx + 4);
+    var body = Uint8List.sublistView(raw, sepIdx + 4);
+    final clRaw = headers['content-length'];
+    if (clRaw != null) {
+      final expectedLen = int.tryParse(clRaw);
+      if (expectedLen == null || expectedLen < 0) {
+        throw FormatException('无效的 Content-Length: $clRaw');
+      }
+      if (body.length < expectedLen) {
+        throw FormatException('HTTP 响应体被截断 (${body.length} / $expectedLen B)');
+      }
+      if (body.length > expectedLen) {
+        body = Uint8List.sublistView(body, 0, expectedLen);
+      }
+    }
     return _HttpResponseData(statusCode: statusCode, headers: headers, body: body);
   }
 
@@ -607,16 +673,56 @@ class SgDropBleClient {
     return DropItem.fromJson(j['item'] as Map<String, dynamic>);
   }
 
+  Future<DropItem> uploadFileFromPath(
+    String filename,
+    String filePath,
+    int totalSize, {
+    void Function(double progress, String statusText)? onProgress,
+  }) async {
+    final file = File(filePath);
+    final diskSize = await file.length();
+    final actualSize = diskSize >= 0 ? diskSize : totalSize;
+    final raf = await file.open(mode: FileMode.read);
+    try {
+      return await _uploadStreaming(
+        filename: filename,
+        totalSize: actualSize,
+        readSlice: (int offset, int length) async {
+          await raf.setPosition(offset);
+          return raf.read(length);
+        },
+        onProgress: onProgress,
+      );
+    } finally {
+      await raf.close();
+    }
+  }
+
   Future<DropItem> uploadFile(
     String filename,
     Uint8List bytes, {
+    void Function(double progress, String statusText)? onProgress,
+  }) {
+    return _uploadStreaming(
+      filename: filename,
+      totalSize: bytes.length,
+      readSlice: (int offset, int length) async =>
+          Uint8List.sublistView(bytes, offset, offset + length),
+      onProgress: onProgress,
+    );
+  }
+
+  Future<DropItem> _uploadStreaming({
+    required String filename,
+    required int totalSize,
+    required Future<Uint8List> Function(int offset, int length) readSlice,
     void Function(double progress, String statusText)? onProgress,
   }) async {
     final sw = Stopwatch()..start();
     onProgress?.call(0.0, '初始化传输...');
 
     final initBody = Uint8List.fromList(
-      utf8.encode(jsonEncode({'filename': filename, 'size': bytes.length})),
+      utf8.encode(jsonEncode({'filename': filename, 'size': totalSize})),
     );
     final initResp = await _httpRequest(
       'POST',
@@ -631,10 +737,16 @@ class SgDropBleClient {
     final uploadId = initJson['uploadId']?.toString() ?? '';
     if (uploadId.isEmpty) throw StateError('未返回 uploadId');
 
+    final digestSink = _DigestSink();
+    final hashSink = sha256.startChunkedConversion(digestSink);
+
     int offset = 0;
-    while (offset < bytes.length) {
-      final end = math.min(offset + _uploadChunkSize, bytes.length);
-      final slice = Uint8List.sublistView(bytes, offset, end);
+    while (offset < totalSize) {
+      final wantLen = math.min(_uploadChunkSize, totalSize - offset);
+      final slice = await readSlice(offset, wantLen);
+      if (slice.length != wantLen) {
+        throw StateError('读取本地文件异常（文件长度变化或已截断）');
+      }
 
       bool chunkOk = false;
       Object? lastErr;
@@ -654,6 +766,7 @@ class SgDropBleClient {
           break;
         } catch (e) {
           lastErr = e;
+          if (!isActive || attempt == 3) break;
           await Future.delayed(Duration(milliseconds: 500 * attempt));
         }
       }
@@ -661,8 +774,9 @@ class SgDropBleClient {
         throw StateError('分片上传失败: $lastErr');
       }
 
-      offset = end;
-      final pct = bytes.isEmpty ? 1.0 : (offset / bytes.length).clamp(0.0, 1.0);
+      hashSink.add(slice);
+      offset += slice.length;
+      final pct = totalSize == 0 ? 1.0 : (offset / totalSize).clamp(0.0, 1.0);
       final secs = math.max(0.1, sw.elapsedMilliseconds / 1000.0);
       final kbps = (offset / 1024.0) / secs;
       onProgress?.call(
@@ -672,7 +786,8 @@ class SgDropBleClient {
     }
 
     onProgress?.call(0.99, '校验 SHA-256...');
-    final digest = sha256.convert(bytes).toString();
+    hashSink.close();
+    final digest = digestSink.value?.toString() ?? '';
     final finBody = Uint8List.fromList(
       utf8.encode(jsonEncode({'uploadId': uploadId, 'sha256': digest})),
     );
@@ -690,26 +805,137 @@ class SgDropBleClient {
     return DropItem.fromJson(finJson['item'] as Map<String, dynamic>);
   }
 
-  Future<Uint8List> downloadFile(
+  Future<File> downloadFileToTemp(
     String itemId,
-    int expectedSize, {
+    int expectedSize,
+    String expectedSha256, {
     void Function(double progress)? onProgress,
   }) async {
-    final resp = await _httpRequest(
-      'GET',
-      '/api/download/${Uri.encodeComponent(itemId)}',
-      timeout: const Duration(seconds: 180),
-      onReceiveBytes: (rxBytes) {
-        if (expectedSize > 0) {
-          onProgress?.call((rxBytes / (expectedSize + 256)).clamp(0.0, 0.99));
-        }
-      },
+    final ts = DateTime.now().microsecondsSinceEpoch;
+    final rand = math.Random().nextInt(0x7FFFFFFF);
+    final tempFile = File(
+      '${Directory.systemTemp.path}${Platform.pathSeparator}sg_drop_dl_${ts}_$rand.part',
     );
-    if (resp.statusCode != 200) {
-      throw StateError('下载失败 (HTTP ${resp.statusCode})');
+    final sink = tempFile.openWrite();
+    bool sinkClosed = false;
+
+    final digestSink = _DigestSink();
+    final hashSink = sha256.startChunkedConversion(digestSink);
+
+    try {
+      final path = '/api/download/${Uri.encodeComponent(itemId)}';
+      int received = 0;
+
+      if (expectedSize <= 0) {
+        final resp = await _httpRequest(
+          'GET',
+          path,
+          timeout: const Duration(seconds: 45),
+        );
+        if (resp.statusCode != 200) {
+          throw StateError('下载失败 (HTTP ${resp.statusCode})');
+        }
+        if (resp.body.isNotEmpty) {
+          sink.add(resp.body);
+          await sink.flush();
+          hashSink.add(resp.body);
+          received = resp.body.length;
+        }
+      } else {
+        while (received < expectedSize) {
+          final chunkEnd = math.min(received + _downloadChunkSize - 1, expectedSize - 1);
+          final expectedChunkLen = chunkEnd - received + 1;
+          final baseReceived = received;
+
+          _HttpResponseData? resp;
+          Object? lastErr;
+          for (int attempt = 1; attempt <= 3; attempt++) {
+            try {
+              final r = await _httpRequest(
+                'GET',
+                path,
+                extraHeaders: {'Range': 'bytes=$baseReceived-$chunkEnd'},
+                timeout: const Duration(seconds: 45),
+                onReceiveBytes: (rxBytes) {
+                  final chunkDone = math.min(rxBytes, expectedChunkLen);
+                  final pct = ((baseReceived + chunkDone) / expectedSize).clamp(0.0, 0.99);
+                  onProgress?.call(pct);
+                },
+              );
+              if (r.statusCode != 206 && r.statusCode != 200) {
+                throw StateError('下载分片失败 (HTTP ${r.statusCode})');
+              }
+              if (r.statusCode == 206 && r.body.isEmpty) {
+                throw StateError('下载分片返回空数据 ($baseReceived-$chunkEnd)');
+              }
+              resp = r;
+              break;
+            } catch (e) {
+              lastErr = e;
+              if (!isActive || attempt == 3) break;
+              await Future.delayed(Duration(milliseconds: 500 * attempt));
+            }
+          }
+          if (resp == null) {
+            throw lastErr ?? StateError('下载分片失败');
+          }
+
+          if (resp.statusCode == 200) {
+            final Uint8List slice;
+            if (baseReceived == 0) {
+              slice = resp.body;
+            } else if (resp.body.length > baseReceived) {
+              slice = Uint8List.sublistView(resp.body, baseReceived);
+            } else {
+              throw StateError('服务端返回 200 但长度不足 (${resp.body.length} / $expectedSize B)');
+            }
+            if (slice.isNotEmpty) {
+              sink.add(slice);
+              await sink.flush();
+              hashSink.add(slice);
+              received += slice.length;
+            }
+            onProgress?.call((received / expectedSize).clamp(0.0, 0.99));
+            break;
+          } else {
+            sink.add(resp.body);
+            await sink.flush();
+            hashSink.add(resp.body);
+            received += resp.body.length;
+            onProgress?.call((received / expectedSize).clamp(0.0, 0.99));
+          }
+        }
+        if (received != expectedSize) {
+          throw StateError('下载文件大小不匹配 ($received / $expectedSize B)');
+        }
+      }
+
+      await sink.flush();
+      await sink.close();
+      sinkClosed = true;
+
+      hashSink.close();
+      final actualSha = digestSink.value?.toString() ?? '';
+      final wantSha = expectedSha256.trim().toLowerCase();
+      if (wantSha.isNotEmpty && actualSha.toLowerCase() != wantSha) {
+        throw StateError('文件 SHA-256 校验失败，可能传输已损坏');
+      }
+
+      onProgress?.call(1.0);
+      return tempFile;
+    } catch (_) {
+      if (!sinkClosed) {
+        try {
+          await sink.close();
+        } catch (_) {}
+      }
+      try {
+        if (await tempFile.exists()) {
+          await tempFile.delete();
+        }
+      } catch (_) {}
+      rethrow;
     }
-    onProgress?.call(1.0);
-    return resp.body;
   }
 
   Future<void> deleteItem(String itemId) async {
@@ -719,11 +945,4 @@ class SgDropBleClient {
   Future<void> clearItems() async {
     await _httpRequest('DELETE', '/api/items');
   }
-}
-
-class TimeoutError extends Error {
-  final String message;
-  TimeoutError(this.message);
-  @override
-  String toString() => message;
 }
