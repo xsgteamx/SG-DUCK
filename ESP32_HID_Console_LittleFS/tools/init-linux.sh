@@ -68,6 +68,7 @@ echo " 脚本来源   : ${LOCAL_SRC:-$RAW_BASE}"
 echo "============================================================"
 
 mkdir -p "${BASE_DIR}/inbox" "${HOME}/.local/bin"
+PYTHON_BIN="$(command -v python3 || echo /usr/bin/python3)"
 
 FILES=(
   "sg_serial_bridge.py"
@@ -83,8 +84,12 @@ fetch_file() {
   local dst="${BASE_DIR}/${name}"
   if [[ -n "$LOCAL_SRC" ]]; then
     if [[ -f "${LOCAL_SRC}/${name}" ]]; then
-      cp -f "${LOCAL_SRC}/${name}" "$dst"
-      echo "[OK] 本地复制: ${name}"
+      if [[ ! "${LOCAL_SRC}/${name}" -ef "$dst" ]]; then
+        cp -f "${LOCAL_SRC}/${name}" "$dst"
+        echo "[OK] 本地复制: ${name}"
+      else
+        echo "[OK] 已在目标目录: ${name}"
+      fi
       return 0
     else
       echo "[SKIP] 本地未找到: ${LOCAL_SRC}/${name}"
@@ -166,24 +171,21 @@ if [[ "$DO_SUDO" -eq 1 ]]; then
     CUR_USER="$(id -un)"
     if sudo -n true 2>/dev/null || [[ -t 0 ]]; then
       sudo usermod -aG dialout "$CUR_USER" || true
-      echo 'KERNEL=="ttyACM*", MODE="0666"' | sudo tee /etc/udev/rules.d/99-sg-duck.rules >/dev/null
-      sudo udevadm control --reload-rules && sudo udevadm trigger || true
-      for p in /dev/ttyACM*; do [[ -e "$p" ]] && sudo chmod 666 "$p" || true; done
-      echo "[OK] 已放行 dialout 组与 /etc/udev/rules.d/99-sg-duck.rules"
+      echo 'KERNEL=="ttyACM*", GROUP="dialout", MODE="0660", TAG+="uaccess"' | sudo tee /etc/udev/rules.d/99-sg-duck.rules >/dev/null
+      sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=tty || true
+      echo "[OK] 已放行 dialout 组与 /etc/udev/rules.d/99-sg-duck.rules (0660 + uaccess)"
     else
       echo "[提示] 非交互终端无法输入 sudo 密码，请手动执行一次："
-      echo "       sudo usermod -aG dialout ${CUR_USER} && echo 'KERNEL==\"ttyACM*\", MODE=\"0666\"' | sudo tee /etc/udev/rules.d/99-sg-duck.rules && sudo udevadm control --reload-rules && sudo chmod 666 /dev/ttyACM*"
+      echo "       sudo usermod -aG dialout ${CUR_USER} && echo 'KERNEL==\"ttyACM*\", GROUP=\"dialout\", MODE=\"0660\", TAG+=\"uaccess\"' | sudo tee /etc/udev/rules.d/99-sg-duck.rules && sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=tty"
     fi
   fi
 fi
 
-echo "--- [4/5] 配置 systemd --user 开机自启（桥接 + SG-Drop 互传网页）---"
-if [[ "$DO_AUTOSTART" -eq 1 ]]; then
-  if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
-    # 确保 bridge 配置自动放行 drop=127.0.0.1:8089
-    CONF_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/sg-duck-bridge.conf"
-    mkdir -p "$(dirname "$CONF_FILE")" "${HOME}/.config/systemd/user"
-    python3 - "$CONF_FILE" <<'PY'
+echo "--- [4/5] 写入 SG-Drop 隧道放行配置并配置 systemd --user 开机自启 ---"
+# 无论是否启用 systemd --user，均确保 bridge 配置放行 drop=127.0.0.1:8089
+CONF_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/sg-duck-bridge.conf"
+mkdir -p "$(dirname "$CONF_FILE")"
+"${PYTHON_BIN}" - "$CONF_FILE" <<'PY'
 import sys
 from pathlib import Path
 conf = Path(sys.argv[1])
@@ -205,6 +207,10 @@ if not found:
 conf.write_text("\n".join(out) + "\n", encoding="utf-8")
 PY
 
+if [[ "$DO_AUTOSTART" -eq 1 ]]; then
+  if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+    mkdir -p "${HOME}/.config/systemd/user"
+
     if [[ -f "${BASE_DIR}/sg_drop.py" ]]; then
       HOST_LABEL="$(hostname -s 2>/dev/null || echo Linux-Host)"
       cat > "${HOME}/.config/systemd/user/sg-duck-drop.service" <<UNIT
@@ -214,8 +220,8 @@ After=default.target
 
 [Service]
 Type=simple
-WorkingDirectory=${BASE_DIR}
-ExecStart=/usr/bin/python3 -u ${BASE_DIR}/sg_drop.py --bind 127.0.0.1 --local-port 8088 --remote-port 8089 --local-name ${HOST_LABEL} --remote-name Peer --inbox ${BASE_DIR}/inbox
+WorkingDirectory="${BASE_DIR}"
+ExecStart="${PYTHON_BIN}" -u "${BASE_DIR}/sg_drop.py" --bind 127.0.0.1 --local-port 8088 --remote-port 8089 --local-name "${HOST_LABEL}" --remote-name Peer --inbox "${BASE_DIR}/inbox"
 Restart=always
 RestartSec=3
 
@@ -228,12 +234,27 @@ UNIT
       echo "[OK] sg-duck-drop.service 已启用 (http://127.0.0.1:8088)"
     fi
 
-    if ! systemctl --user is-enabled --quiet sg-duck-bridge.service 2>/dev/null; then
-      "${BASE_DIR}/sg-duck-console.sh" autostart
-    else
-      systemctl --user restart sg-duck-bridge.service
-      echo "[OK] sg-duck-bridge.service 已保持启用并重启"
-    fi
+    cat > "${HOME}/.config/systemd/user/sg-duck-bridge.service" <<UNIT
+[Unit]
+Description=SG-DUCK Zero-NIC Serial Bridge (SSH Tunnel)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory="${BASE_DIR}"
+Environment=SG_BRIDGE_DAEMON_CHILD=1
+ExecStart="${BASE_DIR}/sg-duck-console.sh" ssh
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+UNIT
+    systemctl --user daemon-reload
+    systemctl --user enable --now sg-duck-bridge.service
+    systemctl --user restart sg-duck-bridge.service
+    echo "[OK] sg-duck-bridge.service 已刷新配置并重启 (${BASE_DIR})"
+
     LINGER="$(loginctl show-user "$(id -un)" -p Linger 2>/dev/null | cut -d= -f2 || true)"
     if [[ "$LINGER" != "yes" ]]; then
       echo "[提示] 若需开机未登录桌面即启动，可执行：loginctl enable-linger $(id -un)"
@@ -245,7 +266,10 @@ fi
 
 echo "--- [5/5] 运行免硬件全链路自检 ---"
 if [[ "$DO_SELFTEST" -eq 1 ]]; then
-  python3 "${BASE_DIR}/sg_serial_bridge.py" selftest
+  "${PYTHON_BIN}" "${BASE_DIR}/sg_serial_bridge.py" selftest
+  if [[ -f "${BASE_DIR}/sg_drop.py" ]]; then
+    "${PYTHON_BIN}" "${BASE_DIR}/sg_drop.py" --selftest
+  fi
 fi
 
 echo ""

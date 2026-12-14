@@ -20,12 +20,15 @@ import os
 import re
 import shutil
 import signal
+import socket
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
 import uuid
 from http import HTTPStatus
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -35,6 +38,11 @@ VERSION = "1.0.0"
 DEFAULT_CHUNK_SIZE = 128 * 1024  # 128 KB：兼顾 921600 串口(~1.5s/片) 与 BLE(~6s/片)
 PEER_ONLINE_TTL = 8.0
 MAX_ITEMS = 120
+STALE_UPLOAD_TTL = 3600.0
+_PRUNE_INTERVAL = 300.0
+
+_ALLOWED_HOST_RE = re.compile(r"^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$", re.IGNORECASE)
+_ALLOWED_ORIGIN_RE = re.compile(r"^http://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$", re.IGNORECASE)
 
 
 def sanitize_filename(name: str) -> str:
@@ -92,18 +100,60 @@ class DropStore:
         self._items: List[Dict[str, Any]] = []
         self._uploads: Dict[str, Dict[str, Any]] = {}
         self._last_seen: Dict[str, float] = {"local": 0.0, "remote": 0.0}
+        self._last_prune: float = 0.0
 
         self._load_state()
-        self._cleanup_stale_tmp()
+        self.prune_stale_uploads()
 
-    def _cleanup_stale_tmp(self) -> None:
+    def prune_stale_uploads(self, max_age: float = STALE_UPLOAD_TTL) -> int:
         now = time.time()
-        for p in self.tmp_dir.glob("*.part"):
+        removed = 0
+        with self._lock:
+            self._last_prune = now
+            active_paths = set()
+            for uid, up in list(self._uploads.items()):
+                last_ts = float(up.get("updated_at", up.get("created_at", 0.0)))
+                if now - last_ts > max_age:
+                    self._uploads.pop(uid, None)
+                    try:
+                        up["tmp_path"].unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    removed += 1
+                else:
+                    active_paths.add(up["tmp_path"])
+            for p in self.tmp_dir.glob("*.part"):
+                if p in active_paths:
+                    continue
+                try:
+                    if now - p.stat().st_mtime > max_age:
+                        p.unlink(missing_ok=True)
+                        removed += 1
+                except OSError:
+                    pass
+        return removed
+
+    def _maybe_prune(self) -> None:
+        if time.time() - self._last_prune >= _PRUNE_INTERVAL:
+            self.prune_stale_uploads()
+
+    def _unlink_outbox_item(self, it: Dict[str, Any]) -> None:
+        if it.get("kind") != "file":
+            return
+        p = Path(it.get("path", ""))
+        if self.outbox_dir in p.parents:
             try:
-                if now - p.stat().st_mtime > 3600:
-                    p.unlink(missing_ok=True)
+                p.unlink(missing_ok=True)
             except OSError:
                 pass
+
+    def _trim_items_locked(self) -> None:
+        if len(self._items) <= MAX_ITEMS:
+            return
+        evicted = self._items[MAX_ITEMS:]
+        self._items = self._items[:MAX_ITEMS]
+        for it in evicted:
+            self._unlink_outbox_item(it)
 
     def _load_state(self) -> None:
         if not self.state_file.exists():
@@ -118,7 +168,8 @@ class DropStore:
                     if not fpath.is_file():
                         continue
                 valid.append(it)
-            self._items = valid[:MAX_ITEMS]
+            self._items = valid
+            self._trim_items_locked()
             self._rev = max(1, int(raw.get("rev", 1)))
         except Exception:
             self._items = []
@@ -154,6 +205,7 @@ class DropStore:
         return (ago <= PEER_ONLINE_TTL, ago)
 
     def get_snapshot(self, role: str) -> Dict[str, Any]:
+        self._maybe_prune()
         self.touch(role)
         peer_online, _ = self.is_peer_online(role)
         with self._lock:
@@ -172,6 +224,7 @@ class DropStore:
             }
 
     def poll(self, role: str, client_rev: int) -> Dict[str, Any]:
+        self._maybe_prune()
         self.touch(role)
         peer_online, _ = self.is_peer_online(role)
         with self._lock:
@@ -231,7 +284,7 @@ class DropStore:
         }
         with self._lock:
             self._items.insert(0, item)
-            self._items = self._items[:MAX_ITEMS]
+            self._trim_items_locked()
             self._bump_locked()
             self._save_state_locked()
             return self._public_item(item, role)
@@ -239,10 +292,12 @@ class DropStore:
     def init_upload(self, role: str, filename: str, size: int) -> Dict[str, Any]:
         if size < 0:
             raise ValueError("无效文件大小")
+        self.prune_stale_uploads()
         clean_name = sanitize_filename(filename)
         upload_id = uuid.uuid4().hex[:16]
         tmp_path = self.tmp_dir / f"{upload_id}.part"
         tmp_path.write_bytes(b"")
+        now = time.time()
         with self._lock:
             self._uploads[upload_id] = {
                 "id": upload_id,
@@ -252,7 +307,8 @@ class DropStore:
                 "received": 0,
                 "tmp_path": tmp_path,
                 "sha": hashlib.sha256(),
-                "created_at": time.time(),
+                "created_at": now,
+                "updated_at": now,
             }
         return {"uploadId": upload_id, "chunkSize": DEFAULT_CHUNK_SIZE, "filename": clean_name}
 
@@ -261,15 +317,20 @@ class DropStore:
             up = self._uploads.get(upload_id)
             if not up:
                 raise KeyError("上传会话不存在或已过期")
+            if offset < 0 or offset + len(data) > up["size"]:
+                raise ValueError(
+                    f"分片越界: offset={offset}, len={len(data)}, size={up['size']}"
+                )
             expected = up["received"]
             if offset == expected:
                 with open(up["tmp_path"], "ab") as fp:
                     fp.write(data)
                 up["sha"].update(data)
                 up["received"] += len(data)
+                up["updated_at"] = time.time()
             elif offset < expected and offset + len(data) <= expected:
                 # 幂等重传：分片之前已写入，直接确认
-                pass
+                up["updated_at"] = time.time()
             else:
                 raise ValueError(f"分片偏移不匹配: got={offset}, expected={expected}")
             return {"received": up["received"], "size": up["size"]}
@@ -319,7 +380,7 @@ class DropStore:
                 "acked": role == "remote",
             }
             self._items.insert(0, item)
-            self._items = self._items[:MAX_ITEMS]
+            self._trim_items_locked()
             self._bump_locked()
             self._save_state_locked()
             return self._public_item(item, role)
@@ -547,6 +608,7 @@ textarea:focus{border-color:var(--teal);box-shadow:0 0 0 3px rgba(0,137,123,.12)
   let uploading = false;
   let cancelFlag = false;
   let activeUploadId = null;
+  let activeUploadCtrl = null;
   let seenIncomingIds = new Set();
   let initialized = false;
 
@@ -587,6 +649,7 @@ textarea:focus{border-color:var(--teal);box-shadow:0 0 0 3px rgba(0,137,123,.12)
     $("countBadge").textContent = String(state.items.length);
     const list = $("itemList");
     if (!state.items.length) {
+      initialized = true;
       list.innerHTML = '<div class="empty">暂无记录。拖入文件或发送文字，两边网页会自动同步。</div>';
       return;
     }
@@ -769,58 +832,74 @@ textarea:focus{border-color:var(--teal);box-shadow:0 0 0 3px rgba(0,137,123,.12)
     activeUploadId = initData.uploadId;
     const chunkSize = initData.chunkSize || state.chunkSize;
 
-    let offset = 0;
-    while (offset < file.size) {
-      if (cancelFlag) {
-        await fetch(`/api/upload/cancel?id=${encodeURIComponent(activeUploadId)}`, { method: "POST" }).catch(() => {});
-        throw new Error("已取消传输");
-      }
-      const slice = file.slice(offset, offset + chunkSize);
-      const buf = await slice.arrayBuffer();
-
-      let ok = false;
-      let lastErr = null;
-      for (let attempt = 1; attempt <= 3; attempt++) {
-        try {
-          const ctrl = new AbortController();
-          const timer = setTimeout(() => ctrl.abort(), 60000);
-          const r = await fetch(`/api/upload/chunk?id=${encodeURIComponent(activeUploadId)}&offset=${offset}`, {
-            method: "POST",
-            headers: { "Content-Type": "application/octet-stream" },
-            body: buf,
-            signal: ctrl.signal
-          });
-          clearTimeout(timer);
-          if (!r.ok) throw new Error(`HTTP ${r.status}`);
-          ok = true;
-          break;
-        } catch (err) {
-          lastErr = err;
-          if (cancelFlag) break;
-          await new Promise(r => setTimeout(r, 800 * attempt));
+    try {
+      let offset = 0;
+      while (offset < file.size) {
+        if (cancelFlag) {
+          throw new Error("已取消传输");
         }
+        const slice = file.slice(offset, offset + chunkSize);
+        const buf = await slice.arrayBuffer();
+
+        let ok = false;
+        let lastErr = null;
+        for (let attempt = 1; attempt <= 3; attempt++) {
+          if (cancelFlag) break;
+          const ctrl = new AbortController();
+          activeUploadCtrl = ctrl;
+          const timer = setTimeout(() => ctrl.abort(), 60000);
+          try {
+            const r = await fetch(`/api/upload/chunk?id=${encodeURIComponent(activeUploadId)}&offset=${offset}`, {
+              method: "POST",
+              headers: { "Content-Type": "application/octet-stream" },
+              body: buf,
+              signal: ctrl.signal
+            });
+            clearTimeout(timer);
+            if (!r.ok) throw new Error(`HTTP ${r.status}`);
+            ok = true;
+            break;
+          } catch (err) {
+            clearTimeout(timer);
+            lastErr = err;
+            if (cancelFlag) break;
+            await new Promise(r => setTimeout(r, 800 * attempt));
+          } finally {
+            if (activeUploadCtrl === ctrl) activeUploadCtrl = null;
+          }
+        }
+        if (cancelFlag) throw new Error("已取消传输");
+        if (!ok) throw lastErr || new Error("分片上传失败");
+
+        offset += buf.byteLength;
+        const pct = file.size ? Math.min(100, (offset / file.size) * 100) : 100;
+        const elapsed = Math.max(0.1, (performance.now() - startTs) / 1000);
+        const kbps = (offset / 1024) / elapsed;
+        const remain = kbps > 0 ? Math.max(0, ((file.size - offset) / 1024) / kbps) : 0;
+        $("progressBar").style.width = `${pct.toFixed(1)}%`;
+        $("progressPct").textContent = `${pct.toFixed(0)}% (${(offset / 1024).toFixed(0)} / ${(file.size / 1024).toFixed(0)} KB)`;
+        $("progressSpeed").textContent = `${kbps.toFixed(1)} KB/s · 剩 ${remain.toFixed(0)}s`;
       }
-      if (!ok) throw lastErr || new Error("分片上传失败");
 
-      offset += buf.byteLength;
-      const pct = file.size ? Math.min(100, (offset / file.size) * 100) : 100;
-      const elapsed = Math.max(0.1, (performance.now() - startTs) / 1000);
-      const kbps = (offset / 1024) / elapsed;
-      const remain = kbps > 0 ? Math.max(0, ((file.size - offset) / 1024) / kbps) : 0;
-      $("progressBar").style.width = `${pct.toFixed(1)}%`;
-      $("progressPct").textContent = `${pct.toFixed(0)}% (${(offset / 1024).toFixed(0)} / ${(file.size / 1024).toFixed(0)} KB)`;
-      $("progressSpeed").textContent = `${kbps.toFixed(1)} KB/s · 剩 ${remain.toFixed(0)}s`;
+      if (cancelFlag) throw new Error("已取消传输");
+      $("progressSpeed").textContent = "校验完整性...";
+      const hash = await sha256Hex(file);
+      if (cancelFlag) throw new Error("已取消传输");
+      const finRes = await fetch("/api/upload/finish", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ uploadId: activeUploadId, sha256: hash })
+      });
+      if (!finRes.ok) throw new Error(await finRes.text());
+      activeUploadId = null;
+    } catch (err) {
+      if (activeUploadId) {
+        const cid = activeUploadId;
+        activeUploadId = null;
+        await fetch(`/api/upload/cancel?id=${encodeURIComponent(cid)}`, { method: "POST" }).catch(() => {});
+      }
+      throw cancelFlag ? new Error("已取消传输") : err;
     }
-
-    $("progressSpeed").textContent = "校验完整性...";
-    const hash = await sha256Hex(file);
-    const finRes = await fetch("/api/upload/finish", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ uploadId: activeUploadId, sha256: hash })
-    });
-    activeUploadId = null;
-    if (!finRes.ok) throw new Error(await finRes.text());
   }
 
   async function handleFiles(fileList) {
@@ -840,12 +919,18 @@ textarea:focus{border-color:var(--teal);box-shadow:0 0 0 3px rgba(0,137,123,.12)
     } finally {
       uploading = false;
       activeUploadId = null;
+      activeUploadCtrl = null;
       $("progressWrap").style.display = "none";
       $("fileInput").value = "";
     }
   }
 
-  $("cancelBtn").addEventListener("click", () => { cancelFlag = true; });
+  $("cancelBtn").addEventListener("click", () => {
+    cancelFlag = true;
+    if (activeUploadCtrl) {
+      try { activeUploadCtrl.abort(); } catch (_) {}
+    }
+  });
 
   const dz = $("dropzone");
   dz.addEventListener("click", () => $("fileInput").click());
@@ -924,6 +1009,7 @@ HTML_ETAG = '"' + hashlib.md5(HTML_BYTES).hexdigest()[:16] + '"'
 def make_handler(store: DropStore, role: str):
     class DropHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = 65
 
         def log_message(self, format: str, *args: Any) -> None:
             return
@@ -935,10 +1021,30 @@ def make_handler(store: DropStore, role: str):
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
-            self.wfile.write(raw)
+            if self.command != "HEAD":
+                self.wfile.write(raw)
 
         def _send_err(self, status: int, msg: str) -> None:
             self._send_json({"ok": False, "error": msg}, status=status)
+
+        def _check_security(self, require_json: bool = False) -> bool:
+            host = (self.headers.get("Host") or "").strip()
+            if not _ALLOWED_HOST_RE.match(host):
+                self._send_err(HTTPStatus.FORBIDDEN, "Forbidden Host")
+                return False
+            origin = self.headers.get("Origin")
+            if origin is not None and not _ALLOWED_ORIGIN_RE.match(origin.strip()):
+                self._send_err(HTTPStatus.FORBIDDEN, "Forbidden Origin")
+                return False
+            if require_json:
+                ctype = (self.headers.get("Content-Type") or "").strip().lower()
+                if not ctype.startswith("application/json"):
+                    self._send_err(
+                        HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                        "Content-Type must be application/json",
+                    )
+                    return False
+            return True
 
         def _read_body(self, max_bytes: int = 8 * 1024 * 1024) -> bytes:
             length = int(self.headers.get("Content-Length", "0"))
@@ -946,9 +1052,34 @@ def make_handler(store: DropStore, role: str):
                 raise ValueError(f"请求体过大: {length}")
             if length == 0:
                 return b""
-            return self.rfile.read(length)
+            buf = bytearray()
+            while len(buf) < length:
+                chunk = self.rfile.read(length - len(buf))
+                if not chunk:
+                    raise EOFError(f"请求体提前结束: expected={length}, got={len(buf)}")
+                buf.extend(chunk)
+            return bytes(buf)
+
+        def do_HEAD(self) -> None:
+            if not self._check_security():
+                return
+            parsed = urllib.parse.urlsplit(self.path)
+            path = parsed.path
+
+            if path == "/health":
+                self._send_json({"ok": True, "role": role, "version": VERSION})
+                return
+
+            if path.startswith("/api/download/"):
+                item_id = path.split("/api/download/", 1)[1].strip("/")
+                self._serve_download(item_id, head_only=True)
+                return
+
+            self._send_err(HTTPStatus.NOT_FOUND, "Not Found")
 
         def do_GET(self) -> None:
+            if not self._check_security():
+                return
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
@@ -983,7 +1114,7 @@ def make_handler(store: DropStore, role: str):
 
             if path.startswith("/api/download/"):
                 item_id = path.split("/api/download/", 1)[1].strip("/")
-                self._serve_download(item_id)
+                self._serve_download(item_id, head_only=False)
                 return
 
             if path == "/health":
@@ -992,7 +1123,7 @@ def make_handler(store: DropStore, role: str):
 
             self._send_err(HTTPStatus.NOT_FOUND, "Not Found")
 
-        def _serve_download(self, item_id: str) -> None:
+        def _serve_download(self, item_id: str, head_only: bool = False) -> None:
             it = store.get_file_item(item_id)
             if not it:
                 self._send_err(HTTPStatus.NOT_FOUND, "文件记录不存在")
@@ -1012,19 +1143,32 @@ def make_handler(store: DropStore, role: str):
                 try:
                     part = range_hdr[6:].split(",")[0].strip()
                     s_str, e_str = part.split("-", 1)
-                    if s_str:
-                        start = int(s_str)
-                        end = int(e_str) if e_str else file_size - 1
-                    else:
-                        suffix_len = int(e_str)
-                        start = max(0, file_size - suffix_len)
-                        end = file_size - 1
-                    if start < 0 or end >= file_size or start > end:
+                    if file_size == 0:
                         self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
-                        self.send_header("Content-Range", f"bytes */{file_size}")
+                        self.send_header("Content-Range", "bytes */0")
                         self.send_header("Content-Length", "0")
                         self.end_headers()
                         return
+                    if s_str:
+                        start = int(s_str)
+                        end = int(e_str) if e_str else file_size - 1
+                        if start < 0 or start >= file_size or start > end:
+                            self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                            self.send_header("Content-Range", f"bytes */{file_size}")
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                            return
+                        end = min(end, file_size - 1)
+                    else:
+                        suffix_len = int(e_str)
+                        if suffix_len <= 0:
+                            self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                            self.send_header("Content-Range", f"bytes */{file_size}")
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                            return
+                        start = max(0, file_size - suffix_len)
+                        end = file_size - 1
                     status = HTTPStatus.PARTIAL_CONTENT
                 except ValueError:
                     start, end, status = 0, file_size - 1, HTTPStatus.OK
@@ -1046,6 +1190,9 @@ def make_handler(store: DropStore, role: str):
             self.send_header("Content-Length", str(length))
             self.end_headers()
 
+            if head_only:
+                return
+
             if length > 0:
                 try:
                     with open(fpath, "rb") as fp:
@@ -1058,13 +1205,17 @@ def make_handler(store: DropStore, role: str):
                             self.wfile.write(chunk)
                             remaining -= len(chunk)
                     store.mark_acked(item_id)
-                except (BrokenPipeError, ConnectionResetError):
-                    pass
+                except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout, OSError):
+                    self.close_connection = True
 
         def do_POST(self) -> None:
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
+
+            require_json = path in ("/api/text", "/api/upload/init", "/api/upload/finish")
+            if not self._check_security(require_json=require_json):
+                return
 
             try:
                 if path == "/api/text":
@@ -1107,12 +1258,28 @@ def make_handler(store: DropStore, role: str):
                     return
 
                 self._send_err(HTTPStatus.NOT_FOUND, "Not Found")
+            except EOFError as exc:
+                self.close_connection = True
+                try:
+                    self._send_err(HTTPStatus.BAD_REQUEST, str(exc))
+                except OSError:
+                    pass
+            except (TimeoutError, socket.timeout):
+                self.close_connection = True
+                try:
+                    self._send_err(HTTPStatus.REQUEST_TIMEOUT, "请求超时")
+                except OSError:
+                    pass
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
             except (ValueError, KeyError, json.JSONDecodeError) as exc:
                 self._send_err(HTTPStatus.BAD_REQUEST, str(exc))
             except Exception as exc:
                 self._send_err(HTTPStatus.INTERNAL_SERVER_ERROR, str(exc))
 
         def do_DELETE(self) -> None:
+            if not self._check_security():
+                return
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
             if path == "/api/items":
@@ -1134,6 +1301,233 @@ class ReusableThreadingHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
 
 
+def _raw_http_request(port: int, raw: bytes) -> bytes:
+    with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+        sock.sendall(raw)
+        sock.shutdown(socket.SHUT_WR)
+        resp = bytearray()
+        while True:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            resp.extend(chunk)
+    return bytes(resp)
+
+
+def run_selftest() -> None:
+    print("=== 运行 SG-Drop 自检 ===")
+    with tempfile.TemporaryDirectory() as td:
+        store = DropStore(Path(td) / "inbox", local_name="LocalTest", remote_name="RemoteTest")
+        srv_local = ReusableThreadingHTTPServer(("127.0.0.1", 0), make_handler(store, "local"))
+        srv_remote = ReusableThreadingHTTPServer(("127.0.0.1", 0), make_handler(store, "remote"))
+        local_port = srv_local.server_address[1]
+        remote_port = srv_remote.server_address[1]
+        t_local = threading.Thread(target=srv_local.serve_forever, daemon=True)
+        t_remote = threading.Thread(target=srv_remote.serve_forever, daemon=True)
+        t_local.start()
+        t_remote.start()
+        try:
+            # 1) Truncated chunk EOF + retry recovery + oversize rejection
+            payload = os.urandom(2048)
+            sha_hex = hashlib.sha256(payload).hexdigest()
+
+            conn = HTTPConnection("127.0.0.1", remote_port, timeout=5)
+            conn.request(
+                "POST",
+                "/api/upload/init",
+                body=json.dumps({"filename": "retry_test.bin", "size": len(payload)}).encode("utf-8"),
+                headers={"Host": "127.0.0.1", "Content-Type": "application/json"},
+            )
+            r = conn.getresponse()
+            init_body = json.loads(r.read().decode("utf-8"))
+            assert r.status == 200 and init_body.get("ok"), f"init failed: {r.status} {init_body}"
+            uid = init_body["uploadId"]
+            conn.close()
+
+            # Send truncated first chunk (claims 1024 bytes, closes write side after 400 bytes)
+            trunc_req = (
+                f"POST /api/upload/chunk?id={uid}&offset=0 HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{remote_port}\r\n"
+                f"Content-Type: application/octet-stream\r\n"
+                f"Content-Length: 1024\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("ascii") + payload[:400]
+            trunc_resp = _raw_http_request(remote_port, trunc_req)
+            assert b"400" in trunc_resp.splitlines()[0], f"expected 400 on truncated chunk, got: {trunc_resp[:120]!r}"
+            assert store._uploads[uid]["received"] == 0, "truncated chunk must not advance received"
+
+            # Retry full chunk 0 -> succeeds
+            conn = HTTPConnection("127.0.0.1", remote_port, timeout=5)
+            conn.request(
+                "POST",
+                f"/api/upload/chunk?id={uid}&offset=0",
+                body=payload[:1024],
+                headers={"Host": "127.0.0.1", "Content-Type": "application/octet-stream"},
+            )
+            r = conn.getresponse()
+            body0 = json.loads(r.read().decode("utf-8"))
+            assert r.status == 200 and body0["received"] == 1024, f"retry chunk0 failed: {r.status} {body0}"
+
+            # Oversize chunk beyond declared size -> rejected 400
+            conn.request(
+                "POST",
+                f"/api/upload/chunk?id={uid}&offset=1024",
+                body=b"X" * 1500,
+                headers={"Host": "127.0.0.1", "Content-Type": "application/octet-stream"},
+            )
+            r = conn.getresponse()
+            _ = r.read()
+            assert r.status == 400, f"oversize chunk should be rejected, got {r.status}"
+
+            # Second chunk + finish
+            conn.request(
+                "POST",
+                f"/api/upload/chunk?id={uid}&offset=1024",
+                body=payload[1024:],
+                headers={"Host": "127.0.0.1", "Content-Type": "application/octet-stream"},
+            )
+            r = conn.getresponse()
+            body1 = json.loads(r.read().decode("utf-8"))
+            assert r.status == 200 and body1["received"] == 2048
+
+            conn.request(
+                "POST",
+                "/api/upload/finish",
+                body=json.dumps({"uploadId": uid, "sha256": sha_hex}).encode("utf-8"),
+                headers={"Host": "127.0.0.1", "Content-Type": "application/json"},
+            )
+            r = conn.getresponse()
+            fin = json.loads(r.read().decode("utf-8"))
+            assert r.status == 200 and fin.get("ok"), f"finish failed: {r.status} {fin}"
+            item_id = fin["item"]["id"]
+            conn.close()
+            print("[PASS] 分片半截 EOF 不提交 + 重试恢复 + 越界拒绝测试通过")
+
+            # 2) Host / Origin / Content-Type security checks
+            # Allow bare Host: 127.0.0.1 (Flutter client)
+            raw_ok = _raw_http_request(
+                remote_port,
+                b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            )
+            assert b"200" in raw_ok.splitlines()[0], f"bare Host 127.0.0.1 rejected: {raw_ok[:120]!r}"
+
+            # Reject evil Host
+            raw_bad_host = _raw_http_request(
+                remote_port,
+                b"GET /api/info HTTP/1.1\r\nHost: evil.example.com:8088\r\nConnection: close\r\n\r\n",
+            )
+            assert b"403" in raw_bad_host.splitlines()[0], f"bad Host not rejected: {raw_bad_host[:120]!r}"
+
+            # Reject evil Origin
+            raw_bad_origin = _raw_http_request(
+                remote_port,
+                f"GET /api/info HTTP/1.1\r\nHost: 127.0.0.1:{remote_port}\r\nOrigin: https://evil.example.com\r\nConnection: close\r\n\r\n".encode("ascii"),
+            )
+            assert b"403" in raw_bad_origin.splitlines()[0], f"bad Origin not rejected: {raw_bad_origin[:120]!r}"
+
+            # Allow localhost Origin
+            raw_ok_origin = _raw_http_request(
+                remote_port,
+                f"GET /health HTTP/1.1\r\nHost: localhost:{remote_port}\r\nOrigin: http://localhost:{remote_port}\r\nConnection: close\r\n\r\n".encode("ascii"),
+            )
+            assert b"200" in raw_ok_origin.splitlines()[0], f"valid Origin rejected: {raw_ok_origin[:120]!r}"
+
+            # Reject non-JSON Content-Type on JSON POST endpoints
+            for ep in ("/api/text", "/api/upload/init", "/api/upload/finish"):
+                conn = HTTPConnection("127.0.0.1", remote_port, timeout=5)
+                conn.request(
+                    "POST",
+                    ep,
+                    body=b'{"text":"csrf"}',
+                    headers={"Host": f"127.0.0.1:{remote_port}", "Content-Type": "text/plain"},
+                )
+                r = conn.getresponse()
+                _ = r.read()
+                conn.close()
+                assert r.status == 415, f"{ep} accepted non-JSON Content-Type: {r.status}"
+            print("[PASS] Host / Origin / Content-Type 安全校验测试通过")
+
+            # 3) Range clamping + HEAD support
+            conn = HTTPConnection("127.0.0.1", remote_port, timeout=5)
+            conn.request("HEAD", "/health", headers={"Host": "127.0.0.1"})
+            r = conn.getresponse()
+            h_body = r.read()
+            assert r.status == 200 and h_body == b"", f"HEAD /health failed: {r.status} {h_body!r}"
+
+            conn.request("HEAD", f"/api/download/{item_id}", headers={"Host": "127.0.0.1"})
+            r = conn.getresponse()
+            d_head_body = r.read()
+            assert r.status == 200 and d_head_body == b""
+            assert int(r.getheader("Content-Length", "-1")) == len(payload)
+            assert r.getheader("Accept-Ranges") == "bytes"
+
+            conn.request(
+                "GET",
+                f"/api/download/{item_id}",
+                headers={"Host": "127.0.0.1", "Range": "bytes=0-1048575"},
+            )
+            r = conn.getresponse()
+            clamped = r.read()
+            assert r.status == 206, f"expected 206 on clamped Range, got {r.status}"
+            assert r.getheader("Content-Range") == f"bytes 0-{len(payload) - 1}/{len(payload)}"
+            assert clamped == payload
+
+            conn.request(
+                "GET",
+                f"/api/download/{item_id}",
+                headers={"Host": "127.0.0.1", "Range": f"bytes={len(payload)}-{len(payload) + 100}"},
+            )
+            r = conn.getresponse()
+            _ = r.read()
+            assert r.status == 416, f"expected 416 when start >= size, got {r.status}"
+            conn.close()
+            print("[PASS] Range 越界截断 (RFC 9110) + HEAD 接口测试通过")
+
+            # 4) MAX_ITEMS outbox eviction cleanup (evicts outbox files, preserves inbox files)
+            inbox_item_path = Path(store.get_file_item(item_id)["path"])
+            assert inbox_item_path.is_file()
+            out_up = store.init_upload("local", "evict_me.bin", 16)
+            store.append_chunk(out_up["uploadId"], 0, b"0123456789abcdef")
+            out_item = store.finish_upload(out_up["uploadId"])
+            out_path = Path(store.get_file_item(out_item["id"])["path"])
+            assert out_path.is_file() and store.outbox_dir in out_path.parents
+
+            for i in range(MAX_ITEMS):
+                store.add_text("local", f"msg-{i}")
+            assert not out_path.exists(), "evicted outbox file should be unlinked"
+            assert inbox_item_path.is_file(), "evicted inbox file must remain on disk"
+            print("[PASS] MAX_ITEMS 淘汰自动清理 outbox 临时文件（保留 inbox 文件）测试通过")
+
+            # 5) Stale .part and _uploads pruning
+            stale_up = store.init_upload("local", "abandoned.bin", 100)
+            stale_uid = stale_up["uploadId"]
+            stale_part = store._uploads[stale_uid]["tmp_path"]
+            old_ts = time.time() - (STALE_UPLOAD_TTL + 120)
+            store._uploads[stale_uid]["created_at"] = old_ts
+            store._uploads[stale_uid]["updated_at"] = old_ts
+            os.utime(stale_part, (old_ts, old_ts))
+
+            orphan_part = store.tmp_dir / "orphan_stale.part"
+            orphan_part.write_bytes(b"stale")
+            os.utime(orphan_part, (old_ts, old_ts))
+
+            fresh_up = store.init_upload("local", "fresh.bin", 100)
+            fresh_part = store._uploads[fresh_up["uploadId"]]["tmp_path"]
+            assert stale_uid not in store._uploads, "stale upload session should be pruned"
+            assert not stale_part.exists(), "stale session .part should be deleted"
+            assert not orphan_part.exists(), "orphan stale .part should be deleted"
+            assert fresh_part.is_file(), "fresh .part should remain"
+            store.cancel_upload(fresh_up["uploadId"])
+            assert not fresh_part.exists()
+            print("[PASS] 过期上传会话与残留 .part 文件清理测试通过")
+        finally:
+            srv_local.shutdown()
+            srv_remote.shutdown()
+            srv_local.server_close()
+            srv_remote.server_close()
+    print("=== SG-Drop 自检全部通过 ===")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="SG-Drop 双端仿 LocalSend 免网卡网页互传服务")
     parser.add_argument("--bind", default="127.0.0.1", help="监听地址（默认 127.0.0.1，零外网暴露）")
@@ -1146,7 +1540,12 @@ def main() -> None:
         default=str(Path(__file__).resolve().parent / "inbox"),
         help="收件箱保存目录（默认同目录 inbox/）",
     )
+    parser.add_argument("--selftest", action="store_true", help="运行免硬件自检并退出")
     args = parser.parse_args()
+
+    if args.selftest:
+        run_selftest()
+        return
 
     store = DropStore(
         inbox_dir=Path(args.inbox),

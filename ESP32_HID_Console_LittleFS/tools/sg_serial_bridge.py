@@ -458,11 +458,11 @@ class BleByteStream(ByteStream):
 
     def read(self, size: int) -> bytes:
         if not self._rx_buf:
-            if self._disconnected.is_set():
-                time.sleep(0.05)
-                return b""
             try:
-                chunk = self._rx_q.get(timeout=0.05)
+                if self._disconnected.is_set():
+                    chunk = self._rx_q.get_nowait()
+                else:
+                    chunk = self._rx_q.get(timeout=0.05)
                 self._rx_buf.extend(chunk)
                 # 合并队列里已到达的数据块，减少上层循环次数
                 while len(self._rx_buf) < size:
@@ -471,6 +471,8 @@ class BleByteStream(ByteStream):
                     except queue.Empty:
                         break
             except queue.Empty:
+                if self._disconnected.is_set():
+                    raise EOFError("BLE 连接已断开")
                 return b""
         out = bytes(self._rx_buf[:size])
         del self._rx_buf[:size]
@@ -596,9 +598,12 @@ class _PosixTermiosSerial:
         if not r:
             return b""
         try:
-            return os.read(self._fd, size)
+            data = os.read(self._fd, size)
         except BlockingIOError:
             return b""
+        if data == b"":
+            raise OSError("serial device disconnected (EOF)")
+        return data
 
     def write(self, data: bytes) -> int:
         if self._fd < 0 or not data:
@@ -776,9 +781,13 @@ class ReliableSerialLink:
         max_frame_payload: Optional[int] = None,
         window_size: Optional[int] = None,
         retransmit_timeout: Optional[float] = None,
+        on_reset=None,
+        on_disconnect=None,
     ):
         self.stream = stream
         self.on_message = on_message
+        self.on_reset = on_reset
+        self.on_disconnect = on_disconnect
         self.verbose = verbose
 
         is_ble = getattr(stream, "role", "") == "ble"
@@ -802,6 +811,8 @@ class ReliableSerialLink:
 
         self._rx_buf = bytearray()
         self._stop = threading.Event()
+        self.disconnected = threading.Event()
+        self.disconnect_error: Optional[Exception] = None
 
         self.stats = {
             "tx_frames": 0,
@@ -834,8 +845,10 @@ class ReliableSerialLink:
         self._stop.set()
         with self._window_cond:
             self._window_cond.notify_all()
-        self._rx_thread.join(timeout=1.0)
-        self._retx_thread.join(timeout=1.0)
+        if self._rx_thread.is_alive():
+            self._rx_thread.join(timeout=1.0)
+        if self._retx_thread.is_alive():
+            self._retx_thread.join(timeout=1.0)
 
     def _pack_frame(self, ftype: int, flags: int, seq: int, ack: int, sid: int, body: bytes) -> bytes:
         hdr = struct.pack(LINK_HEADER_FMT, ftype, flags, seq & 0xFFFF, ack & 0xFFFF, sid & 0xFFFF)
@@ -939,11 +952,36 @@ class ReliableSerialLink:
                 except Exception:
                     pass
 
+    def _mark_disconnected(self, err: Exception) -> None:
+        if self._stop.is_set():
+            return
+        if self.disconnect_error is None:
+            self.disconnect_error = err
+        self.disconnected.set()
+        self._stop.set()
+        with self._window_cond:
+            self._window_cond.notify_all()
+        self._reset_event.set()
+        with self._lock:
+            for ev, _ in self._pong_events.values():
+                ev.set()
+        if self.on_disconnect is not None:
+            try:
+                self.on_disconnect(err)
+            except Exception:
+                pass
+
     def _rx_loop(self) -> None:
         reasm = bytearray()
+        fatal_excs = (EOFError, OSError) + ((serial.SerialException,) if serial is not None else ())
         while not self._stop.is_set():
             try:
                 data = self.stream.read(1024)
+            except fatal_excs as e:
+                if not self._stop.is_set():
+                    print(f"[link] 底层链路已断开: {e}", file=sys.stderr)
+                    self._mark_disconnected(e)
+                break
             except Exception as e:
                 if not self._stop.is_set() and self.verbose:
                     print(f"[link] 串口读取异常: {e}", file=sys.stderr)
@@ -1004,6 +1042,12 @@ class ReliableSerialLink:
                 self._window_cond.notify_all()
                 my_sid = self.session_id
             reasm.clear()
+            if self.on_reset is not None:
+                try:
+                    self.on_reset()
+                except Exception as e:
+                    if self.verbose:
+                        print(f"[link] on_reset 回调异常: {e}", file=sys.stderr)
             self._raw_write(self._pack_frame(FT_RESET_ACK, 0, 0, 0, my_sid, b""))
             return
 
@@ -1035,6 +1079,7 @@ class ReliableSerialLink:
         if ftype == FT_DATA:
             self._process_ack(ack)
             deliver = None
+            peer_reset = False
             with self._lock:
                 if self.peer_session_id == 0:
                     self.peer_session_id = sid
@@ -1043,6 +1088,7 @@ class ReliableSerialLink:
                     self.peer_session_id = sid
                     self.rx_expected_seq = 0
                     reasm.clear()
+                    peer_reset = True
 
                 expected = self.rx_expected_seq
                 if seq == expected:
@@ -1056,6 +1102,12 @@ class ReliableSerialLink:
                 ack_to_send = self.rx_expected_seq
                 my_sid = self.session_id
 
+            if peer_reset and self.on_reset is not None:
+                try:
+                    self.on_reset()
+                except Exception as e:
+                    if self.verbose:
+                        print(f"[link] on_reset 回调异常: {e}", file=sys.stderr)
             self._send_ack(ack_to_send, my_sid)
             if deliver is not None:
                 try:
@@ -1098,7 +1150,13 @@ class MuxTunnel:
         self.allow_socks5 = allow_socks5
         self.allow_private = allow_private
 
-        self.link = ReliableSerialLink(stream, self._on_mux_msg, verbose=verbose)
+        self.link = ReliableSerialLink(
+            stream,
+            self._on_mux_msg,
+            verbose=verbose,
+            on_reset=self._on_link_reset,
+            on_disconnect=self._on_link_disconnect,
+        )
         self._streams: Dict[int, socket.socket] = {}
         self._stream_txq: Dict[int, queue.Queue] = {}  # None=CLOSE, b""=EOF, bytes=DATA
         self._stream_eof: Dict[int, List[bool]] = {}   # [local_eof, remote_eof]
@@ -1108,58 +1166,125 @@ class MuxTunnel:
         self._stop = threading.Event()
         self._server_socks: List[socket.socket] = []
 
+    def _bind_listener(self, bind_host: str, bind_port: int) -> socket.socket:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            srv.bind((bind_host, bind_port))
+            srv.settimeout(0.5)
+        except Exception:
+            srv.close()
+            raise
+        return srv
+
+    def _on_link_reset(self) -> None:
+        self._close_all_streams(notify_peer=False)
+
+    def _on_link_disconnect(self, _err: Exception) -> None:
+        self._close_all_streams(notify_peer=False)
+
+    def _close_all_streams(self, notify_peer: bool = False) -> None:
+        with self._lock:
+            sids = list(self._streams.keys())
+            socks = list(self._streams.values())
+            qs = list(self._stream_txq.values())
+            waiters = list(self._open_waiters.values())
+            self._streams.clear()
+            self._stream_txq.clear()
+            self._stream_eof.clear()
+            self._open_waiters.clear()
+        for ev, box in waiters:
+            if not box:
+                box.append("link_reset")
+            ev.set()
+        sent_close = False
+        if notify_peer and sids and not self.link.disconnected.is_set():
+            for sid in sids:
+                try:
+                    self._send_mux(MSG_CLOSE, sid, timeout=0.3)
+                    sent_close = True
+                except Exception:
+                    break
+            if sent_close:
+                try:
+                    self.link.flush(timeout=0.3)
+                except Exception:
+                    pass
+        for q in qs:
+            q.put(None)
+        for sock in socks:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+            try:
+                sock.close()
+            except Exception:
+                pass
+
     def start(self, do_handshake: bool = False) -> None:
+        bound_listens: List[Tuple[socket.socket, str, int, str]] = []
+        bound_s5: Optional[Tuple[socket.socket, str, int]] = None
+        try:
+            for bind_host, bind_port, target_name in self.listens:
+                srv = self._bind_listener(bind_host, bind_port)
+                self._server_socks.append(srv)
+                bound_listens.append((srv, bind_host, bind_port, target_name))
+            if self.socks5_listen is not None:
+                s5_host, s5_port = self.socks5_listen
+                srv = self._bind_listener(s5_host, s5_port)
+                self._server_socks.append(srv)
+                bound_s5 = (srv, s5_host, s5_port)
+        except Exception:
+            for s in self._server_socks:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+            self._server_socks.clear()
+            raise
+
         self.link.start()
         if do_handshake:
             ok = self.link.handshake(timeout=6.0)
             print(f"[tunnel] 链路握手{'成功' if ok else '超时（将继续等待对端上线）'}")
-        for bind_host, bind_port, target_name in self.listens:
+        for srv, bind_host, bind_port, target_name in bound_listens:
+            srv.listen(16)
             t = threading.Thread(
                 target=self._accept_loop,
-                args=(bind_host, bind_port, target_name),
+                args=(srv, bind_host, bind_port, target_name),
                 daemon=True,
             )
             t.start()
-        if self.socks5_listen is not None:
+        if bound_s5 is not None:
+            srv, s5_host, s5_port = bound_s5
+            srv.listen(32)
             t = threading.Thread(
                 target=self._socks5_accept_loop,
-                args=(self.socks5_listen[0], self.socks5_listen[1]),
+                args=(srv, s5_host, s5_port),
                 daemon=True,
             )
             t.start()
 
-    def flush(self, timeout: float = 3.0) -> bool:
-        """等待在途窗口全部被对端 ACK，避免关闭链路前丢掉最后的回执帧。"""
-        deadline = time.monotonic() + timeout
-        with self._window_cond:
-            while self._tx_window and not self._stop.is_set():
-                rem = deadline - time.monotonic()
-                if rem <= 0:
-                    return False
-                self._window_cond.wait(timeout=min(0.1, rem))
-            return not self._tx_window
-
     def stop(self) -> None:
+        already_stopped = self._stop.is_set()
+        self._close_all_streams(
+            notify_peer=(not already_stopped and not self.link.disconnected.is_set())
+        )
         self._stop.set()
         for s in self._server_socks:
             try:
                 s.close()
             except Exception:
                 pass
-        with self._lock:
-            for q in list(self._stream_txq.values()):
-                q.put(None)
-            self._stream_txq.clear()
-            for sock in list(self._streams.values()):
-                try:
-                    sock.close()
-                except Exception:
-                    pass
-            self._streams.clear()
+        self._server_socks.clear()
         self.link.stop()
 
-    def _send_mux(self, mtype: int, stream_id: int, data: bytes = b"") -> None:
-        self.link.send_reliable(struct.pack(">BH", mtype, stream_id & 0xFFFF) + data)
+    def _send_mux(self, mtype: int, stream_id: int, data: bytes = b"", timeout: float = 15.0) -> None:
+        self.link.send_reliable(struct.pack(">BH", mtype, stream_id & 0xFFFF) + data, timeout=timeout)
 
     def _alloc_stream_id(self) -> int:
         # 双向隧道按 session_id 大小拆奇偶流号，避免两端同时分配到同一个 sid
@@ -1176,13 +1301,7 @@ class MuxTunnel:
                 if sid not in self._streams and sid not in self._open_waiters and sid not in self._stream_txq:
                     return sid
 
-    def _accept_loop(self, bind_host: str, bind_port: int, target_name: str) -> None:
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind((bind_host, bind_port))
-        srv.listen(16)
-        srv.settimeout(0.5)
-        self._server_socks.append(srv)
+    def _accept_loop(self, srv: socket.socket, bind_host: str, bind_port: int, target_name: str) -> None:
         print(f"[tunnel] 本地监听 {bind_host}:{bind_port}  ==>  对端目标 '{target_name}'")
         while not self._stop.is_set():
             try:
@@ -1299,14 +1418,19 @@ class MuxTunnel:
                     pass
 
     def _pump_socket_to_serial(self, sid: int, conn: socket.socket) -> None:
-        conn.settimeout(0.5)
+        conn.settimeout(None)
         errored = False
         try:
             while not self._stop.is_set():
                 try:
-                    data = conn.recv(2048)
-                except socket.timeout:
+                    r, _, _ = select.select([conn], [], [], 0.5)
+                except (OSError, ValueError):
+                    errored = True
+                    break
+                if not r:
                     continue
+                try:
+                    data = conn.recv(2048)
                 except OSError:
                     errored = True
                     break
@@ -1407,13 +1531,7 @@ class MuxTunnel:
             buf.extend(chunk)
         return bytes(buf)
 
-    def _socks5_accept_loop(self, bind_host: str, bind_port: int) -> None:
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind((bind_host, bind_port))
-        srv.listen(32)
-        srv.settimeout(0.5)
-        self._server_socks.append(srv)
+    def _socks5_accept_loop(self, srv: socket.socket, bind_host: str, bind_port: int) -> None:
         print(f"[socks5] 本地 SOCKS5 代理监听 {bind_host}:{bind_port}  ==>  经串口/BLE 动态出网")
         while not self._stop.is_set():
             try:
@@ -1486,6 +1604,7 @@ class MuxTunnel:
                 pass
             return
 
+        conn.settimeout(None)
         self._attach_stream(sid, conn, q)
         if self.verbose:
             print(f"[socks5] 代理流 #{sid}: {addr[0]}:{addr[1]} -> {dst_host}:{dst_port}")
@@ -2418,6 +2537,98 @@ def run_selftest() -> None:
         stop_banner.set()
         banner_srv.close()
 
+    # 8) 测试 FT_RESET 清理陈旧流（防止重连后 sid_collision）
+    hold_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    hold_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    hold_srv.bind(("127.0.0.1", 0))
+    hold_port = hold_srv.getsockname()[1]
+    hold_srv.listen(4)
+    stop_hold = threading.Event()
+    held_conns: List[socket.socket] = []
+
+    def hold_loop():
+        hold_srv.settimeout(0.2)
+        while not stop_hold.is_set():
+            try:
+                c, _ = hold_srv.accept()
+                held_conns.append(c)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+
+    threading.Thread(target=hold_loop, daemon=True).start()
+    q_rs_a: queue.Queue = queue.Queue()
+    q_rs_b: queue.Queue = queue.Queue()
+    rs_srv = MuxTunnel(_LossyPipeStream(q_rs_a, q_rs_b, drop_rate=0.0), [], {"hold": ("127.0.0.1", hold_port)})
+    rs_cli = MuxTunnel(_LossyPipeStream(q_rs_b, q_rs_a, drop_rate=0.0), [], {})
+    rs_srv.start(do_handshake=False)
+    rs_cli.start(do_handshake=True)
+    try:
+        rs_cli._next_sid = 100
+        sid1, _q1, reason1 = rs_cli._open_remote_stream("hold", timeout=3.0)
+        assert sid1 is not None and reason1 == "OK", f"initial open failed: {reason1}"
+        assert sid1 in rs_srv._streams, "server should hold open stream"
+        # Simulate abrupt client restart (FT_RESET without MSG_CLOSE) reusing same sid
+        rs_cli._close_all_streams(notify_peer=False)
+        assert rs_cli.link.handshake(timeout=3.0), "reset handshake failed"
+        time.sleep(0.1)
+        assert not rs_srv._streams, f"stale streams leaked after FT_RESET: {list(rs_srv._streams.keys())}"
+        rs_cli._next_sid = sid1
+        sid2, _q2, reason2 = rs_cli._open_remote_stream("hold", timeout=3.0)
+        assert sid2 == sid1 and reason2 == "OK", f"reopen after reset failed (sid_collision?): sid={sid2}, reason={reason2}"
+        print("[PASS] 链路 FT_RESET 自动清理陈旧流与防 sid_collision 测试通过")
+    finally:
+        rs_cli.stop()
+        rs_srv.stop()
+        stop_hold.set()
+        hold_srv.close()
+        for c in held_conns:
+            try:
+                c.close()
+            except Exception:
+                pass
+
+    # 9) 测试底层断链异常（EOFError/OSError）快速传播至 ReliableSerialLink.disconnected
+    class _DisconnectStream(ByteStream):
+        def read(self, size: int) -> bytes:
+            raise EOFError("simulated unplug")
+
+        def write(self, data: bytes) -> int:
+            return len(data)
+
+    dlink = ReliableSerialLink(_DisconnectStream(), lambda _: None)
+    dlink.start()
+    try:
+        assert dlink.disconnected.wait(timeout=2.0), "disconnect event was not set"
+        assert isinstance(dlink.disconnect_error, EOFError)
+        print("[PASS] 底层断链异常 (EOFError/OSError) 快速退出传播测试通过")
+    finally:
+        dlink.stop()
+
+    # 10) 测试端口冲突在 MuxTunnel.start() 同步失败（不静默吞错）
+    busy_s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+        busy_s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+    busy_s.bind(("127.0.0.1", 0))
+    busy_port = busy_s.getsockname()[1]
+    busy_s.listen(1)
+    try:
+        q_pc_a: queue.Queue = queue.Queue()
+        q_pc_b: queue.Queue = queue.Queue()
+        conflict_tun = MuxTunnel(_LossyPipeStream(q_pc_a, q_pc_b, drop_rate=0.0), [("127.0.0.1", busy_port, "echo")], {})
+        raised = False
+        try:
+            conflict_tun.start(do_handshake=False)
+        except OSError:
+            raised = True
+        finally:
+            conflict_tun.stop()
+        assert raised, "MuxTunnel.start() should fail synchronously on port conflict"
+        print("[PASS] MuxTunnel.start() 监听端口冲突同步报错测试通过")
+    finally:
+        busy_s.close()
+
 
 # ===================== 参数解析与入口 =====================
 def parse_listen_spec(spec: str) -> Tuple[str, int, str]:
@@ -2657,8 +2868,10 @@ def main() -> None:
             try:
                 if args.mode == "server":
                     print(f"[ping-server] 监听 {ep_desc}，等待对端 ping（Ctrl+C 退出）...")
-                    while True:
-                        time.sleep(0.5)
+                    while not link.disconnected.is_set():
+                        link.disconnected.wait(timeout=0.5)
+                    print(f"[ping-server] 底层链路已断开: {link.disconnect_error}", file=sys.stderr)
+                    sys.exit(2)
                 else:
                     print(f"[ping-client] 正在通过 {ep_desc} 探测对端...")
                     for i in range(args.count):
@@ -2703,8 +2916,10 @@ def main() -> None:
                 if args.allow_socks5:
                     print(f"[socks5-exit] 已开启本机动态出网出口 (allow_private={args.allow_private})")
                 print(f"[tunnel] 链路已就绪：{ep_desc}，按 Ctrl+C 退出。")
-                while True:
-                    time.sleep(1.0)
+                while not tun.link.disconnected.is_set():
+                    tun.link.disconnected.wait(timeout=0.5)
+                print(f"[tunnel] 底层链路已断开: {tun.link.disconnect_error}", file=sys.stderr)
+                sys.exit(2)
             finally:
                 tun.stop()
 
@@ -2726,8 +2941,10 @@ def main() -> None:
                 tun.start(do_handshake=True)
                 print(f"[socks5] 用法示例：ALL_PROXY=socks5h://{h}:{p} curl https://ipinfo.io （按 Ctrl+C 退出）")
             try:
-                while True:
-                    time.sleep(1.0)
+                while not tun.link.disconnected.is_set():
+                    tun.link.disconnected.wait(timeout=0.5)
+                print(f"[socks5] 底层链路已断开: {tun.link.disconnect_error}", file=sys.stderr)
+                sys.exit(2)
             finally:
                 tun.stop()
 

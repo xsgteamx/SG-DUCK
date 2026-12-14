@@ -24,16 +24,12 @@ if (-not (Test-Path $BridgePy)) {
 }
 
 function Find-Ch343Port {
-    $dev = Get-CimInstance Win32_PnPEntity -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -match 'CH343.*\(COM(\d+)\)' } |
-        Select-Object -First 1
-    if ($dev -and $dev.Name -match '\((COM\d+)\)') {
-        return $Matches[1]
+    $devices = @(Get-CimInstance Win32_PnPEntity -ErrorAction SilentlyContinue)
+    $dev = $devices | Where-Object { $_.Name -match 'CH343.*\(COM(\d+)\)' } | Select-Object -First 1
+    if (-not $dev) {
+        $dev = $devices | Where-Object { $_.Name -match 'USB.*SERIAL.*\(COM(\d+)\)' } | Select-Object -First 1
     }
-    $anySerial = Get-CimInstance Win32_PnPEntity -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -match 'USB.*SERIAL.*\(COM(\d+)\)' } |
-        Select-Object -First 1
-    if ($anySerial -and $anySerial.Name -match '\((COM\d+)\)') {
+    if ($dev -and $dev.Name -match '\((COM\d+)\)') {
         return $Matches[1]
     }
     return ""
@@ -57,18 +53,6 @@ $argsList = @(
 
 if ($useBle) {
     $argsList += "--ble"
-    if (-not $env:SG_DUCK_TOKEN) {
-        $sec = Read-Host "请输入 SG-DUCK 蓝牙密码 (WEB_PASSWORD，留空跳过)" -AsSecureString
-        $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
-        try {
-            $plain = [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
-        } finally {
-            [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
-        }
-        if ($plain) {
-            $argsList += @("--token", $plain)
-        }
-    }
     $modeLabel = "BLE 5.0 无线蓝牙"
 } else {
     $argsList += @("--port", $Port, "--auto-bridge")
@@ -79,7 +63,7 @@ Write-Host "============================================================" -Foreg
 Write-Host " SG-Drop 免网卡互传 (Zero-NIC LocalSend-like Share)" -ForegroundColor Cyan
 Write-Host " 连接通道 : $modeLabel" -ForegroundColor Green
 Write-Host " 互传网页 : http://127.0.0.1:$WebPort" -ForegroundColor Green
-Write-Host " SSH 备用 : ssh -p $SshPort hxb@127.0.0.1" -ForegroundColor DarkGray
+Write-Host " SSH 备用 : ssh -p $SshPort <user>@127.0.0.1" -ForegroundColor DarkGray
 Write-Host "============================================================" -ForegroundColor Cyan
 Write-Host "正在建立免网卡通道，就绪后将自动打开浏览器..." -ForegroundColor Yellow
 Write-Host "（保持此窗口运行；按 Ctrl+C 或关闭窗口自动安全断开）" -ForegroundColor DarkGray
@@ -87,9 +71,10 @@ Write-Host ""
 
 if (-not $NoBrowser) {
     $url = "http://127.0.0.1:$WebPort"
+    $probeTries = if ($useBle) { 100 } else { 40 }
     Start-Job -ScriptBlock {
-        param($p, $u)
-        for ($i = 0; $i -lt 40; $i++) {
+        param($p, $u, $tries)
+        for ($i = 0; $i -lt $tries; $i++) {
             Start-Sleep -Milliseconds 300
             $tcp = New-Object System.Net.Sockets.TcpClient
             try {
@@ -101,15 +86,21 @@ if (-not $NoBrowser) {
                 }
             } catch {} finally { $tcp.Close() }
         }
-    } -ArgumentList $WebPort, $url | Out-Null
+    } -ArgumentList $WebPort, $url, $probeTries | Out-Null
 }
 
+$exitCode = 0
 try {
     & python @argsList
+    $exitCode = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
+} catch {
+    Write-Host "[ERR] $($_.Exception.Message)" -ForegroundColor Red
+    $exitCode = 1
 } finally {
     Get-Job | Remove-Job -Force -ErrorAction SilentlyContinue
-    if (-not $useBle -and $Port) {
+    if (-not $useBle -and $Port -and $exitCode -ne 0) {
         Write-Host "`n正在恢复 $Port 至 115200 控制台模式..." -ForegroundColor DarkGray
         try { & python $BridgePy ctl --port $Port stop | Out-Null } catch {}
     }
 }
+exit $exitCode

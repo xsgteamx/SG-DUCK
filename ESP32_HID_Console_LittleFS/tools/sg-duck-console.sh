@@ -201,7 +201,7 @@ run_service_loop() {
     fi
     if [[ ! -r "$port" || ! -w "$port" ]]; then
       echo -e "${C_RED}[权限不足]${C_RESET} ${port} 当前不可读写：$(ls -l "$port")"
-      echo -e "           请执行一次：${C_CYAN}sudo chmod 666 ${port}${C_RESET}"
+      echo -e "           请配置 udev 规则或加入 dialout 组：${C_CYAN}sudo usermod -aG dialout \$USER && sudo udevadm trigger --subsystem-match=tty${C_RESET}"
       sleep 3 || true
       continue
     fi
@@ -320,9 +320,9 @@ After=network.target
 
 [Service]
 Type=simple
-WorkingDirectory=${BASE_DIR}
+WorkingDirectory="${BASE_DIR}"
 Environment=SG_BRIDGE_DAEMON_CHILD=1
-ExecStart=${SCRIPT_PATH} ssh
+ExecStart="${SCRIPT_PATH}" ssh
 Restart=always
 RestartSec=3
 
