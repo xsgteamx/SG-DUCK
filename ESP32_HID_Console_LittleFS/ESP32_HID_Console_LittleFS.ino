@@ -1552,21 +1552,40 @@ void bridgeFlushExitBufToUsb() {
   bridgeExitMatchLen = 0;
 }
 
-void processSerialBridge() {
-  unsigned long now = millis();
-  if (bleDisconnectedPendingCleanup) {
-    bleDisconnectedPendingCleanup = false;
-    resetFrameReceiver(bleRx);
+// Core 1 同步清理跨核 BLE 断连/换代残留，避免旧断连标志误杀新会话的 BLE 透传
+void syncBleSessionCleanup() {
+  static uint32_t lastHandledBleGen = 0;
+  uint32_t curGen = bleSessionGen;
+  bool pending = bleDisconnectedPendingCleanup;
+  if (curGen == lastHandledBleGen && !pending) return;
+
+  bleDisconnectedPendingCleanup = false;
+  lastHandledBleGen = curGen;
+
+  resetFrameReceiver(bleRx);
+  bool currentBridgeHealthy =
+      bridgeActive && bridgeMode == BRIDGE_MODE_BLE && bleConnected &&
+      (bridgeBleSessionGen == curGen);
+  if (!currentBridgeHealthy) {
     bleBridgeClearRx();
     bleBridgeTxPendingLen = 0;
     bleBridgeTxRetryAtMs = 0;
     bleBridgeCoalesceStartMs = 0;
     bridgeUsbTxPendingLen = 0;
     bridgeUsbTxPendingOff = 0;
-    if (bridgeActive && bridgeMode == BRIDGE_MODE_BLE) {
+    if ((bridgeActive || bridgePendingStart) &&
+        (bridgeMode == BRIDGE_MODE_BLE || bridgePendingMode == BRIDGE_MODE_BLE) &&
+        (bridgeBleSessionGen != bleSessionGen || !bleConnected)) {
       stopSerialBridge("ble_disconnected");
+    } else if (!bridgeActive) {
+      bridgeBleSessionGen = 0;
     }
   }
+}
+
+void processSerialBridge() {
+  unsigned long now = millis();
+  syncBleSessionCleanup();
   if (bridgePendingStart && (long)(now - bridgePendingStartAtMs) >= 0) {
     enterSerialBridgeNow(bridgePendingMode, true);
     return;
@@ -3614,6 +3633,7 @@ String handleJsonCommand(JsonDocument& doc, bool fromSerial, bool fromBle) {
   if (type == "msc_delete") {
     String name = doc["name"] | "";
     if (!name.length()) return makeJsonError("msc_name_empty");
+    if (sgMscIsMountedWritable()) return makeJsonError("msc_mounted_writable_eject_first");
     if (!sgMscDeleteFile(name)) return makeJsonError("msc_file_not_found");
     return sgMscBuildStatusJson("msc_deleted");
   }
@@ -3621,6 +3641,7 @@ String handleJsonCommand(JsonDocument& doc, bool fromSerial, bool fromBle) {
     String name = doc["name"] | "";
     const char* b64 = doc["b64"] | (const char*)nullptr;
     if (!name.length() || !b64) return makeJsonError("msc_invalid_args");
+    if (sgMscIsMountedWritable()) return makeJsonError("msc_mounted_writable_eject_first");
     size_t b64Len = strlen(b64);
     size_t maxOut = (b64Len * 3) / 4 + 8;
     uint8_t* rawBuf = (uint8_t*)allocBigBuffer(maxOut);
@@ -3634,7 +3655,9 @@ String handleJsonCommand(JsonDocument& doc, bool fromSerial, bool fromBle) {
     String savedName;
     bool ok = sgMscPutFile(name, rawBuf, outLen, &savedName);
     free(rawBuf);
-    if (!ok) return makeJsonError("msc_write_failed");
+    if (!ok) {
+      return makeJsonError(sgMscIsMountedWritable() ? "msc_mounted_writable_eject_first" : "msc_write_failed");
+    }
     if (doc["mount"] | false) {
       sgMscMount(doc["writable"] | false);
     }
@@ -3940,6 +3963,7 @@ void handleSerialInput() {
 
 void handleBleInput() {
   if (!bleInitialized) return;
+  syncBleSessionCleanup();
   if (bleRx.state == RX_READ_BODY && millis() - bleRx.lastByteAt > SERIAL_RX_TIMEOUT_MS) {
     sendChannelLine(true, makeJsonError("ble_rx_timeout"));
     resetFrameReceiver(bleRx);
@@ -4155,96 +4179,65 @@ void handleMscListHttp() {
   sendHttpJson(sgMscBuildStatusJson("msc_list"), 200);
 }
 
-static const size_t SG_MSC_UPLOAD_INIT_CAP = 64 * 1024;
-static const size_t SG_MSC_UPLOAD_MAX_CAP = 3900 * 1024;
-
 void handleMscUploadData() {
   HTTPUpload& upload = server.upload();
   if (upload.status == UPLOAD_FILE_START) {
     sgMscUploadOk = false;
     sgMscUploadErr = "";
-    sgMscUploadLen = 0;
-    sgMscUploadCap = 0;
     sgMscUploadName = server.hasArg("name") ? server.arg("name") : upload.filename;
     if (!isHttpTokenAuthorized()) {
       sgMscUploadErr = "unauthorized";
       return;
     }
-    if (sgMscUploadBuf) {
-      free(sgMscUploadBuf);
-      sgMscUploadBuf = nullptr;
-    }
-    // 按需从 64 KB 递增扩容至最高 ~3.8 MB，避免小文件也一次性占满 PSRAM
-    sgMscUploadCap = SG_MSC_UPLOAD_INIT_CAP;
-    sgMscUploadBuf = (uint8_t*)allocBigBuffer(sgMscUploadCap);
-    if (!sgMscUploadBuf) {
-      sgMscUploadCap = 0;
-      sgMscUploadErr = "psram_oom";
+    // 直接流式写入 FAT16 空闲簇，零额外 PSRAM 缓冲
+    if (!sgMscStreamBegin(sgMscUploadName, &sgMscUploadErr)) {
+      if (!sgMscUploadErr.length()) sgMscUploadErr = "msc_stream_begin_failed";
       return;
     }
     sgMscUploadOk = true;
   } else if (upload.status == UPLOAD_FILE_WRITE) {
-    if (sgMscUploadOk && sgMscUploadBuf) {
-      size_t needed = sgMscUploadLen + upload.currentSize;
-      if (needed > SG_MSC_UPLOAD_MAX_CAP) {
+    if (sgMscUploadOk) {
+      if (!sgMscStreamWrite(upload.buf, upload.currentSize, &sgMscUploadErr)) {
         sgMscUploadOk = false;
-        sgMscUploadErr = "file_too_large";
-      } else {
-        if (needed > sgMscUploadCap) {
-          size_t newCap = sgMscUploadCap;
-          while (newCap < needed) {
-            newCap = (newCap >= SG_MSC_UPLOAD_MAX_CAP / 2) ? SG_MSC_UPLOAD_MAX_CAP : (newCap * 2);
-          }
-          uint8_t* grown = (uint8_t*)(psramFound() ? ps_realloc(sgMscUploadBuf, newCap) : realloc(sgMscUploadBuf, newCap));
-          if (!grown) grown = (uint8_t*)realloc(sgMscUploadBuf, newCap);
-          if (!grown) {
-            free(sgMscUploadBuf);
-            sgMscUploadBuf = nullptr;
-            sgMscUploadCap = 0;
-            sgMscUploadOk = false;
-            sgMscUploadErr = "psram_oom";
-            return;
-          }
-          sgMscUploadBuf = grown;
-          sgMscUploadCap = newCap;
-        }
-        memcpy(sgMscUploadBuf + sgMscUploadLen, upload.buf, upload.currentSize);
-        sgMscUploadLen += upload.currentSize;
+        if (!sgMscUploadErr.length()) sgMscUploadErr = "fat16_write_failed";
       }
     }
   } else if (upload.status == UPLOAD_FILE_END) {
-    if (sgMscUploadOk && sgMscUploadBuf) {
+    if (sgMscUploadOk) {
       String saved;
-      if (!sgMscPutFile(sgMscUploadName, sgMscUploadBuf, sgMscUploadLen, &saved)) {
+      if (!sgMscStreamCommit(&saved, &sgMscUploadErr)) {
         sgMscUploadOk = false;
-        sgMscUploadErr = "fat16_write_failed";
+        if (!sgMscUploadErr.length()) sgMscUploadErr = "fat16_write_failed";
       } else {
         sgMscUploadName = saved;
       }
+    } else {
+      sgMscStreamAbort();
     }
-    if (sgMscUploadBuf) {
-      free(sgMscUploadBuf);
-      sgMscUploadBuf = nullptr;
-    }
-    sgMscUploadCap = 0;
   } else if (upload.status == UPLOAD_FILE_ABORTED) {
+    sgMscStreamAbort();
     sgMscUploadOk = false;
     sgMscUploadErr = "upload_aborted";
-    if (sgMscUploadBuf) {
-      free(sgMscUploadBuf);
-      sgMscUploadBuf = nullptr;
-    }
-    sgMscUploadCap = 0;
   }
 }
 
 void handleMscUploadDone() {
+  bool ok = sgMscUploadOk;
+  String err = sgMscUploadErr;
+  // 每次请求结束强制复位上传状态并清理未提交流，防止空 POST 复用上一次成功标志
+  sgMscStreamAbort();
+  sgMscUploadOk = false;
+  sgMscUploadErr = "";
+  sgMscUploadName = "";
+
   if (!isHttpTokenAuthorized()) {
     sendHttpJson(makeJsonError("unauthorized"), 401);
     return;
   }
-  if (!sgMscUploadOk) {
-    sendHttpJson(makeJsonError(sgMscUploadErr.length() ? sgMscUploadErr : "msc_upload_failed"), 400);
+  if (!ok) {
+    String msg = err.length() ? err : "msc_no_file_uploaded";
+    int code = (msg == "msc_mounted_writable_eject_first") ? 409 : 400;
+    sendHttpJson(makeJsonError(msg), code);
     return;
   }
   if (server.hasArg("mount") && server.arg("mount") == "1") {
@@ -4256,6 +4249,10 @@ void handleMscUploadDone() {
 void handleMscDownloadHttp() {
   if (!isHttpTokenAuthorized()) {
     sendHttpJson(makeJsonError("unauthorized"), 401);
+    return;
+  }
+  if (sgMscIsMountedWritable()) {
+    sendHttpJson(makeJsonError("msc_mounted_writable_eject_first"), 409);
     return;
   }
   String name = server.arg("name");

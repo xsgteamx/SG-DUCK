@@ -47,13 +47,27 @@ static inline void sgMscUnlock() {
   }
 }
 
-// 流式上传缓冲（HTTP multipart upload -> 写入 FAT16）
-static uint8_t* sgMscUploadBuf = nullptr;
-static size_t sgMscUploadLen = 0;
-static size_t sgMscUploadCap = 0;
+// 流式上传状态（直接写入 FAT16 空闲簇，零额外 PSRAM 缓冲）
+static const size_t SG_MSC_UPLOAD_MAX_BYTES = 3900 * 1024;
+static bool sgMscStreamActive = false;
+static char sgMscStreamName83[11];
+static uint16_t sgMscStreamFirstCluster = 0;
+static uint16_t sgMscStreamCurCluster = 0;
+static uint16_t sgMscStreamClusterOff = 0;
+static uint16_t sgMscStreamScanCursor = 2;
+static size_t sgMscStreamLen = 0;
 static String sgMscUploadName = "";
 static bool sgMscUploadOk = false;
 static String sgMscUploadErr = "";
+
+static bool sgMscIsMountedWritable() {
+  bool mw = false;
+  if (sgMscLock()) {
+    mw = (sgMscMounted && sgMscWritable);
+    sgMscUnlock();
+  }
+  return mw;
+}
 
 static inline void sgWr16(uint8_t* p, uint16_t v) {
   p[0] = (uint8_t)(v & 0xFF);
@@ -91,7 +105,8 @@ static inline uint8_t* sgMscClusterPtr(uint16_t cluster) {
   return sgMscDiskBuf + (size_t)sector * SG_MSC_SECTOR_SIZE;
 }
 
-static void sgMscTo83Name(const String& raw, char out11[11]) {
+static void sgMscTo83Name(const String& raw, char out11[11], bool* outUsedFallback = nullptr) {
+  if (outUsedFallback) *outUsedFallback = false;
   memset(out11, ' ', 11);
   String name = raw;
   int slash = name.lastIndexOf('/');
@@ -99,7 +114,10 @@ static void sgMscTo83Name(const String& raw, char out11[11]) {
   slash = name.lastIndexOf('\\');
   if (slash >= 0) name = name.substring(slash + 1);
   name.trim();
-  if (!name.length()) name = "FILE.BIN";
+  if (!name.length()) {
+    name = "FILE.BIN";
+    if (outUsedFallback) *outUsedFallback = true;
+  }
 
   int dot = name.lastIndexOf('.');
   String base = (dot > 0) ? name.substring(0, dot) : name;
@@ -115,6 +133,7 @@ static void sgMscTo83Name(const String& raw, char out11[11]) {
   }
   if (bi == 0) {
     memcpy(out11, "FILE", 4);
+    if (outUsedFallback) *outUsedFallback = true;
   }
   int ei = 0;
   for (size_t i = 0; i < ext.length() && ei < 3; i++) {
@@ -216,35 +235,282 @@ static void sgMscFreeChain(uint16_t firstCluster) {
   }
 }
 
-static bool sgMscDeleteFile(const String& name) {
-  if (!sgMscLock()) return false;
-  if (!sgMscDiskBuf || !sgMscFormatted) {
+static void sgMscClearPrecedingLfn(uint8_t* root, uint16_t slotIndex) {
+  if (!root || slotIndex == 0) return;
+  for (int j = (int)slotIndex - 1; j >= 0; j--) {
+    uint8_t* lfn = root + (size_t)j * 32;
+    if (lfn[11] != 0x0F || lfn[0] == 0xE5) break;
+    uint8_t seq = lfn[0];
+    lfn[0] = 0xE5;
+    if (seq & 0x40) break;
+  }
+}
+
+static int16_t sgMscFindRootSlot(const uint8_t* root, const String& rawName) {
+  if (!root) return -1;
+  String cleanName = rawName;
+  cleanName.trim();
+  if (!cleanName.length()) return -1;
+
+  // Pass 1: 严格忽略大小写精确匹配 8.3 文件名，避免有损归一化撞名
+  for (uint16_t i = 0; i < SG_MSC_ROOT_ENTRIES; i++) {
+    const uint8_t* e = root + (size_t)i * 32;
+    if (e[0] == 0x00) break;
+    if (e[0] == 0xE5 || (e[11] & 0x18) || e[11] == 0x0F) continue;
+    if (sgMscFrom83Name(e).equalsIgnoreCase(cleanName)) {
+      return (int16_t)i;
+    }
+  }
+
+  // Pass 2: Pass 1 未命中时仅在未触发 "FILE" 兜底的情况下尝试 8.3 归一化匹配
+  char name83[11];
+  bool usedFallback = false;
+  sgMscTo83Name(cleanName, name83, &usedFallback);
+  if (usedFallback) return -1;
+
+  for (uint16_t i = 0; i < SG_MSC_ROOT_ENTRIES; i++) {
+    const uint8_t* e = root + (size_t)i * 32;
+    if (e[0] == 0x00) break;
+    if (e[0] == 0xE5 || (e[11] & 0x18) || e[11] == 0x0F) continue;
+    if (memcmp(e, name83, 11) == 0) {
+      return (int16_t)i;
+    }
+  }
+  return -1;
+}
+
+static void sgMscWriteDirEntry(uint8_t* slot, const char name83[11], uint16_t firstCluster, uint32_t len) {
+  memset(slot, 0, 32);
+  memcpy(slot, name83, 11);
+  slot[11] = 0x20; // Archive
+  // 写入固定合法时间戳 (2026-12-13 12:00:00)
+  uint16_t fatTime = (12 << 11) | (0 << 5);
+  uint16_t fatDate = ((2026 - 1980) << 9) | (12 << 5) | 13;
+  sgWr16(slot + 14, fatTime);
+  sgWr16(slot + 16, fatDate);
+  sgWr16(slot + 22, fatTime);
+  sgWr16(slot + 24, fatDate);
+  sgWr16(slot + 26, firstCluster);
+  sgWr32(slot + 28, len);
+}
+
+static void sgMscStreamResetStateLocked() {
+  sgMscStreamActive = false;
+  memset(sgMscStreamName83, ' ', sizeof(sgMscStreamName83));
+  sgMscStreamFirstCluster = 0;
+  sgMscStreamCurCluster = 0;
+  sgMscStreamClusterOff = 0;
+  sgMscStreamScanCursor = 2;
+  sgMscStreamLen = 0;
+}
+
+static void sgMscStreamAbort() {
+  if (!sgMscLock()) return;
+  if (sgMscStreamActive) {
+    if (sgMscDiskBuf && sgMscFormatted && sgMscStreamFirstCluster >= 2) {
+      sgMscFreeChain(sgMscStreamFirstCluster);
+    }
+    sgMscStreamResetStateLocked();
+  }
+  sgMscUnlock();
+}
+
+static bool sgMscStreamBegin(const String& rawName, String* outErr = nullptr) {
+  if (outErr) *outErr = "";
+  if (!sgMscLock()) {
+    if (outErr) *outErr = "msc_busy";
+    return false;
+  }
+  if (sgMscStreamActive) {
+    sgMscStreamAbort();
+  }
+  if (sgMscMounted && sgMscWritable) {
+    if (outErr) *outErr = "msc_mounted_writable_eject_first";
     sgMscUnlock();
     return false;
   }
+  if (!sgMscFormatted && !sgMscFormatFat16()) {
+    if (outErr) *outErr = "psram_oom";
+    sgMscUnlock();
+    return false;
+  }
+
   char name83[11];
-  sgMscTo83Name(name, name83);
-  String cleanName = name;
-  cleanName.trim();
+  sgMscTo83Name(rawName, name83);
+
   uint8_t* root = sgMscDiskBuf + SG_MSC_ROOT_START * SG_MSC_SECTOR_SIZE;
+  bool hasSlot = false;
   for (uint16_t i = 0; i < SG_MSC_ROOT_ENTRIES; i++) {
-    uint8_t* e = root + i * 32;
-    if (e[0] == 0x00) break;
-    if (e[0] == 0xE5 || (e[11] & 0x18) || e[11] == 0x0F) continue;
-    if (memcmp(e, name83, 11) == 0 || sgMscFrom83Name(e).equalsIgnoreCase(cleanName)) {
-      uint16_t firstCluster = sgRd16(e + 26);
-      sgMscFreeChain(firstCluster);
-      e[0] = 0xE5;
-      sgMscUnlock();
-      return true;
+    uint8_t* e = root + (size_t)i * 32;
+    if (e[0] == 0x00 || e[0] == 0xE5) {
+      hasSlot = true;
+      break;
+    }
+    if (e[11] & 0x18) continue;
+    if (memcmp(e, name83, 11) == 0) {
+      hasSlot = true;
+      break;
     }
   }
+  if (!hasSlot) {
+    if (outErr) *outErr = "root_dir_full";
+    sgMscUnlock();
+    return false;
+  }
+
+  sgMscStreamResetStateLocked();
+  memcpy(sgMscStreamName83, name83, 11);
+  sgMscStreamActive = true;
   sgMscUnlock();
-  return false;
+  return true;
+}
+
+static bool sgMscStreamWrite(const uint8_t* data, size_t len, String* outErr = nullptr) {
+  if (outErr) *outErr = "";
+  if (len == 0) return true;
+  if (!data || !sgMscLock()) {
+    if (outErr) *outErr = "msc_busy";
+    return false;
+  }
+  if (!sgMscStreamActive || !sgMscDiskBuf || !sgMscFormatted) {
+    if (outErr) *outErr = "stream_not_active";
+    sgMscUnlock();
+    return false;
+  }
+  if (sgMscMounted && sgMscWritable) {
+    sgMscStreamAbort();
+    if (outErr) *outErr = "msc_mounted_writable_eject_first";
+    sgMscUnlock();
+    return false;
+  }
+  if (sgMscStreamLen + len > SG_MSC_UPLOAD_MAX_BYTES) {
+    sgMscStreamAbort();
+    if (outErr) *outErr = "file_too_large";
+    sgMscUnlock();
+    return false;
+  }
+
+  size_t offset = 0;
+  while (offset < len) {
+    if (sgMscStreamCurCluster == 0 || sgMscStreamClusterOff >= SG_MSC_CLUSTER_BYTES) {
+      uint16_t nextC = 0;
+      for (; sgMscStreamScanCursor < SG_MSC_TOTAL_CLUSTERS + 2; sgMscStreamScanCursor++) {
+        if (sgMscFatGet(sgMscStreamScanCursor) == 0) {
+          nextC = sgMscStreamScanCursor++;
+          break;
+        }
+      }
+      if (nextC == 0) {
+        sgMscStreamAbort();
+        if (outErr) *outErr = "fat16_disk_full";
+        sgMscUnlock();
+        return false;
+      }
+      if (sgMscStreamFirstCluster == 0) sgMscStreamFirstCluster = nextC;
+      if (sgMscStreamCurCluster != 0) sgMscFatSet(sgMscStreamCurCluster, nextC);
+      sgMscFatSet(nextC, 0xFFFF);
+      memset(sgMscClusterPtr(nextC), 0, SG_MSC_CLUSTER_BYTES);
+      sgMscStreamCurCluster = nextC;
+      sgMscStreamClusterOff = 0;
+    }
+    size_t space = SG_MSC_CLUSTER_BYTES - sgMscStreamClusterOff;
+    size_t chunk = (len - offset < space) ? (len - offset) : space;
+    memcpy(sgMscClusterPtr(sgMscStreamCurCluster) + sgMscStreamClusterOff, data + offset, chunk);
+    sgMscStreamClusterOff += (uint16_t)chunk;
+    sgMscStreamLen += chunk;
+    offset += chunk;
+  }
+
+  sgMscUnlock();
+  return true;
+}
+
+static bool sgMscStreamCommit(String* outSavedName = nullptr, String* outErr = nullptr) {
+  if (outErr) *outErr = "";
+  if (!sgMscLock()) {
+    if (outErr) *outErr = "msc_busy";
+    return false;
+  }
+  if (!sgMscStreamActive || !sgMscDiskBuf || !sgMscFormatted) {
+    if (outErr) *outErr = "stream_not_active";
+    sgMscUnlock();
+    return false;
+  }
+  if (sgMscMounted && sgMscWritable) {
+    sgMscStreamAbort();
+    if (outErr) *outErr = "msc_mounted_writable_eject_first";
+    sgMscUnlock();
+    return false;
+  }
+
+  uint8_t* root = sgMscDiskBuf + SG_MSC_ROOT_START * SG_MSC_SECTOR_SIZE;
+  uint8_t* existingSlot = nullptr;
+  uint16_t existingSlotIdx = 0;
+  uint8_t* freeSlot = nullptr;
+  for (uint16_t i = 0; i < SG_MSC_ROOT_ENTRIES; i++) {
+    uint8_t* e = root + (size_t)i * 32;
+    if (e[0] == 0x00) {
+      if (!freeSlot) freeSlot = e;
+      break;
+    }
+    if (e[0] == 0xE5) {
+      if (!freeSlot) freeSlot = e;
+      continue;
+    }
+    if (e[11] & 0x18) continue;
+    if (!existingSlot && memcmp(e, sgMscStreamName83, 11) == 0) {
+      existingSlot = e;
+      existingSlotIdx = i;
+    }
+  }
+  uint8_t* slot = existingSlot ? existingSlot : freeSlot;
+  if (!slot) {
+    sgMscStreamAbort();
+    if (outErr) *outErr = "root_dir_full";
+    sgMscUnlock();
+    return false;
+  }
+
+  if (existingSlot) {
+    sgMscFreeChain(sgRd16(existingSlot + 26));
+    sgMscClearPrecedingLfn(root, existingSlotIdx);
+    existingSlot[0] = 0xE5;
+  }
+
+  sgMscWriteDirEntry(slot, sgMscStreamName83, sgMscStreamFirstCluster, (uint32_t)sgMscStreamLen);
+  if (outSavedName) *outSavedName = sgMscFrom83Name(slot);
+  sgMscStreamResetStateLocked();
+  sgMscUnlock();
+  return true;
+}
+
+static bool sgMscDeleteFile(const String& name) {
+  if (!sgMscLock()) return false;
+  if (!sgMscDiskBuf || !sgMscFormatted || (sgMscMounted && sgMscWritable)) {
+    sgMscUnlock();
+    return false;
+  }
+  uint8_t* root = sgMscDiskBuf + SG_MSC_ROOT_START * SG_MSC_SECTOR_SIZE;
+  int16_t slotIdx = sgMscFindRootSlot(root, name);
+  if (slotIdx < 0) {
+    sgMscUnlock();
+    return false;
+  }
+  uint8_t* e = root + (size_t)slotIdx * 32;
+  uint16_t firstCluster = sgRd16(e + 26);
+  sgMscFreeChain(firstCluster);
+  sgMscClearPrecedingLfn(root, (uint16_t)slotIdx);
+  e[0] = 0xE5;
+  sgMscUnlock();
+  return true;
 }
 
 static bool sgMscPutFile(const String& rawName, const uint8_t* data, size_t len, String* outSavedName = nullptr) {
   if (!sgMscLock()) return false;
+  if (sgMscMounted && sgMscWritable) {
+    sgMscUnlock();
+    return false;
+  }
   if (!sgMscFormatted && !sgMscFormatFat16()) {
     sgMscUnlock();
     return false;
@@ -255,6 +521,7 @@ static bool sgMscPutFile(const String& rawName, const uint8_t* data, size_t len,
   // 先检查同名旧文件与空闲根目录项，确认空间与槽位足够后再删除旧文件（避免覆盖失败丢数据）
   uint8_t* root = sgMscDiskBuf + SG_MSC_ROOT_START * SG_MSC_SECTOR_SIZE;
   uint8_t* existingSlot = nullptr;
+  uint16_t existingSlotIdx = 0;
   uint8_t* freeSlot = nullptr;
   for (uint16_t i = 0; i < SG_MSC_ROOT_ENTRIES; i++) {
     uint8_t* e = root + i * 32;
@@ -269,6 +536,7 @@ static bool sgMscPutFile(const String& rawName, const uint8_t* data, size_t len,
     if (e[11] & 0x18) continue;
     if (!existingSlot && memcmp(e, name83, 11) == 0) {
       existingSlot = e;
+      existingSlotIdx = i;
     }
   }
   uint8_t* slot = existingSlot ? existingSlot : freeSlot;
@@ -296,6 +564,7 @@ static bool sgMscPutFile(const String& rawName, const uint8_t* data, size_t len,
 
   if (existingSlot) {
     sgMscFreeChain(sgRd16(existingSlot + 26));
+    sgMscClearPrecedingLfn(root, existingSlotIdx);
     existingSlot[0] = 0xE5;
   }
 
@@ -324,18 +593,7 @@ static bool sgMscPutFile(const String& rawName, const uint8_t* data, size_t len,
     }
   }
 
-  memset(slot, 0, 32);
-  memcpy(slot, name83, 11);
-  slot[11] = 0x20; // Archive
-  // 写入固定合法时间戳 (2026-12-13 12:00:00)
-  uint16_t fatTime = (12 << 11) | (0 << 5);
-  uint16_t fatDate = ((2026 - 1980) << 9) | (12 << 5) | 13;
-  sgWr16(slot + 14, fatTime);
-  sgWr16(slot + 16, fatDate);
-  sgWr16(slot + 22, fatTime);
-  sgWr16(slot + 24, fatDate);
-  sgWr16(slot + 26, firstCluster);
-  sgWr32(slot + 28, (uint32_t)len);
+  sgMscWriteDirEntry(slot, name83, firstCluster, (uint32_t)len);
 
   if (outSavedName) *outSavedName = sgMscFrom83Name(slot);
   sgMscUnlock();
@@ -354,30 +612,23 @@ static bool sgMscFindFileMeta(const String& rawName, SgMscFileMeta* outMeta) {
     sgMscUnlock();
     return false;
   }
-  char name83[11];
-  sgMscTo83Name(rawName, name83);
-  String cleanName = rawName;
-  cleanName.trim();
   uint8_t* root = sgMscDiskBuf + SG_MSC_ROOT_START * SG_MSC_SECTOR_SIZE;
-  for (uint16_t i = 0; i < SG_MSC_ROOT_ENTRIES; i++) {
-    uint8_t* e = root + i * 32;
-    if (e[0] == 0x00) break;
-    if (e[0] == 0xE5 || (e[11] & 0x18) || e[11] == 0x0F) continue;
-    if (memcmp(e, name83, 11) == 0 || sgMscFrom83Name(e).equalsIgnoreCase(cleanName)) {
-      uint32_t fsize = sgRd32(e + 28);
-      uint16_t firstCluster = sgRd16(e + 26);
-      uint32_t chainClusters = sgMscCountChain(firstCluster);
-      uint32_t maxReadable = chainClusters * SG_MSC_CLUSTER_BYTES;
-      if (fsize > maxReadable) fsize = maxReadable;
-      outMeta->name83 = sgMscFrom83Name(e);
-      outMeta->size = fsize;
-      outMeta->firstCluster = firstCluster;
-      sgMscUnlock();
-      return true;
-    }
+  int16_t slotIdx = sgMscFindRootSlot(root, rawName);
+  if (slotIdx < 0) {
+    sgMscUnlock();
+    return false;
   }
+  uint8_t* e = root + (size_t)slotIdx * 32;
+  uint32_t fsize = sgRd32(e + 28);
+  uint16_t firstCluster = sgRd16(e + 26);
+  uint32_t chainClusters = sgMscCountChain(firstCluster);
+  uint32_t maxReadable = chainClusters * SG_MSC_CLUSTER_BYTES;
+  if (fsize > maxReadable) fsize = maxReadable;
+  outMeta->name83 = sgMscFrom83Name(e);
+  outMeta->size = fsize;
+  outMeta->firstCluster = firstCluster;
   sgMscUnlock();
-  return false;
+  return true;
 }
 
 static size_t sgMscReadClusterChunk(uint16_t cluster, size_t maxBytes, uint8_t* dst, uint16_t* outNextCluster) {
@@ -531,7 +782,7 @@ static bool sgMscMount(bool writable) {
   }
   if (wasMounted) {
     sgUsbMsc.mediaPresent(false);
-    delay(120);
+    delay(800);
   }
   if (!sgMscLock()) return false;
   if (!sgMscDiskBuf || !sgMscFormatted) {
@@ -563,6 +814,7 @@ static void sgMscWipe() {
   delay(60);
   uint8_t* oldBuf = nullptr;
   if (sgMscLock()) {
+    sgMscStreamResetStateLocked();
     sgMscMounted = false;
     oldBuf = sgMscDiskBuf;
     sgMscDiskBuf = nullptr; // 先置空再释放，杜绝并发悬垂指针
