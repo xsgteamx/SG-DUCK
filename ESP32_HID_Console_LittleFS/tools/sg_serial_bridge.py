@@ -1,34 +1,44 @@
 #!/usr/bin/env python3
 """
-SG-DUCK 无网卡双机串口桥接工具 (控制机 Windows/Linux <-> 目标机 Linux/macOS)
+SG-DUCK 无网卡双机串口/蓝牙桥接工具 (控制机 Windows/Linux <-> 目标机 Linux/macOS)
 
 特性：
-  1. 零新增网卡：纯用户态串口通信 + 127.0.0.1 本地回环端口转发（ip addr / ipconfig 零新网卡）。
-  2. 抗丢包可靠链路：COBS 帧定界 + CRC32 校验 + 滑动窗口 ACK/重传，彻底解决板载 CH343 无 RTS/CTS 流控问题。
-  3. 自动防呆 DTR/RTS：
+  1. 零新增网卡：纯用户态串口 / BLE 5.0 通信 + 127.0.0.1 本地回环端口转发（ip addr / ipconfig 零新网卡）。
+  2. 双通道支持：
+     - 有线双串口（--port COMx）：CH343 <-> 原生 USB OTG CDC（921600 bps，~60-90 KB/s）
+     - 纯蓝牙无线（--ble）：控制机仅用 BLE 5.0 无线直连 SG-DUCK，单线插目标机即可双向交互（SSH/文件/隧道）
+  3. 抗丢包可靠链路：COBS 帧定界 + CRC32 校验 + 滑动窗口 ACK/重传，彻底解决无流控丢包问题。
+  4. 自动防呆 DTR/RTS：
      - CH343 侧 (控制机 / COMx)：自动置 dtr=False, rts=False（防 ESP32-S3 自动下载电路触发复位）。
      - USB OTG CDC 侧 (目标机 / /dev/ttyACM0)：自动置 dtr=True（确保 TinyUSB tud_cdc_n_connected 就绪）。
-  4. 一键自动进出 SG-DUCK 透传模式（--auto-bridge），退出时发退出魔数自动恢复 115200 HID 控制台。
-  5. 四大开箱功能：
-     - ctl     : 控制台模式查询 / 启停双串口透传
+  5. 一键自动进出 SG-DUCK 透传模式（串口 --auto-bridge；BLE 默认自动鉴权启停）。
+  6. 五大开箱功能：
+     - ctl     : 控制台模式查询 / 启停串口或蓝牙透传
      - ping    : 链路连通性 + RTT 延迟测试
      - send/recv: 免 SSH 直接双向文件传输（进度 + 速率 + SHA-256 校验）
-     - tunnel  : 双向多连接并发 TCP <-> 串口 <-> TCP 隧道（直接跑 SSH / SCP / SFTP / VS Code Remote / 任意本地端口）
-     - selftest: 免硬件内存模拟（含随机丢包/字节损坏注入）全链路自检
+     - tunnel  : 双向多连接并发 TCP <-> 串口/BLE <-> TCP 隧道（直接跑 SSH / SCP / SFTP / 任意本地端口）
+     - selftest: 免硬件内存模拟（含随机丢包/字节损坏注入与 BLE 延迟非对称分片测试）全链路自检
 
 依赖：
-  Python 3.8+ 与 pyserial（安装：pip install pyserial 或 Linux sudo apt install python3-serial）
+  - 串口模式：Python 3.8+ 与 pyserial（pip install pyserial 或 Linux sudo apt install python3-serial）
+  - 蓝牙模式（仅控制机）：Python 3.8+ 与 bleak（pip install bleak，Windows 原生 WinRT 免驱动）
 """
 
 import argparse
+import asyncio
+import getpass
 import hashlib
+import ipaddress
 import json
 import os
 import queue
 import random
+import re
 import select
+import signal
 import socket
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -40,11 +50,32 @@ try:
 except ImportError:
     serial = None
 
+try:
+    import fcntl
+    import termios
+except ImportError:
+    fcntl = None
+    termios = None
+
+try:
+    from bleak import BleakClient, BleakScanner
+except ImportError:
+    BleakClient = None
+    BleakScanner = None
+
 
 # ===================== 常量定义 =====================
 CONSOLE_BAUD = 115200
 DEFAULT_BRIDGE_BAUD = 921600
 EXIT_MAGIC = b"SG_EXIT_BRIDGE_NOW!\n"
+
+# SG-DUCK BLE 5.0 NUS & 专用无线透传特征值 UUID
+BLE_SERVICE_UUID = "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
+BLE_CHAR_RX_UUID = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"
+BLE_CHAR_TX_UUID = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"
+BLE_BRIDGE_RX_UUID = "6e400004-b5a3-f393-e0a9-e50e24dcca9e"
+BLE_BRIDGE_TX_UUID = "6e400005-b5a3-f393-e0a9-e50e24dcca9e"
+DEFAULT_BLE_DEVICE_NAME = "SG_Duck"
 
 # Link Frame Types
 FT_DATA = 1
@@ -67,10 +98,23 @@ MSG_FILE_CHUNK = 11
 MSG_FILE_DONE = 12
 MSG_FILE_ACK = 13
 
+MSG_SHELL_OPEN = 20
+MSG_SHELL_DATA = 21
+MSG_SHELL_RESIZE = 22
+MSG_SHELL_EXIT = 23
+MSG_EXEC_REQ = 24
+MSG_EXEC_RESP = 25
+
 # 链路调优参数：窗口在途 <= 4 * 768 = 3 KB，远小于 ESP32-S3 8KB UART RX / 4KB USB RX 缓冲，避免无流控溢出
 MAX_FRAME_PAYLOAD = 768
 WINDOW_SIZE = 4
 RETRANSMIT_TIMEOUT_SEC = 0.25
+
+# BLE 5.0 无线链路调优参数（兼容有线对端 768 B，避免 BLE 正常 RTT 触发误重传）
+BLE_MAX_FRAME_PAYLOAD = 460
+BLE_WINDOW_SIZE = 4
+BLE_RETRANSMIT_TIMEOUT_SEC = 0.65
+
 LINK_HEADER_FMT = ">BBHHH"
 LINK_HEADER_SIZE = struct.calcsize(LINK_HEADER_FMT)
 CRC_FMT = ">I"
@@ -130,8 +174,10 @@ def cobs_decode(data: bytes) -> Optional[bytes]:
     return bytes(out)
 
 
-# ===================== 底层字节流抽象（真实串口 / 内存测试） =====================
+# ===================== 底层字节流抽象（真实串口 / BLE 5.0 / 内存测试） =====================
 class ByteStream:
+    role: str = "generic"
+
     def read(self, size: int) -> bytes:
         raise NotImplementedError
 
@@ -145,27 +191,494 @@ class ByteStream:
         pass
 
 
+_BLE_ADDR_RE = re.compile(
+    r"^([0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}$|^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$"
+)
+
+
+class BleByteStream(ByteStream):
+    """通过 BLE 5.0 GATT (6e400004/05) 与 SG-DUCK 建立纯无线双向透传字节流（依赖 bleak）。"""
+
+    def __init__(
+        self,
+        device: str = DEFAULT_BLE_DEVICE_NAME,
+        token: str = "",
+        scan_timeout: float = 8.0,
+        auto_bridge: bool = True,
+        verbose: bool = False,
+    ):
+        if BleakClient is None or BleakScanner is None:
+            raise RuntimeError("缺少 bleak 依赖，请先安装：pip install bleak")
+        self.role = "ble"
+        self.device_hint = (device or DEFAULT_BLE_DEVICE_NAME).strip()
+        self.token = token
+        self.scan_timeout = scan_timeout
+        self.auto_bridge = auto_bridge
+        self.verbose = verbose
+
+        self.port = f"BLE:{self.device_hint}"
+        self.peer_name = self.device_hint
+        self.peer_address = ""
+        self.mtu = 23
+        self.max_write_chunk = 20
+        self._write_count = 0
+        self._bridge_started = False
+        self._closed = False
+        self._disconnected = threading.Event()
+
+        self._rx_q: queue.Queue = queue.Queue()
+        self._rx_buf = bytearray()
+        self._ctl_q: queue.Queue = queue.Queue()
+        self._ctl_buf = ""
+
+        self._loop = asyncio.new_event_loop()
+        self._loop_ready = threading.Event()
+        self._loop_thread = threading.Thread(target=self._run_loop, daemon=True)
+        self._loop_thread.start()
+        self._loop_ready.wait(timeout=3.0)
+
+        self._client = None
+        try:
+            self._run_coro(self._connect_async(), timeout=self.scan_timeout + 15.0)
+        except Exception:
+            self._shutdown_loop()
+            raise
+
+    def _run_loop(self) -> None:
+        asyncio.set_event_loop(self._loop)
+        self._loop_ready.set()
+        self._loop.run_forever()
+        try:
+            pending = asyncio.all_tasks(self._loop)
+            for task in pending:
+                task.cancel()
+            if pending:
+                self._loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+        except Exception:
+            pass
+        self._loop.close()
+
+    def _run_coro(self, coro, timeout: float = 10.0):
+        fut = asyncio.run_coroutine_threadsafe(coro, self._loop)
+        return fut.result(timeout=timeout)
+
+    def _shutdown_loop(self) -> None:
+        if self._loop.is_running():
+            self._loop.call_soon_threadsafe(self._loop.stop)
+        self._loop_thread.join(timeout=2.0)
+
+    def _on_disconnected(self, _client) -> None:
+        self._disconnected.set()
+        if not self._closed:
+            print("\n[ble] BLE 蓝牙连接已断开！", file=sys.stderr)
+
+    def _on_ctl_notify(self, _sender, data: bytearray) -> None:
+        text = bytes(data).decode("utf-8", errors="ignore")
+        self._ctl_buf += text
+        while "\n" in self._ctl_buf:
+            line, self._ctl_buf = self._ctl_buf.split("\n", 1)
+            s = line.strip()
+            if not s.startswith("{"):
+                continue
+            try:
+                obj = json.loads(s)
+            except Exception:
+                continue
+            self._ctl_q.put(obj)
+
+    def _on_bridge_notify(self, _sender, data: bytearray) -> None:
+        if data:
+            self._rx_q.put(bytes(data))
+
+    async def _find_target_async(self):
+        if _BLE_ADDR_RE.match(self.device_hint):
+            return self.device_hint, self.device_hint, None
+
+        print(f"[ble] 正在扫描 BLE 5.0 设备（目标：{self.device_hint}，超时 {self.scan_timeout:.0f}s）...", file=sys.stderr)
+        target_low = self.device_hint.lower()
+        found_items = []
+        try:
+            discovered = await BleakScanner.discover(timeout=self.scan_timeout, return_adv=True)
+            for _addr, (dev, adv) in discovered.items():
+                uuids = [u.lower() for u in (getattr(adv, "service_uuids", None) or [])]
+                rssi = getattr(adv, "rssi", None)
+                found_items.append((dev, uuids, rssi))
+        except TypeError:
+            devices = await BleakScanner.discover(timeout=self.scan_timeout)
+            for dev in devices:
+                uuids = [u.lower() for u in (getattr(dev, "metadata", {}).get("uuids") or [])]
+                rssi = getattr(dev, "rssi", None)
+                found_items.append((dev, uuids, rssi))
+
+        # 优先按精确名称 -> 忽略大小写名称 -> NUS Service UUID 匹配
+        exact = []
+        partial = []
+        by_uuid = []
+        for dev, uuids, rssi in found_items:
+            name = (dev.name or "").strip()
+            name_low = name.lower()
+            has_nus = BLE_SERVICE_UUID in uuids
+            if target_low and name_low == target_low:
+                exact.append((dev, rssi))
+            elif target_low and target_low != "auto" and target_low in name_low:
+                partial.append((dev, rssi))
+            elif has_nus:
+                by_uuid.append((dev, rssi))
+
+        candidates = exact or partial or by_uuid
+        if not candidates:
+            raise RuntimeError(
+                f"未扫描到 BLE 设备 '{self.device_hint}'（请确认 SG-DUCK 已上电、蓝牙广播已开启，且未被浏览器/手机占用连接）"
+            )
+        candidates.sort(key=lambda item: item[1] if item[1] is not None else -999, reverse=True)
+        best_dev, best_rssi = candidates[0]
+        return best_dev, (best_dev.name or best_dev.address), best_rssi
+
+    async def _connect_async(self) -> None:
+        target, display_name, rssi = await self._find_target_async()
+        rssi_txt = f", RSSI={rssi} dBm" if rssi is not None else ""
+        addr_txt = target.address if hasattr(target, "address") else str(target)
+        print(f"[ble] 已发现 {display_name} ({addr_txt}{rssi_txt})，正在连接...", file=sys.stderr)
+
+        client = BleakClient(target, disconnected_callback=self._on_disconnected)
+        await client.connect()
+        try:
+            self._client = client
+            self.peer_name = display_name
+            self.peer_address = getattr(client, "address", addr_txt)
+            self.port = f"BLE:{self.peer_name}({self.peer_address})"
+
+            # 尝试获取协商后的 MTU（Windows WinRT 通常为 247~517）
+            mtu = getattr(client, "mtu_size", 23) or 23
+            self.mtu = int(mtu)
+            self.max_write_chunk = max(20, min(self.mtu - 3, 244))
+
+            services = client.services
+            bridge_rx = services.get_characteristic(BLE_BRIDGE_RX_UUID) if services else None
+            bridge_tx = services.get_characteristic(BLE_BRIDGE_TX_UUID) if services else None
+            if bridge_rx is None or bridge_tx is None:
+                raise RuntimeError(
+                    "已连上 SG-DUCK，但未发现 BLE 无线透传特征值 (6e400004/05)。"
+                    "请先将开发板固件升级至 v11.1+（含 BLE-CDC 透传支持）。"
+                )
+
+            await client.start_notify(BLE_CHAR_TX_UUID, self._on_ctl_notify)
+            await client.start_notify(BLE_BRIDGE_TX_UUID, self._on_bridge_notify)
+            print(f"[ble] 已连接 {self.peer_name} (MTU={self.mtu}, chunk={self.max_write_chunk} B)", file=sys.stderr)
+
+            if self.auto_bridge:
+                res = await self._console_request_async({"type": "bridge_start", "mode": "ble"}, timeout=5.0)
+                if not res.get("ok"):
+                    err_msg = res.get("msg", "unknown_error")
+                    if err_msg == "unauthorized":
+                        raise RuntimeError("BLE 鉴权失败（unauthorized）：请检查 --token 或 SG_DUCK_TOKEN 是否与固件 WEB_PASSWORD 一致")
+                    raise RuntimeError(f"开启 BLE 无线透传失败：{res}")
+                self._bridge_started = True
+                fw_mtu = res.get("bleMtu")
+                if isinstance(fw_mtu, int) and fw_mtu >= 23:
+                    self.mtu = min(self.mtu, fw_mtu) if self.mtu > 23 else fw_mtu
+                    self.max_write_chunk = max(20, min(self.mtu - 3, 244))
+                print(
+                    f"[ble] BLE <-> OTG CDC 无线透传已启动 "
+                    f"(usbCdcConnected={res.get('usbCdcConnected')}, MTU={self.mtu})",
+                    file=sys.stderr,
+                )
+        except Exception:
+            try:
+                if client.is_connected:
+                    await client.disconnect()
+            except Exception:
+                pass
+            self._client = None
+            raise
+
+    async def _write_ctl_async(self, data: bytes) -> None:
+        chunk_sz = max(20, min(self.max_write_chunk, 200))
+        for off in range(0, len(data), chunk_sz):
+            part = data[off : off + chunk_sz]
+            await self._client.write_gatt_char(BLE_CHAR_RX_UUID, part, response=False)
+            if len(data) > chunk_sz:
+                await asyncio.sleep(0.006)
+
+    async def _console_request_async(self, payload: dict, timeout: float = 5.0) -> dict:
+        if not self._client or not self._client.is_connected:
+            raise RuntimeError("BLE 未连接")
+        while not self._ctl_q.empty():
+            try:
+                self._ctl_q.get_nowait()
+            except queue.Empty:
+                break
+
+        req = dict(payload)
+        if self.token and "token" not in req:
+            req["token"] = self.token
+        raw = json.dumps(req, separators=(",", ":")).encode("utf-8")
+        packet = f"\nESPMSG:{len(raw)}\n".encode("ascii") + raw
+        await self._write_ctl_async(packet)
+
+        expected_type = req.get("type")
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self._disconnected.is_set():
+                raise RuntimeError("等待控制响应期间 BLE 已断开")
+            try:
+                obj = self._ctl_q.get_nowait()
+            except queue.Empty:
+                await asyncio.sleep(0.02)
+                continue
+            if obj.get("msg") == "ready":
+                continue
+            resp_type = obj.get("type")
+            if (
+                obj.get("ok") is False
+                or not expected_type
+                or resp_type == expected_type
+                or (expected_type in ("bridge_start", "bridge_stop") and resp_type == "bridge_status")
+            ):
+                return obj
+        raise TimeoutError(f"BLE 控制指令 '{expected_type}' 响应超时")
+
+    def console_request(self, payload: dict, timeout: float = 5.0) -> dict:
+        return self._run_coro(self._console_request_async(payload, timeout=timeout), timeout=timeout + 2.0)
+
+    async def _write_bridge_async(self, data: bytes) -> int:
+        if not self._client or not self._client.is_connected or self._disconnected.is_set():
+            raise RuntimeError("BLE 连接已断开")
+        chunk_sz = self.max_write_chunk
+        total = len(data)
+        off = 0
+        while off < total:
+            part = data[off : off + chunk_sz]
+            off += len(part)
+            self._write_count += 1
+            # 每 12 个分片做一次带确认写，对 Windows WinRT BLE 栈做自然信用同步，防止队列溢出丢包
+            use_resp = (self._write_count % 12 == 0)
+            await self._client.write_gatt_char(BLE_BRIDGE_RX_UUID, part, response=use_resp)
+        return total
+
+    def read(self, size: int) -> bytes:
+        if not self._rx_buf:
+            if self._disconnected.is_set():
+                time.sleep(0.05)
+                return b""
+            try:
+                chunk = self._rx_q.get(timeout=0.05)
+                self._rx_buf.extend(chunk)
+                # 合并队列里已到达的数据块，减少上层循环次数
+                while len(self._rx_buf) < size:
+                    try:
+                        self._rx_buf.extend(self._rx_q.get_nowait())
+                    except queue.Empty:
+                        break
+            except queue.Empty:
+                return b""
+        out = bytes(self._rx_buf[:size])
+        del self._rx_buf[:size]
+        return out
+
+    def write(self, data: bytes) -> int:
+        if not data:
+            return 0
+        return self._run_coro(self._write_bridge_async(data), timeout=8.0)
+
+    async def _close_async(self) -> None:
+        if self._client and self._client.is_connected:
+            if self._bridge_started and self.auto_bridge:
+                try:
+                    await self._console_request_async({"type": "bridge_stop"}, timeout=2.5)
+                except Exception:
+                    pass
+            try:
+                await self._client.stop_notify(BLE_BRIDGE_TX_UUID)
+            except Exception:
+                pass
+            try:
+                await self._client.stop_notify(BLE_CHAR_TX_UUID)
+            except Exception:
+                pass
+            try:
+                await self._client.disconnect()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self._loop.is_running():
+                self._run_coro(self._close_async(), timeout=5.0)
+        except Exception:
+            pass
+        finally:
+            self._shutdown_loop()
+
+
+_TERMIOS_NOTICE_SHOWN = False
+
+
+class _PosixTermiosSerial:
+    """Linux / POSIX 零外部依赖纯标准库串口封装（无需 python3-serial）。"""
+
+    _TIOCMGET = 0x5415
+    _TIOCMSET = 0x5418
+    _TIOCM_DTR = 0x002
+    _TIOCM_RTS = 0x004
+    _FIONREAD = 0x541B
+
+    def __init__(self, port: str, baud: int, timeout: float = 0.02, dtr: bool = False, rts: bool = False):
+        if os.name != "posix" or termios is None or fcntl is None:
+            raise RuntimeError("当前平台不支持 POSIX termios 后端，请安装 pyserial：pip install pyserial")
+        self.port = port
+        self.baudrate = baud
+        self.timeout = timeout
+        self._fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        try:
+            self._configure(baud)
+            self._set_modem_lines(dtr=dtr, rts=rts)
+        except Exception:
+            os.close(self._fd)
+            self._fd = -1
+            raise
+
+    def _configure(self, baud: int) -> None:
+        baud_const = getattr(termios, f"B{baud}", None)
+        if baud_const is None:
+            raise RuntimeError(f"当前系统 termios 不支持波特率 {baud}，请改用 921600/460800/115200 或安装 python3-serial")
+        attrs = termios.tcgetattr(self._fd)
+        # Raw 8N1, no flow control, no echo/canonical/signals
+        attrs[0] &= ~(
+            termios.IGNBRK | termios.BRKINT | termios.PARMRK | termios.ISTRIP
+            | termios.INLCR | termios.IGNCR | termios.ICRNL | termios.IXON | termios.IXOFF
+        )
+        attrs[1] &= ~termios.OPOST
+        attrs[2] &= ~(termios.CSIZE | termios.PARENB | termios.CSTOPB | getattr(termios, "CRTSCTS", 0))
+        attrs[2] |= (termios.CS8 | termios.CREAD | termios.CLOCAL)
+        attrs[3] &= ~(termios.ECHO | termios.ECHONL | termios.ICANON | termios.ISIG | termios.IEXTEN)
+        attrs[4] = baud_const
+        attrs[5] = baud_const
+        attrs[6][termios.VMIN] = 0
+        attrs[6][termios.VTIME] = 0
+        termios.tcsetattr(self._fd, termios.TCSANOW, attrs)
+
+    def _set_modem_lines(self, dtr: bool, rts: bool) -> None:
+        try:
+            buf = struct.pack("I", 0)
+            res = fcntl.ioctl(self._fd, self._TIOCMGET, buf)
+            flags = struct.unpack("I", res)[0]
+            if dtr:
+                flags |= self._TIOCM_DTR
+            else:
+                flags &= ~self._TIOCM_DTR
+            if rts:
+                flags |= self._TIOCM_RTS
+            else:
+                flags &= ~self._TIOCM_RTS
+            fcntl.ioctl(self._fd, self._TIOCMSET, struct.pack("I", flags))
+        except OSError:
+            pass
+
+    @property
+    def in_waiting(self) -> int:
+        if self._fd < 0:
+            return 0
+        try:
+            res = fcntl.ioctl(self._fd, self._FIONREAD, struct.pack("I", 0))
+            return struct.unpack("I", res)[0]
+        except OSError:
+            return 0
+
+    def read(self, size: int = 1) -> bytes:
+        if self._fd < 0 or size <= 0:
+            return b""
+        wait = self.timeout if (self.timeout is not None and self.timeout >= 0) else None
+        r, _, _ = select.select([self._fd], [], [], wait)
+        if not r:
+            return b""
+        try:
+            return os.read(self._fd, size)
+        except BlockingIOError:
+            return b""
+
+    def write(self, data: bytes) -> int:
+        if self._fd < 0 or not data:
+            return 0
+        view = memoryview(data)
+        total = 0
+        deadline = time.monotonic() + 1.5
+        while total < len(view):
+            try:
+                n = os.write(self._fd, view[total:])
+                if n > 0:
+                    total += n
+                    continue
+            except BlockingIOError:
+                pass
+            remain = deadline - time.monotonic()
+            if remain <= 0:
+                break
+            select.select([], [self._fd], [], min(0.02, remain))
+        return total
+
+    def flush(self) -> None:
+        if self._fd >= 0:
+            try:
+                termios.tcdrain(self._fd)
+            except OSError:
+                pass
+
+    def reset_input_buffer(self) -> None:
+        if self._fd >= 0:
+            try:
+                termios.tcflush(self._fd, termios.TCIFLUSH)
+            except OSError:
+                pass
+
+    def reset_output_buffer(self) -> None:
+        if self._fd >= 0:
+            try:
+                termios.tcflush(self._fd, termios.TCOFLUSH)
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        if self._fd >= 0:
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+            self._fd = -1
+
+
+def _open_raw_serial(port: str, baud: int, timeout: float, dtr: bool, rts: bool):
+    global _TERMIOS_NOTICE_SHOWN
+    if serial is not None:
+        ser = serial.Serial()
+        ser.port = port
+        ser.baudrate = baud
+        ser.timeout = timeout
+        ser.write_timeout = 1.0
+        ser.dtr = dtr
+        ser.rts = rts
+        ser.open()
+        return ser
+    if os.name == "posix" and termios is not None and fcntl is not None:
+        if not _TERMIOS_NOTICE_SHOWN:
+            _TERMIOS_NOTICE_SHOWN = True
+            print("[serial] 未检测到 pyserial，已自动启用 Linux 纯标准库 termios 零依赖后端", file=sys.stderr)
+        return _PosixTermiosSerial(port=port, baud=baud, timeout=timeout, dtr=dtr, rts=rts)
+    raise RuntimeError("缺少 pyserial 依赖，请先安装：pip install pyserial（Linux 下无需依赖即可自动使用内置 termios 后端）")
+
+
 class SerialByteStream(ByteStream):
     def __init__(self, port: str, baud: int, role: str = "auto", timeout: float = 0.02):
-        if serial is None:
-            raise RuntimeError("缺少 pyserial 依赖，请先安装：pip install pyserial（Linux 可用 sudo apt install python3-serial）")
         resolved_role = self.resolve_role(port, role)
         self.role = resolved_role
         self.port = port
         self.baud = baud
-        self._ser = serial.Serial()
-        self._ser.port = port
-        self._ser.baudrate = baud
-        self._ser.timeout = timeout
-        self._ser.write_timeout = 1.0
         # 关键防呆：CH343 侧必须 DTR=False/RTS=False 防复位；原生 USB CDC 侧必须 DTR=True 触发 TinyUSB 连接态
-        if resolved_role == "cdc":
-            self._ser.dtr = True
-            self._ser.rts = False
-        else:
-            self._ser.dtr = False
-            self._ser.rts = False
-        self._ser.open()
+        dtr_val = True if resolved_role == "cdc" else False
+        self._ser = _open_raw_serial(port=port, baud=baud, timeout=timeout, dtr=dtr_val, rts=False)
         time.sleep(0.05)
         self._ser.reset_input_buffer()
         self._ser.reset_output_buffer()
@@ -200,16 +713,7 @@ class SerialByteStream(ByteStream):
 
 # ===================== SG-DUCK 控制台协议辅助（CH343 侧进出透传） =====================
 def sg_console_request(port: str, payload: dict, timeout: float = 3.0) -> dict:
-    if serial is None:
-        raise RuntimeError("缺少 pyserial 依赖，请先安装：pip install pyserial")
-    ser = serial.Serial()
-    ser.port = port
-    ser.baudrate = CONSOLE_BAUD
-    ser.timeout = 0.05
-    ser.write_timeout = 1.0
-    ser.dtr = False
-    ser.rts = False
-    ser.open()
+    ser = _open_raw_serial(port=port, baud=CONSOLE_BAUD, timeout=0.05, dtr=False, rts=False)
     try:
         time.sleep(0.18)
         ser.reset_input_buffer()
@@ -251,15 +755,7 @@ def sg_console_request(port: str, payload: dict, timeout: float = 3.0) -> dict:
 
 
 def sg_send_exit_magic(port: str, baud: int) -> None:
-    if serial is None:
-        raise RuntimeError("缺少 pyserial 依赖")
-    ser = serial.Serial()
-    ser.port = port
-    ser.baudrate = baud
-    ser.timeout = 0.05
-    ser.dtr = False
-    ser.rts = False
-    ser.open()
+    ser = _open_raw_serial(port=port, baud=baud, timeout=0.05, dtr=False, rts=False)
     try:
         # 严格满足固件前静默 >= 600ms 护栏
         time.sleep(0.70)
@@ -272,10 +768,23 @@ def sg_send_exit_magic(port: str, baud: int) -> None:
 
 # ===================== 可靠帧链路层（COBS + CRC32 + 滑动窗口） =====================
 class ReliableSerialLink:
-    def __init__(self, stream: ByteStream, on_message, verbose: bool = False):
+    def __init__(
+        self,
+        stream: ByteStream,
+        on_message,
+        verbose: bool = False,
+        max_frame_payload: Optional[int] = None,
+        window_size: Optional[int] = None,
+        retransmit_timeout: Optional[float] = None,
+    ):
         self.stream = stream
         self.on_message = on_message
         self.verbose = verbose
+
+        is_ble = getattr(stream, "role", "") == "ble"
+        self.max_frame_payload = max_frame_payload or (BLE_MAX_FRAME_PAYLOAD if is_ble else MAX_FRAME_PAYLOAD)
+        self.window_size = window_size or (BLE_WINDOW_SIZE if is_ble else WINDOW_SIZE)
+        self.retransmit_timeout = retransmit_timeout or (BLE_RETRANSMIT_TIMEOUT_SEC if is_ble else RETRANSMIT_TIMEOUT_SEC)
 
         self.session_id = random.randint(1, 0xFFFE)
         self.peer_session_id = 0
@@ -309,6 +818,17 @@ class ReliableSerialLink:
     def start(self) -> None:
         self._rx_thread.start()
         self._retx_thread.start()
+
+    def flush(self, timeout: float = 3.0) -> bool:
+        """等待在途窗口全部被对端 ACK，避免关闭链路前丢掉最后的回执帧。"""
+        deadline = time.monotonic() + timeout
+        with self._window_cond:
+            while self._tx_window and not self._stop.is_set():
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return False
+                self._window_cond.wait(timeout=min(0.1, rem))
+            return not self._tx_window
 
     def stop(self) -> None:
         self._stop.set()
@@ -368,21 +888,25 @@ class ReliableSerialLink:
 
     def send_reliable(self, payload: bytes, timeout: float = 15.0) -> None:
         # 消息级互斥锁：确保多片大消息的各个分片按序连续入窗，不与并发流交错
+        # flags bit0=more(1), bit1=start(2) 防止中途超时后残留分片污染下一条消息
         with self._send_msg_lock:
             offset = 0
             total = len(payload)
+            first = True
             while True:
-                chunk = payload[offset : offset + MAX_FRAME_PAYLOAD]
+                chunk = payload[offset : offset + self.max_frame_payload]
                 offset += len(chunk)
                 more = 1 if offset < total else 0
-                self._send_one_data_frame(chunk, more, timeout)
+                flags = more | (2 if first else 0)
+                first = False
+                self._send_one_data_frame(chunk, flags, timeout)
                 if not more:
                     break
 
     def _send_one_data_frame(self, chunk: bytes, flags: int, timeout: float) -> None:
         deadline = time.monotonic() + timeout
         with self._window_cond:
-            while len(self._tx_window) >= WINDOW_SIZE and not self._stop.is_set():
+            while len(self._tx_window) >= self.window_size and not self._stop.is_set():
                 rem = deadline - time.monotonic()
                 if rem <= 0:
                     raise TimeoutError("可靠串口发送窗口已满超时（请检查对端桥接脚本是否运行）")
@@ -405,7 +929,7 @@ class ReliableSerialLink:
             to_resend: List[bytes] = []
             with self._lock:
                 for seq, (wire, sent_at) in list(self._tx_window.items()):
-                    if now - sent_at >= RETRANSMIT_TIMEOUT_SEC:
+                    if now - sent_at >= self.retransmit_timeout:
                         to_resend.append(wire)
                         self._tx_window[seq] = (wire, now)
                         self.stats["retransmits"] += 1
@@ -440,12 +964,6 @@ class ReliableSerialLink:
                 if not raw_frame:
                     continue
                 self._handle_wire_frame(raw_frame, reasm)
-
-    @staticmethod
-    def _seq_in_ack_range(seq: int, base: int, ack: int) -> bool:
-        dist_ack = (ack - base) & 0xFFFF
-        dist_seq = (seq - base) & 0xFFFF
-        return dist_seq < dist_ack
 
     def _process_ack(self, ack: int) -> None:
         with self._window_cond:
@@ -529,6 +1047,8 @@ class ReliableSerialLink:
                 expected = self.rx_expected_seq
                 if seq == expected:
                     self.rx_expected_seq = (expected + 1) & 0xFFFF
+                    if flags & 2:
+                        reasm.clear()
                     reasm.extend(payload)
                     if (flags & 1) == 0:
                         deliver = bytes(reasm)
@@ -545,7 +1065,21 @@ class ReliableSerialLink:
                         print(f"[link] 上层消息回调异常: {e}", file=sys.stderr)
 
 
-# ===================== 多路复用 TCP 隧道（支持并发 SSH / SCP / 双向多端口） =====================
+# ===================== 多路复用 TCP 隧道（支持并发 SSH / SCP / 双向多端口 / SOCKS5） =====================
+def _is_private_or_local_ip(ip_str: str) -> bool:
+    ip = ipaddress.ip_address(ip_str)
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
 class MuxTunnel:
     def __init__(
         self,
@@ -553,10 +1087,16 @@ class MuxTunnel:
         listens: List[Tuple[str, int, str]],
         allows: Dict[str, Tuple[str, int]],
         verbose: bool = False,
+        socks5_listen: Optional[Tuple[str, int]] = None,
+        allow_socks5: bool = False,
+        allow_private: bool = False,
     ):
         self.listens = listens  # [(bind_host, bind_port, target_name)]
         self.allows = allows    # {target_name: (dst_host, dst_port)}
         self.verbose = verbose
+        self.socks5_listen = socks5_listen
+        self.allow_socks5 = allow_socks5
+        self.allow_private = allow_private
 
         self.link = ReliableSerialLink(stream, self._on_mux_msg, verbose=verbose)
         self._streams: Dict[int, socket.socket] = {}
@@ -580,6 +1120,24 @@ class MuxTunnel:
                 daemon=True,
             )
             t.start()
+        if self.socks5_listen is not None:
+            t = threading.Thread(
+                target=self._socks5_accept_loop,
+                args=(self.socks5_listen[0], self.socks5_listen[1]),
+                daemon=True,
+            )
+            t.start()
+
+    def flush(self, timeout: float = 3.0) -> bool:
+        """等待在途窗口全部被对端 ACK，避免关闭链路前丢掉最后的回执帧。"""
+        deadline = time.monotonic() + timeout
+        with self._window_cond:
+            while self._tx_window and not self._stop.is_set():
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return False
+                self._window_cond.wait(timeout=min(0.1, rem))
+            return not self._tx_window
 
     def stop(self) -> None:
         self._stop.set()
@@ -604,11 +1162,18 @@ class MuxTunnel:
         self.link.send_reliable(struct.pack(">BH", mtype, stream_id & 0xFFFF) + data)
 
     def _alloc_stream_id(self) -> int:
+        # 双向隧道按 session_id 大小拆奇偶流号，避免两端同时分配到同一个 sid
+        peer_sid = self.link.peer_session_id
+        my_sid = self.link.session_id
+        use_parity = (peer_sid != 0 and peer_sid != my_sid)
+        want_odd = (my_sid > peer_sid)
         with self._lock:
             while True:
                 sid = self._next_sid
                 self._next_sid = (self._next_sid % 60000) + 1
-                if sid not in self._streams and sid not in self._open_waiters:
+                if use_parity and ((sid & 1) == 1) != want_odd:
+                    continue
+                if sid not in self._streams and sid not in self._open_waiters and sid not in self._stream_txq:
                     return sid
 
     def _accept_loop(self, bind_host: str, bind_port: int, target_name: str) -> None:
@@ -633,69 +1198,105 @@ class MuxTunnel:
             )
             t.start()
 
-    def _handle_local_client(self, conn: socket.socket, addr, target_name: str) -> None:
+    def _open_remote_stream(self, target_name: str, timeout: float) -> Tuple[Optional[int], Optional[queue.Queue], str]:
+        """预注册接收队列后再发 MSG_OPEN，避免对端首包（如 SSH banner）抢跑丢失。"""
         sid = self._alloc_stream_id()
         ev = threading.Event()
         result_box: List[str] = []
+        q: queue.Queue = queue.Queue()
         with self._lock:
             self._open_waiters[sid] = (ev, result_box)
+            self._stream_txq[sid] = q
+            self._stream_eof[sid] = [False, False]
         try:
             self._send_mux(MSG_OPEN, sid, target_name.encode("utf-8"))
         except Exception as e:
-            print(f"[tunnel] 打开流 #{sid} 失败: {e}")
             with self._lock:
                 self._open_waiters.pop(sid, None)
-            conn.close()
-            return
+                self._stream_txq.pop(sid, None)
+                self._stream_eof.pop(sid, None)
+            return None, None, str(e)
 
-        if not ev.wait(timeout=8.0) or not result_box or result_box[0] != "OK":
+        if not ev.wait(timeout=timeout) or not result_box or result_box[0] != "OK":
+            timed_out = not result_box
             reason = result_box[0] if result_box else "timeout"
-            print(f"[tunnel] 连接对端 '{target_name}' 失败 (#{sid}): {reason}")
             with self._lock:
                 self._open_waiters.pop(sid, None)
-            conn.close()
-            return
+                self._stream_txq.pop(sid, None)
+                self._stream_eof.pop(sid, None)
+            if timed_out and not self._stop.is_set():
+                try:
+                    self._send_mux(MSG_CLOSE, sid)
+                except Exception:
+                    pass
+            return None, None, reason
 
-        self._register_stream(sid, conn)
         with self._lock:
             self._open_waiters.pop(sid, None)
+        return sid, q, "OK"
 
+    def _attach_stream(self, sid: int, conn: socket.socket, q: queue.Queue) -> None:
+        with self._lock:
+            if self._stream_txq.get(sid) is q:
+                self._streams[sid] = conn
+        threading.Thread(target=self._pump_serial_to_socket, args=(sid, conn, q), daemon=True).start()
+
+    def _handle_local_client(self, conn: socket.socket, addr, target_name: str) -> None:
+        sid, q, reason = self._open_remote_stream(target_name, timeout=8.0)
+        if sid is None or q is None:
+            print(f"[tunnel] 连接对端 '{target_name}' 失败: {reason}")
+            conn.close()
+            return
+
+        self._attach_stream(sid, conn, q)
         print(f"[tunnel] 建立隧道 #{sid}: {addr[0]}:{addr[1]} -> '{target_name}'")
         self._pump_socket_to_serial(sid, conn)
 
-    def _register_stream(self, sid: int, conn: socket.socket) -> None:
+    def _register_stream(self, sid: int, conn: socket.socket) -> bool:
         q: queue.Queue = queue.Queue()
         with self._lock:
+            if sid in self._streams or sid in self._open_waiters or sid in self._stream_txq:
+                return False
             self._streams[sid] = conn
             self._stream_txq[sid] = q
             self._stream_eof[sid] = [False, False]
         threading.Thread(target=self._pump_serial_to_socket, args=(sid, conn, q), daemon=True).start()
+        return True
 
     def _pump_serial_to_socket(self, sid: int, conn: socket.socket, q: queue.Queue) -> None:
-        while not self._stop.is_set():
-            item = q.get()
-            if item is None:
-                break
-            if item == b"":
-                both_done = False
-                try:
-                    conn.shutdown(socket.SHUT_WR)
-                except OSError:
-                    pass
-                with self._lock:
-                    flags = self._stream_eof.get(sid)
-                    if flags is not None:
-                        flags[1] = True
-                        both_done = flags[0] and flags[1]
-                if both_done:
-                    self._close_stream(sid, notify_peer=False)
+        try:
+            while not self._stop.is_set():
+                item = q.get()
+                if item is None:
                     break
-                continue
-            try:
-                conn.sendall(item)
-            except OSError:
-                self._close_stream(sid, notify_peer=True)
-                break
+                if item == b"":
+                    both_done = False
+                    try:
+                        conn.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+                    with self._lock:
+                        flags = self._stream_eof.get(sid)
+                        if flags is not None:
+                            flags[1] = True
+                            both_done = flags[0] and flags[1]
+                    if both_done:
+                        self._close_stream(sid, notify_peer=False)
+                        break
+                    continue
+                try:
+                    conn.sendall(item)
+                except OSError:
+                    self._close_stream(sid, notify_peer=True)
+                    break
+        finally:
+            with self._lock:
+                still_registered = self._streams.get(sid) is conn
+            if not still_registered:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     def _pump_socket_to_serial(self, sid: int, conn: socket.socket) -> None:
         conn.settimeout(0.5)
@@ -797,7 +1398,153 @@ class MuxTunnel:
         elif mtype == MSG_CLOSE:
             self._close_stream(sid, notify_peer=False)
 
+    def _socks5_recv_exact(self, conn: socket.socket, n: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = conn.recv(n - len(buf))
+            if not chunk:
+                raise EOFError("socks5_eof")
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _socks5_accept_loop(self, bind_host: str, bind_port: int) -> None:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind((bind_host, bind_port))
+        srv.listen(32)
+        srv.settimeout(0.5)
+        self._server_socks.append(srv)
+        print(f"[socks5] 本地 SOCKS5 代理监听 {bind_host}:{bind_port}  ==>  经串口/BLE 动态出网")
+        while not self._stop.is_set():
+            try:
+                conn, addr = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=self._handle_socks5_client, args=(conn, addr), daemon=True).start()
+
+    def _handle_socks5_client(self, conn: socket.socket, addr) -> None:
+        conn.settimeout(10.0)
+        try:
+            ver, nmethods = self._socks5_recv_exact(conn, 2)
+            if ver != 5:
+                conn.close()
+                return
+            self._socks5_recv_exact(conn, nmethods)
+            conn.sendall(b"\x05\x00")  # NO AUTH
+
+            hdr = self._socks5_recv_exact(conn, 4)
+            ver, cmd, _rsv, atyp = hdr
+            if ver != 5 or cmd != 1:  # Only CONNECT
+                conn.sendall(b"\x05\x07\x00\x01\x00\x00\x00\x00\x00\x00")
+                conn.close()
+                return
+            if atyp == 1:
+                dst_host = socket.inet_ntoa(self._socks5_recv_exact(conn, 4))
+            elif atyp == 3:
+                dlen = self._socks5_recv_exact(conn, 1)[0]
+                dst_host = self._socks5_recv_exact(conn, dlen).decode("utf-8", errors="ignore")
+            elif atyp == 4:
+                dst_host = socket.inet_ntop(socket.AF_INET6, self._socks5_recv_exact(conn, 16))
+            else:
+                conn.sendall(b"\x05\x08\x00\x01\x00\x00\x00\x00\x00\x00")
+                conn.close()
+                return
+            (dst_port,) = struct.unpack(">H", self._socks5_recv_exact(conn, 2))
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return
+
+        target_name = f"__socks5__:{dst_host}:{dst_port}"
+        sid, q, _reason = self._open_remote_stream(target_name, timeout=12.0)
+        if sid is None or q is None:
+            try:
+                conn.sendall(b"\x05\x05\x00\x01\x00\x00\x00\x00\x00\x00")
+            except Exception:
+                pass
+            conn.close()
+            return
+
+        # 先发出 10 字节 SOCKS5 成功应答，再启动 _pump_serial_to_socket，确保远端首包不会抢在握手应答之前
+        try:
+            conn.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+        except OSError:
+            with self._lock:
+                self._stream_txq.pop(sid, None)
+                self._stream_eof.pop(sid, None)
+            try:
+                conn.close()
+            except Exception:
+                pass
+            try:
+                self._send_mux(MSG_CLOSE, sid)
+            except Exception:
+                pass
+            return
+
+        self._attach_stream(sid, conn, q)
+        if self.verbose:
+            print(f"[socks5] 代理流 #{sid}: {addr[0]}:{addr[1]} -> {dst_host}:{dst_port}")
+        self._pump_socket_to_serial(sid, conn)
+
+    def _connect_socks5_target(self, dst_host: str, dst_port: int) -> socket.socket:
+        if not (1 <= dst_port <= 65535):
+            raise ValueError("invalid_port")
+        infos = socket.getaddrinfo(dst_host, dst_port, 0, socket.SOCK_STREAM)
+        if not infos:
+            raise OSError("dns_no_results")
+        if not self.allow_private:
+            for _af, _st, _proto, _canon, sa in infos:
+                if _is_private_or_local_ip(sa[0]):
+                    raise PermissionError("socks5_private_ip_blocked")
+        last_err: Optional[Exception] = None
+        for af, st, proto, _canon, sa in infos:
+            sock = None
+            try:
+                sock = socket.socket(af, st, proto)
+                sock.settimeout(10.0)
+                sock.connect(sa)
+                sock.settimeout(None)
+                return sock
+            except Exception as e:
+                last_err = e
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+        raise last_err or OSError("connect_failed")
+
     def _handle_remote_open(self, sid: int, target_name: str) -> None:
+        if target_name.startswith("__socks5__:"):
+            if not self.allow_socks5:
+                self._send_mux(MSG_OPEN_ERR, sid, b"socks5_not_allowed")
+                return
+            rest = target_name[len("__socks5__:") :]
+            if ":" not in rest:
+                self._send_mux(MSG_OPEN_ERR, sid, b"bad_socks5_target")
+                return
+            dst_host, dst_port_s = rest.rsplit(":", 1)
+            try:
+                dst_port = int(dst_port_s)
+                sock = self._connect_socks5_target(dst_host, dst_port)
+            except Exception as e:
+                self._send_mux(MSG_OPEN_ERR, sid, str(e).encode("utf-8"))
+                return
+            if not self._register_stream(sid, sock):
+                sock.close()
+                self._send_mux(MSG_OPEN_ERR, sid, b"sid_collision")
+                return
+            if self.verbose:
+                print(f"[socks5-exit] 远端出网 #{sid} -> {dst_host}:{dst_port}")
+            self._send_mux(MSG_OPEN_OK, sid)
+            self._pump_socket_to_serial(sid, sock)
+            return
+
         dst = self.allows.get(target_name)
         if dst is None and "default" in self.allows:
             dst = self.allows["default"]
@@ -810,10 +1557,387 @@ class MuxTunnel:
             self._send_mux(MSG_OPEN_ERR, sid, str(e).encode("utf-8"))
             return
 
-        self._register_stream(sid, sock)
+        if not self._register_stream(sid, sock):
+            sock.close()
+            self._send_mux(MSG_OPEN_ERR, sid, b"sid_collision")
+            return
         print(f"[tunnel] 接入远端流 #{sid} -> {dst[0]}:{dst[1]} ('{target_name}')")
         self._send_mux(MSG_OPEN_OK, sid)
         self._pump_socket_to_serial(sid, sock)
+
+
+# ===================== 免 sshd 远程交互 PTY Shell & 单条命令 Exec =====================
+def _set_pty_winsize(fd: int, rows: int, cols: int) -> None:
+    try:
+        import fcntl
+        import termios
+        winsz = struct.pack("HHHH", max(10, rows), max(20, cols), 0, 0)
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, winsz)
+    except Exception:
+        pass
+
+
+def run_shell_server(stream: ByteStream, shell_cmd: str = "", verbose: bool = False) -> None:
+    """运行在目标机：免 sshd 提供交互式 PTY Shell + 单条 exec 命令执行服务。"""
+    state: Dict[str, object] = {"master_fd": None, "proc": None}
+    lock = threading.Lock()
+    link_holder: List[ReliableSerialLink] = []
+
+    def send_ctrl(mtype: int, sid: int, data: bytes = b"") -> None:
+        link_holder[0].send_reliable(struct.pack(">BH", mtype, sid & 0xFFFF) + data)
+
+    def cleanup_shell(target_proc=None) -> None:
+        with lock:
+            proc = state.get("proc")
+            if target_proc is not None and proc is not target_proc:
+                return
+            mfd = state.get("master_fd")
+            state["proc"] = None
+            state["master_fd"] = None
+        if mfd is not None:
+            try:
+                os.close(mfd)
+            except Exception:
+                pass
+        if proc is not None:
+            try:
+                if os.name != "nt":
+                    try:
+                        os.killpg(proc.pid, signal.SIGHUP)
+                    except ProcessLookupError:
+                        pass
+                    except Exception:
+                        proc.terminate()
+                    try:
+                        proc.wait(timeout=0.4)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except Exception:
+                            proc.kill()
+                        try:
+                            proc.wait(timeout=1.0)
+                        except Exception:
+                            pass
+                else:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=0.4)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        try:
+                            proc.wait(timeout=1.0)
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+
+    def start_pty_session(rows: int, cols: int, req_shell: str) -> None:
+        cleanup_shell()
+        chosen = req_shell or shell_cmd or os.environ.get("SHELL") or ("cmd.exe" if os.name == "nt" else "/bin/bash")
+        if os.name != "nt":
+            if not os.path.exists(chosen):
+                chosen = "/bin/sh"
+            import fcntl
+            import pty
+            import termios
+            master_fd, slave_fd = pty.openpty()
+            _set_pty_winsize(master_fd, rows, cols)
+            env = dict(os.environ)
+            env.setdefault("TERM", "xterm-256color")
+
+            def _child_setup():
+                os.setsid()
+                try:
+                    fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+                except Exception:
+                    pass
+
+            proc = subprocess.Popen(
+                [chosen, "-i"],
+                stdin=slave_fd,
+                stdout=slave_fd,
+                stderr=slave_fd,
+                close_fds=True,
+                preexec_fn=_child_setup,
+                env=env,
+            )
+            os.close(slave_fd)
+            with lock:
+                state["master_fd"] = master_fd
+                state["proc"] = proc
+
+            def pump_pty():
+                try:
+                    while True:
+                        try:
+                            data = os.read(master_fd, 2048)
+                        except OSError:
+                            break
+                        if not data:
+                            break
+                        send_ctrl(MSG_SHELL_DATA, 0, data)
+                finally:
+                    rc = proc.poll()
+                    if rc is None:
+                        try:
+                            rc = proc.wait(timeout=1.0)
+                        except Exception:
+                            rc = 0
+                    with lock:
+                        is_current = state.get("proc") is proc
+                    if is_current:
+                        try:
+                            send_ctrl(MSG_SHELL_EXIT, 0, json.dumps({"rc": rc}).encode("utf-8"))
+                        except Exception:
+                            pass
+                        cleanup_shell(target_proc=proc)
+
+            threading.Thread(target=pump_pty, daemon=True).start()
+            print(f"[shell-server] 已启动 PTY 会话: {chosen} ({cols}x{rows})")
+        else:
+            proc = subprocess.Popen(
+                chosen,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                shell=False,
+            )
+            with lock:
+                state["proc"] = proc
+
+            def pump_pipe():
+                try:
+                    while proc.stdout:
+                        data = proc.stdout.read(1)
+                        if not data:
+                            break
+                        send_ctrl(MSG_SHELL_DATA, 0, data)
+                finally:
+                    try:
+                        rc = proc.wait(timeout=1.0)
+                    except Exception:
+                        rc = 0
+                    with lock:
+                        is_current = state.get("proc") is proc
+                    if is_current:
+                        try:
+                            send_ctrl(MSG_SHELL_EXIT, 0, json.dumps({"rc": rc}).encode("utf-8"))
+                        except Exception:
+                            pass
+                        cleanup_shell(target_proc=proc)
+
+            threading.Thread(target=pump_pipe, daemon=True).start()
+            print(f"[shell-server] 已启动管道会话: {chosen}")
+
+    def handle_exec(req_id: int, raw_body: bytes) -> None:
+        try:
+            info = json.loads(raw_body.decode("utf-8"))
+            cmd = str(info.get("cmd", ""))
+            timeout_s = float(info.get("timeout", 30.0))
+            cp = subprocess.run(cmd, shell=True, capture_output=True, timeout=timeout_s)
+            resp = {
+                "ok": True,
+                "rc": cp.returncode,
+                "stdout": cp.stdout.decode("utf-8", errors="replace"),
+                "stderr": cp.stderr.decode("utf-8", errors="replace"),
+            }
+        except Exception as e:
+            resp = {"ok": False, "rc": -1, "stdout": "", "stderr": str(e)}
+        send_ctrl(MSG_EXEC_RESP, req_id, json.dumps(resp, ensure_ascii=False).encode("utf-8"))
+
+    def on_msg(raw: bytes) -> None:
+        if len(raw) < 3:
+            return
+        mtype, sid = struct.unpack(">BH", raw[:3])
+        body = raw[3:]
+        if mtype == MSG_SHELL_OPEN:
+            info = {}
+            try:
+                info = json.loads(body.decode("utf-8")) if body else {}
+            except Exception:
+                pass
+            start_pty_session(int(info.get("rows", 24)), int(info.get("cols", 80)), str(info.get("shell", "")))
+        elif mtype == MSG_SHELL_DATA:
+            with lock:
+                mfd = state.get("master_fd")
+                proc = state.get("proc")
+            if mfd is not None:
+                try:
+                    os.write(mfd, body)
+                except OSError:
+                    pass
+            elif proc is not None and proc.stdin:
+                try:
+                    proc.stdin.write(body)
+                    proc.stdin.flush()
+                except OSError:
+                    pass
+        elif mtype == MSG_SHELL_RESIZE:
+            try:
+                info = json.loads(body.decode("utf-8"))
+                with lock:
+                    mfd = state.get("master_fd")
+                if mfd is not None:
+                    _set_pty_winsize(mfd, int(info.get("rows", 24)), int(info.get("cols", 80)))
+            except Exception:
+                pass
+        elif mtype == MSG_SHELL_EXIT:
+            cleanup_shell()
+        elif mtype == MSG_EXEC_REQ:
+            threading.Thread(target=handle_exec, args=(sid, body), daemon=True).start()
+
+    link = ReliableSerialLink(stream, on_msg, verbose=verbose)
+    link_holder.append(link)
+    link.start()
+    print("[shell-server] 免 sshd 远程终端 / Exec 服务已就绪（Ctrl+C 退出）...")
+    try:
+        while True:
+            time.sleep(0.5)
+    finally:
+        cleanup_shell()
+        link.stop()
+
+
+def run_shell_client(stream: ByteStream, req_shell: str = "", verbose: bool = False) -> None:
+    """运行在控制机：免 sshd 交互式终端客户端（按 Ctrl+] 安全退出）。"""
+    exited = threading.Event()
+    stdout_buf = sys.stdout.buffer
+
+    def on_msg(raw: bytes) -> None:
+        if len(raw) < 3:
+            return
+        mtype, _sid = struct.unpack(">BH", raw[:3])
+        body = raw[3:]
+        if mtype == MSG_SHELL_DATA:
+            stdout_buf.write(body)
+            stdout_buf.flush()
+        elif mtype == MSG_SHELL_EXIT:
+            exited.set()
+
+    link = ReliableSerialLink(stream, on_msg, verbose=verbose)
+    link.start()
+    try:
+        print("[shell] 正在握手建立免 sshd 远程终端...")
+        if not link.handshake(timeout=10.0):
+            raise TimeoutError("握手超时：请确认目标机已运行 shell --mode server")
+        try:
+            ts = os.get_terminal_size()
+            cols, rows = ts.columns, ts.lines
+        except OSError:
+            cols, rows = 100, 30
+        open_meta = json.dumps({"cols": cols, "rows": rows, "shell": req_shell}).encode("utf-8")
+        link.send_reliable(struct.pack(">BH", MSG_SHELL_OPEN, 0) + open_meta)
+        print("[shell] 已进入远端交互 Shell（按 Ctrl+] 断开退出）\r\n")
+
+        if os.name == "nt":
+            # 启用 Windows 10/11 控制台 VT100 渲染
+            try:
+                import ctypes
+                k32 = ctypes.windll.kernel32
+                h_out = k32.GetStdHandle(-11)
+                mode = ctypes.c_uint32()
+                if k32.GetConsoleMode(h_out, ctypes.byref(mode)):
+                    k32.SetConsoleMode(h_out, mode.value | 0x0004)
+            except Exception:
+                pass
+            import msvcrt
+            ext_map = {
+                "H": b"\x1b[A",   # Up
+                "P": b"\x1b[B",   # Down
+                "M": b"\x1b[C",   # Right
+                "K": b"\x1b[D",   # Left
+                "G": b"\x1b[H",   # Home
+                "O": b"\x1b[F",   # End
+                "S": b"\x1b[3~",  # Delete
+                "R": b"\x1b[2~",  # Insert
+                "I": b"\x1b[5~",  # PgUp
+                "Q": b"\x1b[6~",  # PgDn
+            }
+            while not exited.is_set():
+                if msvcrt.kbhit():
+                    ch = msvcrt.getwch()
+                    if ch == "\x1d":  # Ctrl+]
+                        break
+                    if ch in ("\x00", "\xe0"):
+                        if msvcrt.kbhit():
+                            ext = msvcrt.getwch()
+                            data = ext_map.get(ext, b"")
+                            if data:
+                                link.send_reliable(struct.pack(">BH", MSG_SHELL_DATA, 0) + data)
+                    else:
+                        data = ch.encode("utf-8", errors="ignore")
+                        if data:
+                            link.send_reliable(struct.pack(">BH", MSG_SHELL_DATA, 0) + data)
+                else:
+                    time.sleep(0.01)
+        else:
+            import signal
+            import termios
+            import tty
+            fd = sys.stdin.fileno()
+            old_settings = termios.tcgetattr(fd)
+
+            def on_winch(_sig, _frame):
+                try:
+                    t2 = os.get_terminal_size()
+                    meta = json.dumps({"cols": t2.columns, "rows": t2.lines}).encode("utf-8")
+                    link.send_reliable(struct.pack(">BH", MSG_SHELL_RESIZE, 0) + meta)
+                except Exception:
+                    pass
+
+            prev_winch = signal.signal(signal.SIGWINCH, on_winch)
+            try:
+                tty.setraw(fd)
+                while not exited.is_set():
+                    rlist, _, _ = select.select([fd], [], [], 0.05)
+                    if fd in rlist:
+                        data = os.read(fd, 512)
+                        if not data or b"\x1d" in data:
+                            break
+                        link.send_reliable(struct.pack(">BH", MSG_SHELL_DATA, 0) + data)
+            finally:
+                termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+                signal.signal(signal.SIGWINCH, prev_winch)
+        try:
+            link.send_reliable(struct.pack(">BH", MSG_SHELL_EXIT, 0))
+            link.flush(timeout=3.0)
+        except Exception:
+            pass
+    finally:
+        link.stop()
+        print("\n[shell] 会话已关闭。")
+
+
+def run_remote_exec(stream: ByteStream, cmd: str, timeout_s: float = 30.0, verbose: bool = False) -> dict:
+    """经串口/BLE 向目标机 shell-server 发送单条命令并同步取回 stdout/stderr（供脚本与 MCP Server 调用）。"""
+    done_ev = threading.Event()
+    box: List[dict] = []
+    req_id = random.randint(1, 60000)
+
+    def on_msg(raw: bytes) -> None:
+        if len(raw) < 3:
+            return
+        mtype, sid = struct.unpack(">BH", raw[:3])
+        if mtype == MSG_EXEC_RESP and sid == req_id:
+            try:
+                box.append(json.loads(raw[3:].decode("utf-8")))
+            except Exception as e:
+                box.append({"ok": False, "rc": -1, "stdout": "", "stderr": str(e)})
+            done_ev.set()
+
+    link = ReliableSerialLink(stream, on_msg, verbose=verbose)
+    link.start()
+    try:
+        if not link.handshake(timeout=10.0):
+            raise TimeoutError("握手超时：请确认目标机已运行 shell --mode server")
+        req_body = json.dumps({"cmd": cmd, "timeout": timeout_s}).encode("utf-8")
+        link.send_reliable(struct.pack(">BH", MSG_EXEC_REQ, req_id) + req_body)
+        if not done_ev.wait(timeout=timeout_s + 8.0):
+            raise TimeoutError("等待远端命令执行结果超时")
+        return box[0]
+    finally:
+        link.stop()
 
 
 # ===================== 免 SSH 直接文件传输 =====================
@@ -953,7 +2077,7 @@ def run_file_recv(stream: ByteStream, out_dir: str, verbose: bool = False) -> No
     try:
         while not finished.is_set():
             time.sleep(0.1)
-        time.sleep(0.3)  # 等待 ACK 发完
+        link.flush(timeout=3.0)  # 等待 MSG_FILE_ACK 确实被对端 ACK（兼容 BLE 0.65s 重传）
     finally:
         if state["file"] is not None:
             state["file"].close()
@@ -1113,6 +2237,187 @@ def run_selftest() -> None:
         assert dst_blob == raw_blob, "文件 SHA-256 校验不一致"
         print("[PASS] 免 SSH 文件传输测试通过（48 KB 二进制 SHA-256 100% 一致）")
 
+    # 3) 测试 BLE 非对称分片参数（控制机 BLE 460B <-> 目标机 CDC 768B + 丢包）
+    q_ble2cdc: queue.Queue = queue.Queue()
+    q_cdc2ble: queue.Queue = queue.Queue()
+    s_ble = _LossyPipeStream(q_cdc2ble, q_ble2cdc, drop_rate=0.02)
+    s_ble.role = "ble"
+    s_cdc = _LossyPipeStream(q_ble2cdc, q_cdc2ble, drop_rate=0.02)
+    s_cdc.role = "cdc"
+    with tempfile.TemporaryDirectory() as td:
+        src_file = os.path.join(td, "ble_asym_32k.bin")
+        out_dir = os.path.join(td, "out")
+        raw_blob = os.urandom(32768)
+        with open(src_file, "wb") as f:
+            f.write(raw_blob)
+        recv_err2: List[Exception] = []
+
+        def recv_worker2():
+            try:
+                run_file_recv(s_cdc, out_dir, verbose=False)
+            except Exception as e:
+                recv_err2.append(e)
+
+        rt2 = threading.Thread(target=recv_worker2, daemon=True)
+        rt2.start()
+        time.sleep(0.1)
+        run_file_send(s_ble, src_file, verbose=False)
+        rt2.join(timeout=8.0)
+        if recv_err2:
+            raise recv_err2[0]
+        dst_blob = open(os.path.join(out_dir, "ble_asym_32k.bin"), "rb").read()
+        assert dst_blob == raw_blob, "BLE 非对称分片文件校验不一致"
+        print("[PASS] BLE(460B) <-> CDC(768B) 非对称分片互操作测试通过（32 KB SHA-256 100% 一致）")
+
+    # 4) 测试一键 SOCKS5 动态代理（经丢包串口链路）
+    echo_srv2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    echo_srv2.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    echo_srv2.bind(("127.0.0.1", 0))
+    echo_port2 = echo_srv2.getsockname()[1]
+    echo_srv2.listen(4)
+    stop_echo2 = threading.Event()
+
+    def echo_loop2():
+        echo_srv2.settimeout(0.2)
+        while not stop_echo2.is_set():
+            try:
+                c, _ = echo_srv2.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            with c:
+                d = c.recv(4096)
+                if d:
+                    c.sendall(b"ECHO:" + d)
+
+    threading.Thread(target=echo_loop2, daemon=True).start()
+
+    tmp_s2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    tmp_s2.bind(("127.0.0.1", 0))
+    s5_port = tmp_s2.getsockname()[1]
+    tmp_s2.close()
+
+    q_s5_a: queue.Queue = queue.Queue()
+    q_s5_b: queue.Queue = queue.Queue()
+    # 先验证默认 allow_private=False 会拦截 127.0.0.1 / localhost
+    s5_exit_strict = MuxTunnel(_LossyPipeStream(q_s5_a, q_s5_b, drop_rate=0.01), [], {}, allow_socks5=True, allow_private=False)
+    s5_client_strict = MuxTunnel(_LossyPipeStream(q_s5_b, q_s5_a, drop_rate=0.01), [], {}, socks5_listen=("127.0.0.1", s5_port))
+    s5_exit_strict.start(do_handshake=False)
+    s5_client_strict.start(do_handshake=True)
+    time.sleep(0.2)
+    try:
+        with socket.create_connection(("127.0.0.1", s5_port), timeout=5.0) as sc:
+            sc.sendall(b"\x05\x01\x00")
+            assert sc.recv(2) == b"\x05\x00"
+            host_b = b"localhost"
+            sc.sendall(b"\x05\x01\x00\x03" + bytes([len(host_b)]) + host_b + struct.pack(">H", echo_port2))
+            rep = sc.recv(10)
+            assert rep[:2] != b"\x05\x00", f"SOCKS5 private IP should be blocked by default: {rep!r}"
+        print("[PASS] SOCKS5 默认安全拦截本机/内网地址测试通过（allow_private=False 生效）")
+    finally:
+        s5_client_strict.stop()
+        s5_exit_strict.stop()
+
+    tmp_s3 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    tmp_s3.bind(("127.0.0.1", 0))
+    s5_port2 = tmp_s3.getsockname()[1]
+    tmp_s3.close()
+
+    q_s5_a2: queue.Queue = queue.Queue()
+    q_s5_b2: queue.Queue = queue.Queue()
+    s5_exit = MuxTunnel(_LossyPipeStream(q_s5_a2, q_s5_b2, drop_rate=0.02), [], {}, allow_socks5=True, allow_private=True)
+    s5_client = MuxTunnel(_LossyPipeStream(q_s5_b2, q_s5_a2, drop_rate=0.02), [], {}, socks5_listen=("127.0.0.1", s5_port2))
+    s5_exit.start(do_handshake=False)
+    s5_client.start(do_handshake=True)
+    time.sleep(0.2)
+    try:
+        with socket.create_connection(("127.0.0.1", s5_port2), timeout=5.0) as sc:
+            sc.sendall(b"\x05\x01\x00")
+            assert sc.recv(2) == b"\x05\x00"
+            # CONNECT domain "localhost":echo_port2
+            host_b = b"localhost"
+            sc.sendall(b"\x05\x01\x00\x03" + bytes([len(host_b)]) + host_b + struct.pack(">H", echo_port2))
+            rep = sc.recv(10)
+            assert rep[:2] == b"\x05\x00", f"SOCKS5 connect failed: {rep!r}"
+            sc.sendall(b"hello_socks5")
+            assert sc.recv(64) == b"ECHO:hello_socks5"
+        print("[PASS] 一键 SOCKS5 动态代理测试通过（allow_private=True 域名远端解析 + 经丢包链路转发 100% 正常）")
+    finally:
+        s5_client.stop()
+        s5_exit.stop()
+        stop_echo2.set()
+        echo_srv2.close()
+
+    # 5) 测试免 sshd 单条命令远程 Exec
+    q_ex_a: queue.Queue = queue.Queue()
+    q_ex_b: queue.Queue = queue.Queue()
+    s_ex_srv = _LossyPipeStream(q_ex_a, q_ex_b, drop_rate=0.01)
+    s_ex_cli = _LossyPipeStream(q_ex_b, q_ex_a, drop_rate=0.01)
+    srv_t = threading.Thread(target=run_shell_server, args=(s_ex_srv, "", False), daemon=True)
+    srv_t.start()
+    time.sleep(0.15)
+    ex_res = run_remote_exec(s_ex_cli, "echo SG_DUCK_EXEC_OK", timeout_s=5.0)
+    assert ex_res.get("ok") and "SG_DUCK_EXEC_OK" in ex_res.get("stdout", ""), f"exec failed: {ex_res}"
+    print("[PASS] 免 sshd 远程命令 Exec 测试通过（stdout 精确回传）")
+
+    # 6) 测试 CLI exec --cmd --json 参数解析（回归测试：不与 subparser dest 冲突）
+    parsed_exec = build_arg_parser().parse_args(["exec", "--port", "COM3", "--json", "--cmd", "uname -a"])
+    assert parsed_exec.cmd == "exec" and parsed_exec.exec_cmd == "uname -a" and parsed_exec.json is True
+    print("[PASS] CLI exec --cmd --json 参数解析回归测试通过")
+
+    # 7) 测试服务端先发首包协议（模拟 SSH Banner，确保 MSG_OPEN_OK 后首包不丢失）
+    banner_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    banner_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    banner_srv.bind(("127.0.0.1", 0))
+    banner_port = banner_srv.getsockname()[1]
+    banner_srv.listen(4)
+    stop_banner = threading.Event()
+    expected_banner = b"SSH-2.0-OpenSSH_SG_DUCK_TEST\r\n"
+
+    def banner_loop():
+        banner_srv.settimeout(0.2)
+        while not stop_banner.is_set():
+            try:
+                c, _ = banner_srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            with c:
+                c.sendall(expected_banner)
+                c.shutdown(socket.SHUT_WR)
+
+    threading.Thread(target=banner_loop, daemon=True).start()
+    tmp_sb = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    tmp_sb.bind(("127.0.0.1", 0))
+    banner_listen_port = tmp_sb.getsockname()[1]
+    tmp_sb.close()
+
+    q_bn_a: queue.Queue = queue.Queue()
+    q_bn_b: queue.Queue = queue.Queue()
+    bn_srv = MuxTunnel(_LossyPipeStream(q_bn_a, q_bn_b, drop_rate=0.01), [], {"ssh": ("127.0.0.1", banner_port)})
+    bn_cli = MuxTunnel(_LossyPipeStream(q_bn_b, q_bn_a, drop_rate=0.01), [("127.0.0.1", banner_listen_port, "ssh")], {})
+    bn_srv.start(do_handshake=False)
+    bn_cli.start(do_handshake=True)
+    time.sleep(0.2)
+    try:
+        for _ in range(3):
+            with socket.create_connection(("127.0.0.1", banner_listen_port), timeout=5.0) as bc:
+                got = bytearray()
+                while len(got) < len(expected_banner):
+                    chunk = bc.recv(128)
+                    if not chunk:
+                        break
+                    got.extend(chunk)
+                assert bytes(got) == expected_banner, f"SSH banner mismatch: {bytes(got)!r}"
+        print("[PASS] 服务端先发首包协议（SSH Banner）隧道无丢包测试通过")
+    finally:
+        bn_cli.stop()
+        bn_srv.stop()
+        stop_banner.set()
+        banner_srv.close()
+
 
 # ===================== 参数解析与入口 =====================
 def parse_listen_spec(spec: str) -> Tuple[str, int, str]:
@@ -1142,73 +2447,112 @@ def open_stream_with_auto_bridge(port: str, baud: int, role: str, auto_bridge: b
     resolved_role = SerialByteStream.resolve_role(port, role)
     if auto_bridge:
         if resolved_role != "ch343":
-            print("[warn] --auto-bridge 仅需在 CH343 控制机侧使用，当前为 CDC 侧已自动跳过。")
+            print("[warn] --auto-bridge 仅需在 CH343 控制机侧使用，当前为 CDC 侧已自动跳过。", file=sys.stderr)
         else:
-            print(f"[auto-bridge] 正在向 {port} (115200) 发送 bridge_start ({baud} bps)...")
+            print(f"[auto-bridge] 正在向 {port} (115200) 发送 bridge_start ({baud} bps)...", file=sys.stderr)
             try:
                 res = sg_console_request(port, {"type": "bridge_start", "baud": baud})
-                print(f"[auto-bridge] 开发板响应: {res.get('msg', 'ok')} (usbCdcConnected={res.get('usbCdcConnected')})")
+                print(
+                    f"[auto-bridge] 开发板响应: {res.get('msg', 'ok')} (usbCdcConnected={res.get('usbCdcConnected')})",
+                    file=sys.stderr,
+                )
                 time.sleep(0.15)
             except TimeoutError:
-                print(f"[auto-bridge] 115200 未收到控制台回复，假设开发板已处于 {baud} 透传模式，继续直连...")
+                print(
+                    f"[auto-bridge] 115200 未收到控制台回复，假设开发板已处于 {baud} 透传模式，继续直连...",
+                    file=sys.stderr,
+                )
     return SerialByteStream(port, baud, role=resolved_role)
 
 
 def maybe_exit_auto_bridge(port: str, baud: int, role: str, auto_bridge: bool) -> None:
     if auto_bridge and SerialByteStream.resolve_role(port, role) == "ch343":
         try:
-            print(f"\n[auto-bridge] 正在发送退出魔数，恢复 {port} 至 115200 控制台模式...")
+            print(f"\n[auto-bridge] 正在发送退出魔数，恢复 {port} 至 115200 控制台模式...", file=sys.stderr)
             sg_send_exit_magic(port, baud)
-            print("[auto-bridge] 已恢复控制台模式。")
+            print("[auto-bridge] 已恢复控制台模式。", file=sys.stderr)
         except Exception as e:
-            print(f"[auto-bridge] 自动退出失败（可短按板载 BOOT 键退出）：{e}")
+            print(f"[auto-bridge] 自动退出失败（可短按板载 BOOT 键退出）：{e}", file=sys.stderr)
 
 
-def main() -> None:
+def resolve_ble_token(cli_token: Optional[str]) -> str:
+    tok = cli_token or os.environ.get("SG_DUCK_TOKEN", "")
+    if tok:
+        return tok
+    if sys.stdin.isatty():
+        return getpass.getpass("请输入 SG-DUCK BLE 密码 (WEB_PASSWORD，或用 --token / SG_DUCK_TOKEN 指定): ")
+    return ""
+
+
+def add_transport_args(p: argparse.ArgumentParser, include_auto_bridge: bool = True) -> None:
+    p.add_argument("--port", help="有线串口，如 COM3 或 /dev/ttyACM0（与 --ble 二选一）")
+    p.add_argument("--baud", type=int, default=DEFAULT_BRIDGE_BAUD, help="有线透传波特率（默认 921600）")
+    p.add_argument("--role", choices=["auto", "ch343", "cdc"], default="auto")
+    p.add_argument("--ble", action="store_true", help="使用纯 BLE 5.0 无线直连 SG-DUCK（仅需 pip install bleak）")
+    p.add_argument(
+        "--ble-device",
+        default=DEFAULT_BLE_DEVICE_NAME,
+        help=f"BLE 设备名或 MAC 地址（默认 {DEFAULT_BLE_DEVICE_NAME}）",
+    )
+    p.add_argument("--token", default="", help="BLE 鉴权密码（同固件 WEB_PASSWORD，也可设环境变量 SG_DUCK_TOKEN）")
+    p.add_argument("--scan-timeout", type=float, default=8.0, help="BLE 扫描超时秒数（默认 8s）")
+    if include_auto_bridge:
+        p.add_argument("--auto-bridge", action="store_true", help="CH343 串口侧自动进出透传（BLE 模式下默认自动启停）")
+        p.add_argument("--no-auto-bridge", action="store_true", help="BLE 模式下禁止自动发 bridge_start/bridge_stop")
+
+
+def open_transport_stream(args) -> ByteStream:
+    if args.ble:
+        if args.port:
+            raise SystemExit("不能同时指定 --port 与 --ble，请二选一。")
+        token = resolve_ble_token(args.token)
+        auto_br = not getattr(args, "no_auto_bridge", False)
+        return BleByteStream(
+            device=args.ble_device,
+            token=token,
+            scan_timeout=args.scan_timeout,
+            auto_bridge=auto_br,
+            verbose=getattr(args, "verbose", False),
+        )
+    if not args.port:
+        raise SystemExit("请指定 --port <串口> 或 --ble（纯蓝牙无线直连）")
+    return open_stream_with_auto_bridge(args.port, args.baud, args.role, getattr(args, "auto_bridge", False))
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="SG-DUCK 无网卡双机串口桥接工具（支持免网卡 SSH/SCP/SFTP 隧道与文件直传）"
+        description="SG-DUCK 无网卡双机串口/蓝牙桥接工具（支持免网卡 SSH/SCP/SFTP 隧道与文件直传）"
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     # 1) ctl
-    p_ctl = sub.add_parser("ctl", help="通过 CH343 串口控制 SG-DUCK 进出双串口透传模式")
-    p_ctl.add_argument("--port", required=True, help="CH343 串口，如 COM3")
+    p_ctl = sub.add_parser("ctl", help="通过 CH343 串口或 BLE 蓝牙控制 SG-DUCK 进出透传模式")
+    add_transport_args(p_ctl, include_auto_bridge=False)
     p_ctl.add_argument("action", choices=["status", "start", "stop"], help="动作")
-    p_ctl.add_argument("--baud", type=int, default=DEFAULT_BRIDGE_BAUD, help="透传波特率（默认 921600）")
-    p_ctl.add_argument("--save", action="store_true", help="将波特率保存为板载默认配置")
+    p_ctl.add_argument("--mode", choices=["uart", "ble"], default="", help="start 时指定透传模式（默认按通道自动选择）")
+    p_ctl.add_argument("--save", action="store_true", help="将波特率保存为板载默认配置（仅 uart 模式）")
 
     # 2) ping
-    p_ping = sub.add_parser("ping", help="测试双机串口链路连通性与 RTT 延迟")
-    p_ping.add_argument("--port", required=True, help="串口，如 COM3 或 /dev/ttyACM0")
-    p_ping.add_argument("--baud", type=int, default=DEFAULT_BRIDGE_BAUD)
-    p_ping.add_argument("--role", choices=["auto", "ch343", "cdc"], default="auto")
+    p_ping = sub.add_parser("ping", help="测试双机串口/蓝牙链路连通性与 RTT 延迟")
+    add_transport_args(p_ping)
     p_ping.add_argument("--mode", choices=["server", "client"], required=True)
     p_ping.add_argument("--count", type=int, default=5)
-    p_ping.add_argument("--auto-bridge", action="store_true", help="CH343 侧自动进出透传模式")
 
     # 3) send
     p_send = sub.add_parser("send", help="免 SSH 直接向对端发送文件（带 SHA-256 校验）")
-    p_send.add_argument("--port", required=True)
-    p_send.add_argument("--baud", type=int, default=DEFAULT_BRIDGE_BAUD)
-    p_send.add_argument("--role", choices=["auto", "ch343", "cdc"], default="auto")
+    add_transport_args(p_send)
     p_send.add_argument("--file", required=True, help="本地文件路径")
-    p_send.add_argument("--auto-bridge", action="store_true")
     p_send.add_argument("-v", "--verbose", action="store_true")
 
     # 4) recv
     p_recv = sub.add_parser("recv", help="免 SSH 接收对端传来的文件（带 SHA-256 校验）")
-    p_recv.add_argument("--port", required=True)
-    p_recv.add_argument("--baud", type=int, default=DEFAULT_BRIDGE_BAUD)
-    p_recv.add_argument("--role", choices=["auto", "ch343", "cdc"], default="auto")
+    add_transport_args(p_recv)
     p_recv.add_argument("--out-dir", default=".", help="保存目录（默认当前目录）")
-    p_recv.add_argument("--auto-bridge", action="store_true")
     p_recv.add_argument("-v", "--verbose", action="store_true")
 
     # 5) tunnel
-    p_tun = sub.add_parser("tunnel", help="免网卡双向 TCP <-> 串口 <-> TCP 端口隧道（跑 SSH/SCP/SFTP/任意本地服务）")
-    p_tun.add_argument("--port", required=True, help="串口，如 COM3 或 /dev/ttyACM0")
-    p_tun.add_argument("--baud", type=int, default=DEFAULT_BRIDGE_BAUD)
-    p_tun.add_argument("--role", choices=["auto", "ch343", "cdc"], default="auto")
+    p_tun = sub.add_parser("tunnel", help="免网卡双向 TCP <-> 串口/BLE <-> TCP 端口隧道（跑 SSH/SCP/SFTP/SOCKS5）")
+    add_transport_args(p_tun)
     p_tun.add_argument(
         "--listen",
         action="append",
@@ -1221,25 +2565,81 @@ def main() -> None:
         default=[],
         help="允许对端连接本机目标，格式 [target_name=]127.0.0.1:22，可重复指定多个",
     )
+    p_tun.add_argument("--socks5-listen", default="", help="同时开启本地 SOCKS5 代理监听，如 127.0.0.1:1080")
+    p_tun.add_argument("--allow-socks5", action="store_true", help="允许对端通过本机作为 SOCKS5 出口出网")
+    p_tun.add_argument("--allow-private", action="store_true", help="允许 SOCKS5 出口访问回环/内网私有 IP（默认拦截）")
     p_tun.add_argument("--handshake", action="store_true", help="启动时主动发握手复位（通常在后启动一侧加上）")
-    p_tun.add_argument("--auto-bridge", action="store_true", help="CH343 侧自动开启并在退出时关闭透传")
     p_tun.add_argument("-v", "--verbose", action="store_true")
 
-    # 6) selftest
-    sub.add_parser("selftest", help="免硬件全链路自检（含丢包注入测试）")
+    # 6) socks5（快捷动态代理命令）
+    p_s5 = sub.add_parser("socks5", help="一键 SOCKS5 动态代理（无网目标机借道控制机零网卡出网）")
+    add_transport_args(p_s5)
+    p_s5.add_argument("--mode", choices=["client", "exit"], required=True, help="client=监听本地1080给无网机用；exit=在有网机做出口")
+    p_s5.add_argument("--listen", default="127.0.0.1:1080", help="client 模式本地 SOCKS5 监听地址（默认 127.0.0.1:1080）")
+    p_s5.add_argument("--allow-private", action="store_true", help="exit 模式允许访问回环/内网私有 IP（默认拦截）")
+    p_s5.add_argument("-v", "--verbose", action="store_true")
 
-    args = parser.parse_args()
+    # 7) shell（免 sshd 远程交互 PTY 终端）
+    p_sh = sub.add_parser("shell", help="免 sshd 远程交互式 PTY Shell（目标机无需安装/开启 SSH 服务）")
+    add_transport_args(p_sh)
+    p_sh.add_argument("--mode", choices=["server", "client"], required=True, help="server=运行在目标机；client=运行在控制机")
+    p_sh.add_argument("--shell", default="", help="指定 Shell 程序，如 /bin/bash 或 /bin/sh")
+    p_sh.add_argument("-v", "--verbose", action="store_true")
+
+    # 8) exec（免 sshd 单条命令执行，JSON 输出便于脚本与 AI Agent 调用）
+    p_ex = sub.add_parser("exec", help="经串口/BLE 向目标机 shell-server 执行单条命令并取回结果")
+    add_transport_args(p_ex)
+    p_ex.add_argument("--cmd", dest="exec_cmd", required=True, help="要在目标机执行的 Shell 命令")
+    p_ex.add_argument("--timeout", type=float, default=30.0, help="超时秒数（默认 30s）")
+    p_ex.add_argument("--json", action="store_true", help="以 JSON 格式输出 rc/stdout/stderr")
+    p_ex.add_argument("-v", "--verbose", action="store_true")
+
+    # 9) selftest
+    sub.add_parser("selftest", help="免硬件全链路自检（含丢包注入、BLE 非对称分片、SOCKS5、免 sshd Exec）")
+    return parser
+
+
+def main() -> None:
+    args = build_arg_parser().parse_args()
 
     if args.cmd == "selftest":
         run_selftest()
         return
 
     if args.cmd == "ctl":
+        if args.ble:
+            token = resolve_ble_token(args.token)
+            ble_ctl = BleByteStream(
+                device=args.ble_device,
+                token=token,
+                scan_timeout=args.scan_timeout,
+                auto_bridge=False,
+            )
+            try:
+                if args.action == "status":
+                    res = ble_ctl.console_request({"type": "bridge_status"})
+                elif args.action == "start":
+                    req_mode = args.mode or "ble"
+                    req = {"type": "bridge_start", "mode": req_mode}
+                    if req_mode == "uart":
+                        req["baud"] = args.baud
+                        req["save"] = args.save
+                    res = ble_ctl.console_request(req)
+                else:
+                    res = ble_ctl.console_request({"type": "bridge_stop"})
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            finally:
+                ble_ctl.close()
+            return
+
+        if not args.port:
+            raise SystemExit("ctl 请指定 --port <串口> 或 --ble")
         if args.action == "status":
             res = sg_console_request(args.port, {"type": "status"})
             print(json.dumps(res, ensure_ascii=False, indent=2))
         elif args.action == "start":
-            res = sg_console_request(args.port, {"type": "bridge_start", "baud": args.baud, "save": args.save})
+            req_mode = args.mode or "uart"
+            res = sg_console_request(args.port, {"type": "bridge_start", "mode": req_mode, "baud": args.baud, "save": args.save})
             print(json.dumps(res, ensure_ascii=False, indent=2))
         elif args.action == "stop":
             sg_send_exit_magic(args.port, args.baud)
@@ -1248,20 +2648,21 @@ def main() -> None:
             print(json.dumps(res, ensure_ascii=False, indent=2))
         return
 
-    stream = open_stream_with_auto_bridge(args.port, args.baud, args.role, getattr(args, "auto_bridge", False))
+    stream = open_transport_stream(args)
+    ep_desc = f"{stream.port} (BLE MTU={stream.mtu})" if args.ble else f"{args.port} @ {args.baud} bps (role={stream.role})"
     try:
         if args.cmd == "ping":
             link = ReliableSerialLink(stream, lambda _: None)
             link.start()
             try:
                 if args.mode == "server":
-                    print(f"[ping-server] 监听 {args.port} ({args.baud} bps, role={stream.role})，等待对端 ping（Ctrl+C 退出）...")
+                    print(f"[ping-server] 监听 {ep_desc}，等待对端 ping（Ctrl+C 退出）...")
                     while True:
                         time.sleep(0.5)
                 else:
-                    print(f"[ping-client] 正在通过 {args.port} ({args.baud} bps, role={stream.role}) 探测对端...")
+                    print(f"[ping-client] 正在通过 {ep_desc} 探测对端...")
                     for i in range(args.count):
-                        rtt = link.ping(timeout=2.0)
+                        rtt = link.ping(timeout=3.0 if args.ble else 2.0)
                         if rtt is not None:
                             print(f"  seq={i + 1}: pong rtt={rtt:.2f} ms")
                         else:
@@ -1279,21 +2680,79 @@ def main() -> None:
         elif args.cmd == "tunnel":
             listens = [parse_listen_spec(x) for x in args.listen]
             allows = dict(parse_allow_spec(x) for x in args.allow)
-            if not listens and not allows:
-                raise SystemExit("请至少指定一个 --listen 或 --allow 参数（用 --help 查看示例）")
-            tun = MuxTunnel(stream, listens=listens, allows=allows, verbose=args.verbose)
-            tun.start(do_handshake=args.handshake or bool(listens))
-            if allows:
-                for k, v in allows.items():
-                    print(f"[tunnel] 放行目标 '{k}' -> {v[0]}:{v[1]}")
-            print(f"[tunnel] 串口已就绪：{args.port} @ {args.baud} bps (role={stream.role})，按 Ctrl+C 退出。")
-            while True:
-                time.sleep(1.0)
+            s5_listen = None
+            if args.socks5_listen:
+                h, p, _ = parse_listen_spec(args.socks5_listen)
+                s5_listen = (h, p)
+            if not listens and not allows and not s5_listen and not args.allow_socks5:
+                raise SystemExit("请至少指定 --listen / --allow / --socks5-listen / --allow-socks5 之一")
+            tun = MuxTunnel(
+                stream,
+                listens=listens,
+                allows=allows,
+                verbose=args.verbose,
+                socks5_listen=s5_listen,
+                allow_socks5=args.allow_socks5,
+                allow_private=args.allow_private,
+            )
+            tun.start(do_handshake=args.handshake or bool(listens) or bool(s5_listen))
+            try:
+                if allows:
+                    for k, v in allows.items():
+                        print(f"[tunnel] 放行目标 '{k}' -> {v[0]}:{v[1]}")
+                if args.allow_socks5:
+                    print(f"[socks5-exit] 已开启本机动态出网出口 (allow_private={args.allow_private})")
+                print(f"[tunnel] 链路已就绪：{ep_desc}，按 Ctrl+C 退出。")
+                while True:
+                    time.sleep(1.0)
+            finally:
+                tun.stop()
+
+        elif args.cmd == "socks5":
+            if args.mode == "exit":
+                tun = MuxTunnel(
+                    stream,
+                    listens=[],
+                    allows={},
+                    verbose=args.verbose,
+                    allow_socks5=True,
+                    allow_private=args.allow_private,
+                )
+                tun.start(do_handshake=False)
+                print(f"[socks5-exit] 出网出口已就绪：{ep_desc} (allow_private={args.allow_private})，按 Ctrl+C 退出。")
+            else:
+                h, p, _ = parse_listen_spec(args.listen)
+                tun = MuxTunnel(stream, listens=[], allows={}, verbose=args.verbose, socks5_listen=(h, p))
+                tun.start(do_handshake=True)
+                print(f"[socks5] 用法示例：ALL_PROXY=socks5h://{h}:{p} curl https://ipinfo.io （按 Ctrl+C 退出）")
+            try:
+                while True:
+                    time.sleep(1.0)
+            finally:
+                tun.stop()
+
+        elif args.cmd == "shell":
+            if args.mode == "server":
+                run_shell_server(stream, shell_cmd=args.shell, verbose=args.verbose)
+            else:
+                run_shell_client(stream, req_shell=args.shell, verbose=args.verbose)
+
+        elif args.cmd == "exec":
+            res = run_remote_exec(stream, args.exec_cmd, timeout_s=args.timeout, verbose=args.verbose)
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                if res.get("stdout"):
+                    sys.stdout.write(res["stdout"])
+                if res.get("stderr"):
+                    sys.stderr.write(res["stderr"])
+                sys.exit(int(res.get("rc", 0)))
     except KeyboardInterrupt:
         print("\n[exit] 收到中断信号，正在清理...")
     finally:
         stream.close()
-        maybe_exit_auto_bridge(args.port, args.baud, args.role, getattr(args, "auto_bridge", False))
+        if not args.ble:
+            maybe_exit_auto_bridge(args.port, args.baud, args.role, getattr(args, "auto_bridge", False))
 
 
 if __name__ == "__main__":
