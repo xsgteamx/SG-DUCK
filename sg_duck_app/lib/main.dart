@@ -4,6 +4,7 @@ import 'services/external_links.dart';
 import 'services/sg_controller.dart';
 import 'screens/workspace_screen.dart';
 import 'screens/live_screen.dart';
+import 'screens/drop_screen.dart';
 import 'screens/macros_screen.dart';
 import 'screens/network_screen.dart';
 import 'screens/device_screen.dart';
@@ -182,6 +183,7 @@ class _MainShellState extends State<MainShell> {
     final pages = [
       WorkspaceScreen(ctrl: c),
       LiveScreen(ctrl: c),
+      DropScreen(ctrl: c),
       MacrosScreen(ctrl: c),
       NetworkScreen(ctrl: c),
       DeviceScreen(ctrl: c),
@@ -270,9 +272,11 @@ class _MainShellState extends State<MainShell> {
         selectedIndex: _tabIndex,
         onDestinationSelected: (idx) {
           setState(() => _tabIndex = idx);
-          if (idx == 2 && c.canSendNow && c.macros.isEmpty) {
+          if (idx == 2 && c.canSendNow) {
+            c.refreshMscStatus().catchError((_) {});
+          } else if (idx == 3 && c.canSendNow && c.macros.isEmpty) {
             c.loadMacros().catchError((_) {});
-          } else if (idx == 4 && c.canSendNow) {
+          } else if (idx == 5 && c.canSendNow) {
             c.queryStatus().catchError((_) => <String, dynamic>{});
             c.refreshFsList().catchError((_) {});
           }
@@ -280,6 +284,7 @@ class _MainShellState extends State<MainShell> {
         destinations: const [
           NavigationDestination(icon: Icon(Icons.keyboard_alt_outlined), label: '工作台'),
           NavigationDestination(icon: Icon(Icons.touch_app_outlined), label: '触控板'),
+          NavigationDestination(icon: Icon(Icons.swap_horiz_rounded), label: '互传'),
           NavigationDestination(icon: Icon(Icons.bolt_outlined), label: '宏库'),
           NavigationDestination(icon: Icon(Icons.bluetooth_connected), label: '连接'),
           NavigationDestination(icon: Icon(Icons.memory_outlined), label: '设备'),

@@ -199,6 +199,60 @@ class FsFileItem {
       );
 }
 
+class DropItem {
+  final String id;
+  final String kind; // text | file
+  final String fromRole;
+  final String fromName;
+  final String toRole;
+  final String toName;
+  final String direction; // in | out
+  final double createdAt;
+  final String text;
+  final String filename;
+  final int size;
+  final String sizeText;
+  final String sha256;
+  final String savedHint;
+  final String mime;
+
+  const DropItem({
+    required this.id,
+    required this.kind,
+    required this.fromRole,
+    required this.fromName,
+    required this.toRole,
+    required this.toName,
+    required this.direction,
+    required this.createdAt,
+    this.text = '',
+    this.filename = '',
+    this.size = 0,
+    this.sizeText = '',
+    this.sha256 = '',
+    this.savedHint = '',
+    this.mime = 'application/octet-stream',
+  });
+
+  factory DropItem.fromJson(Map<String, dynamic> j) => DropItem(
+        id: (j['id'] ?? '').toString(),
+        kind: (j['kind'] ?? 'text').toString(),
+        fromRole: (j['fromRole'] ?? '').toString(),
+        fromName: (j['fromName'] ?? '').toString(),
+        toRole: (j['toRole'] ?? '').toString(),
+        toName: (j['toName'] ?? '').toString(),
+        direction: (j['direction'] ?? 'in').toString(),
+        createdAt: (j['createdAt'] is num) ? (j['createdAt'] as num).toDouble() : 0,
+        text: (j['text'] ?? '').toString(),
+        filename: (j['filename'] ?? '').toString(),
+        size: (j['size'] is num) ? (j['size'] as num).toInt() : 0,
+        sizeText: (j['sizeText'] ?? '').toString(),
+        sha256: (j['sha256'] ?? '').toString(),
+        savedHint: (j['savedHint'] ?? '').toString(),
+        mime: (j['mime'] ?? 'application/octet-stream').toString(),
+      );
+}
+
 class DeviceStatus {
   String firmware = '未知';
   bool typingActive = false;
@@ -230,11 +284,19 @@ class DeviceStatus {
   int littleFsTotalKB = 0;
 
   bool bridgeActive = false;
+  String bridgeMode = 'none';
   int bridgeBaud = 921600;
   bool bridgeAutoStart = false;
   bool usbCdcConnected = false;
   int bridgeUartToUsbBytes = 0;
   int bridgeUsbToUartBytes = 0;
+
+  bool mscUsbEnabled = false;
+  bool mscAllocated = false;
+  bool mscMounted = false;
+  bool mscWritable = false;
+  int mscUsedKB = 0;
+  int mscTotalKB = 4059;
 
   void updateFromJson(Map<String, dynamic> j) {
     if (j['firmware'] != null) firmware = j['firmware'].toString();
@@ -268,6 +330,7 @@ class DeviceStatus {
     if (j['littleFsTotalKB'] is num) littleFsTotalKB = (j['littleFsTotalKB'] as num).toInt();
 
     if (j['bridgeActive'] != null) bridgeActive = j['bridgeActive'] == true;
+    if (j['bridgeMode'] != null) bridgeMode = j['bridgeMode'].toString();
     if (j['bridgeBaud'] is num) bridgeBaud = (j['bridgeBaud'] as num).toInt();
     if (j['bridgeAutoStart'] != null) bridgeAutoStart = j['bridgeAutoStart'] == true;
     if (j['usbCdcConnected'] != null) usbCdcConnected = j['usbCdcConnected'] == true;
@@ -277,6 +340,13 @@ class DeviceStatus {
     if (j['bridgeUsbToUartBytes'] is num) {
       bridgeUsbToUartBytes = (j['bridgeUsbToUartBytes'] as num).toInt();
     }
+
+    if (j['mscUsbEnabled'] != null) mscUsbEnabled = j['mscUsbEnabled'] == true;
+    if (j['mscAllocated'] != null) mscAllocated = j['mscAllocated'] == true;
+    if (j['mscMounted'] != null) mscMounted = j['mscMounted'] == true;
+    if (j['mscWritable'] != null) mscWritable = j['mscWritable'] == true;
+    if (j['mscUsedKB'] is num) mscUsedKB = (j['mscUsedKB'] as num).toInt();
+    if (j['mscTotalKB'] is num) mscTotalKB = (j['mscTotalKB'] as num).toInt();
   }
 }
 

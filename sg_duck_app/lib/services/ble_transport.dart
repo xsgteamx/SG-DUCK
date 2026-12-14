@@ -25,6 +25,8 @@ class BleTransport {
   static final Guid serviceUuid = Guid('6e400001-b5a3-f393-e0a9-e50e24dcca9e');
   static final Guid rxCharUuid = Guid('6e400002-b5a3-f393-e0a9-e50e24dcca9e');
   static final Guid txCharUuid = Guid('6e400003-b5a3-f393-e0a9-e50e24dcca9e');
+  static final Guid bridgeRxCharUuid = Guid('6e400004-b5a3-f393-e0a9-e50e24dcca9e');
+  static final Guid bridgeTxCharUuid = Guid('6e400005-b5a3-f393-e0a9-e50e24dcca9e');
 
   final void Function(Map<String, dynamic> obj) onMessage;
   final void Function(bool connected) onStateChange;
@@ -36,15 +38,19 @@ class BleTransport {
 
   BluetoothDevice? _device;
   BluetoothCharacteristic? _rxChar;
+  BluetoothCharacteristic? _bridgeRxChar;
+  BluetoothCharacteristic? _bridgeTxChar;
   StreamSubscription<List<int>>? _notifySub;
   StreamSubscription<BluetoothConnectionState>? _connSub;
   Future<void> _writeChain = Future<void>.value();
+  Future<void> _bridgeWriteChain = Future<void>.value();
 
   bool _connected = false;
   int _mtu = 23;
   String _deviceName = '';
 
   bool get connected => _connected && _rxChar != null;
+  bool get hasBridgeChars => connected && _bridgeRxChar != null && _bridgeTxChar != null;
   int get mtu => _mtu;
   String get deviceName => _deviceName;
   String get deviceId => _device?.remoteId.str ?? '';
@@ -212,12 +218,16 @@ class BleTransport {
     final services = await device.discoverServices();
     BluetoothCharacteristic? foundRx;
     BluetoothCharacteristic? foundTx;
+    BluetoothCharacteristic? foundBridgeRx;
+    BluetoothCharacteristic? foundBridgeTx;
 
     for (final svc in services) {
       if (svc.uuid == serviceUuid) {
         for (final ch in svc.characteristics) {
           if (ch.uuid == rxCharUuid) foundRx = ch;
           if (ch.uuid == txCharUuid) foundTx = ch;
+          if (ch.uuid == bridgeRxCharUuid) foundBridgeRx = ch;
+          if (ch.uuid == bridgeTxCharUuid) foundBridgeTx = ch;
         }
       }
     }
@@ -227,6 +237,8 @@ class BleTransport {
     }
 
     _rxChar = foundRx;
+    _bridgeRxChar = foundBridgeRx;
+    _bridgeTxChar = foundBridgeTx;
     _framer.reset();
 
     await foundTx.setNotifyValue(true);
@@ -260,6 +272,8 @@ class BleTransport {
     _connSub?.cancel();
     _connSub = null;
     _rxChar = null;
+    _bridgeRxChar = null;
+    _bridgeTxChar = null;
     _device = null;
     _framer.reset();
     if (notifyUi) onStateChange(false);
@@ -303,5 +317,56 @@ class BleTransport {
         });
 
     return _writeChain.then((_) => waitFuture);
+  }
+
+  Future<StreamSubscription<List<int>>> subscribeBridge(
+    void Function(Uint8List data) onData,
+  ) async {
+    final btx = _bridgeTxChar;
+    if (!connected || btx == null) {
+      throw StateError('设备不支持 BLE 透传特征值（需 V12+ 固件）');
+    }
+    await btx.setNotifyValue(true);
+    return btx.onValueReceived.listen((bytes) {
+      if (bytes.isEmpty) return;
+      onData(Uint8List.fromList(bytes));
+    });
+  }
+
+  Future<void> unsubscribeBridge() async {
+    final btx = _bridgeTxChar;
+    if (btx != null && _connected) {
+      try {
+        await btx.setNotifyValue(false);
+      } catch (_) {}
+    }
+  }
+
+  Future<void> writeBridgeRaw(Uint8List bytes) {
+    final brx = _bridgeRxChar;
+    if (!connected || brx == null) {
+      return Future.error(StateError('BLE 透传通道未就绪'));
+    }
+    final maxChunk = math.min(240, math.max(20, _mtu - 3));
+    final useNoResp = brx.properties.writeWithoutResponse;
+
+    Future<void> doWrite() async {
+      if (!_connected || _bridgeRxChar == null) {
+        throw StateError('BLE 已断开');
+      }
+      for (int off = 0; off < bytes.length; off += maxChunk) {
+        final end = math.min(off + maxChunk, bytes.length);
+        final slice = bytes.sublist(off, end);
+        await brx.write(slice, withoutResponse: useNoResp);
+        if (useNoResp && bytes.length > maxChunk) {
+          await Future.delayed(const Duration(milliseconds: 5));
+        }
+      }
+    }
+
+    _bridgeWriteChain = _bridgeWriteChain
+        .catchError((_) {})
+        .then((_) => doWrite());
+    return _bridgeWriteChain;
   }
 }

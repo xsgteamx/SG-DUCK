@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/sg_models.dart';
 import 'ble_transport.dart';
+import 'sg_drop_ble_client.dart';
 import 'wifi_transport.dart';
 
 class SgController extends ChangeNotifier {
@@ -58,7 +59,21 @@ class SgController extends ChangeNotifier {
   List<FsFileItem> fsFiles = [];
   int fsUsedKB = 0;
   int fsTotalKB = 0;
+  List<FsFileItem> mscFiles = [];
   final List<String> logs = [];
+
+  // SG-Drop 双向互传状态（BLE 5.0 无线透传）
+  bool dropConnecting = false;
+  bool dropBusy = false;
+  double dropProgress = 0;
+  String dropProgressText = '';
+  int dropRev = 0;
+  String dropLocalName = 'SG-DUCK 手机';
+  String dropPeerName = '目标机';
+  bool dropPeerOnline = false;
+  List<DropItem> dropItems = [];
+  Timer? _dropPollTimer;
+  late final SgDropBleClient dropClient;
 
   // BLE 扫描状态
   bool isScanningBle = false;
@@ -86,7 +101,13 @@ class SgController extends ChangeNotifier {
       getEndpoint: () => wifiIp.trim(),
       getToken: () => authToken.trim(),
     );
+    dropClient = SgDropBleClient(
+      bleTx: bleTx,
+      onLog: addLog,
+    );
   }
+
+  bool get isDropConnected => dropClient.isActive;
 
   bool get isBleConnected => bleTx.connected;
   bool get isCurrentConnected =>
@@ -236,6 +257,8 @@ class SgController extends ChangeNotifier {
     } else if (mode == ControlMode.ble) {
       isDeviceBusy = false;
       _stopTimers();
+      _stopDropPoll();
+      unawaited(dropClient.disconnect(sendStop: false));
     }
     notifyListeners();
   }
@@ -854,6 +877,272 @@ class SgController extends ChangeNotifier {
     addLog('已发送重启指令');
   }
 
+  // ===================== 4 MB PSRAM Virtual USB Drive (MSC) =====================
+  void _applyMscJson(Map<String, dynamic> res) {
+    if (res['usbEnabled'] != null) status.mscUsbEnabled = res['usbEnabled'] == true;
+    if (res['allocated'] != null) status.mscAllocated = res['allocated'] == true;
+    if (res['mounted'] != null) status.mscMounted = res['mounted'] == true;
+    if (res['writable'] != null) status.mscWritable = res['writable'] == true;
+    if (res['usedKB'] is num) status.mscUsedKB = (res['usedKB'] as num).toInt();
+    if (res['totalKB'] is num) status.mscTotalKB = (res['totalKB'] as num).toInt();
+    if (res['files'] is List) {
+      mscFiles = (res['files'] as List)
+          .whereType<Map<String, dynamic>>()
+          .map(FsFileItem.fromJson)
+          .toList();
+    }
+    notifyListeners();
+  }
+
+  Future<void> refreshMscStatus() async {
+    if (!canSendNow) return;
+    final res = await sendViaAnyTransport({'type': 'msc_status'});
+    _applyMscJson(res);
+  }
+
+  Future<void> mountMsc({required bool writable}) async {
+    _hapticMedium();
+    final res = await sendViaAnyTransport({'type': 'msc_mount', 'writable': writable});
+    if (res['ok'] == false) {
+      throw StateError('挂载虚拟 U 盘失败: ${res['msg'] ?? res}');
+    }
+    _applyMscJson(res);
+    addLog('4 MB 虚拟 U 盘已${writable ? "可写" : "只读"}挂载至目标机');
+  }
+
+  Future<void> ejectMsc() async {
+    _hapticLight();
+    final res = await sendViaAnyTransport({'type': 'msc_eject'});
+    _applyMscJson(res);
+    addLog('4 MB 虚拟 U 盘已弹出');
+  }
+
+  Future<void> wipeMsc() async {
+    _hapticMedium();
+    final res = await sendViaAnyTransport({'type': 'msc_wipe'});
+    _applyMscJson(res);
+    addLog('4 MB 虚拟 U 盘已一键即焚清零');
+  }
+
+  Future<void> deleteMscFile(String name) async {
+    final res = await sendViaAnyTransport({'type': 'msc_delete', 'name': name});
+    if (res['ok'] == false) {
+      throw StateError('删除失败: ${res['msg'] ?? res}');
+    }
+    _applyMscJson(res);
+    addLog('已从虚拟 U 盘删除: $name');
+  }
+
+  Future<void> uploadMscFile(
+    String filename,
+    Uint8List bytes, {
+    bool autoMountReadOnly = true,
+    void Function(double progress)? onProgress,
+  }) async {
+    if (bytes.length > 3950 * 1024) {
+      throw StateError('文件超过 4 MB 虚拟 U 盘可用空间 (${SgCodec.formatBytes(bytes.length)})');
+    }
+    if (wifiTx.hasEndpoint) {
+      try {
+        final res = await wifiTx.uploadMultipart(
+          endpointPath: '/api/msc/upload',
+          fieldName: 'file',
+          filename: filename,
+          bytes: bytes,
+          onProgress: onProgress,
+        );
+        if (res['ok'] == false) {
+          throw StateError('${res['msg'] ?? 'upload_failed'}');
+        }
+        _applyMscJson(res);
+        addLog('已通过 Wi-Fi 写入 4 MB 虚拟 U 盘: $filename (${SgCodec.formatBytes(bytes.length)})');
+        if (autoMountReadOnly && !status.mscMounted) {
+          await mountMsc(writable: false);
+        }
+        return;
+      } catch (e) {
+        if (!bleTx.connected) rethrow;
+        addLog('Wi-Fi 写入失败，尝试改用 BLE 写入虚拟 U 盘: $e');
+      }
+    }
+
+    if (!bleTx.connected) {
+      throw StateError('请先连接 BLE 5.0 或开发板 Wi-Fi');
+    }
+    if (bytes.length > 300 * 1024) {
+      throw StateError('纯 BLE 写入虚拟 U 盘建议 ≤ 300 KB；更大文件请连 Wi-Fi 或使用 SG-Drop 互传');
+    }
+    onProgress?.call(0.35);
+    final res = await bleTx.send({
+      'type': 'msc_put',
+      'name': filename,
+      'b64': base64Encode(bytes),
+      'mount': autoMountReadOnly,
+      'writable': false,
+    });
+    if (res['ok'] == false) {
+      throw StateError('BLE 写入虚拟 U 盘失败: ${res['msg'] ?? res}');
+    }
+    onProgress?.call(1.0);
+    _applyMscJson(res);
+    addLog('已通过 BLE 写入虚拟 U 盘: $filename (${SgCodec.formatBytes(bytes.length)})');
+  }
+
+  Future<Uint8List> downloadMscFile(String name) async {
+    if (!wifiTx.hasEndpoint) {
+      throw StateError('从 4 MB 虚拟 U 盘下载到手机需要填写开发板 Wi-Fi IP（与板子同网段或连板子热点）');
+    }
+    final data = await wifiTx.downloadBytes('/api/msc/download', query: {'name': name});
+    addLog('已从虚拟 U 盘读取: $name (${SgCodec.formatBytes(data.length)})');
+    return data;
+  }
+
+  // ===================== SG-Drop BLE Bidirectional Share =====================
+  void _stopDropPoll() {
+    _dropPollTimer?.cancel();
+    _dropPollTimer = null;
+  }
+
+  void _startDropPoll() {
+    _stopDropPoll();
+    _dropPollTimer = Timer.periodic(const Duration(seconds: 3), (_) {
+      if (!isDropConnected || dropBusy) return;
+      unawaited(pollDrop(silent: true));
+    });
+  }
+
+  Future<void> connectDropBridge() async {
+    if (dropConnecting) return;
+    dropConnecting = true;
+    notifyListeners();
+    try {
+      await dropClient.connect();
+      final info = await dropClient.fetchInfo();
+      _applyDropSnapshot(info);
+      _startDropPoll();
+    } finally {
+      dropConnecting = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> disconnectDropBridge() async {
+    _stopDropPoll();
+    await dropClient.disconnect(sendStop: true);
+    dropPeerOnline = false;
+    notifyListeners();
+  }
+
+  void _applyDropSnapshot(Map<String, dynamic> data) {
+    if (data['rev'] is num) dropRev = (data['rev'] as num).toInt();
+    if (data['me'] is Map) {
+      dropLocalName = (data['me']['name'] ?? dropLocalName).toString();
+    }
+    if (data['peer'] is Map) {
+      dropPeerName = (data['peer']['name'] ?? dropPeerName).toString();
+      dropPeerOnline = data['peer']['online'] == true;
+    }
+    if (data['peerOnline'] != null) {
+      dropPeerOnline = data['peerOnline'] == true;
+    }
+    if (data['items'] is List) {
+      dropItems = (data['items'] as List)
+          .whereType<Map<String, dynamic>>()
+          .map(DropItem.fromJson)
+          .toList();
+    }
+    notifyListeners();
+  }
+
+  Future<void> pollDrop({bool force = false, bool silent = false}) async {
+    if (!isDropConnected) return;
+    try {
+      final res = await dropClient.poll(force ? 0 : dropRev);
+      dropPeerOnline = res['peerOnline'] == true;
+      if (res['changed'] == true) {
+        _applyDropSnapshot(res);
+      } else {
+        notifyListeners();
+      }
+    } catch (e) {
+      if (!silent) {
+        addLog('SG-Drop 同步失败: $e');
+        rethrow;
+      }
+    }
+  }
+
+  Future<void> sendDropText(String text) async {
+    final clean = text.trim();
+    if (clean.isEmpty) return;
+    _hapticLight();
+    await dropClient.sendText(clean);
+    await pollDrop(force: true, silent: true);
+    addLog('SG-Drop 已发送文字 (${clean.length} 字)');
+  }
+
+  Future<void> sendDropFile(String filename, Uint8List bytes) async {
+    if (dropBusy) throw StateError('当前已有传输任务正在进行');
+    dropBusy = true;
+    dropProgress = 0;
+    dropProgressText = '准备发送 $filename ...';
+    notifyListeners();
+    try {
+      await dropClient.uploadFile(
+        filename,
+        bytes,
+        onProgress: (p, txt) {
+          dropProgress = p;
+          dropProgressText = '$filename · $txt';
+          notifyListeners();
+        },
+      );
+      addLog('SG-Drop 已发送文件: $filename (${SgCodec.formatBytes(bytes.length)})');
+      await pollDrop(force: true, silent: true);
+    } finally {
+      dropBusy = false;
+      dropProgress = 0;
+      dropProgressText = '';
+      notifyListeners();
+    }
+  }
+
+  Future<Uint8List> downloadDropFile(DropItem item) async {
+    if (dropBusy) throw StateError('当前已有传输任务正在进行');
+    dropBusy = true;
+    dropProgress = 0;
+    dropProgressText = '正在接收 ${item.filename} ...';
+    notifyListeners();
+    try {
+      final bytes = await dropClient.downloadFile(
+        item.id,
+        item.size,
+        onProgress: (p) {
+          dropProgress = p;
+          dropProgressText = '接收 ${item.filename} · ${(p * 100).round()}%';
+          notifyListeners();
+        },
+      );
+      addLog('SG-Drop 已接收文件: ${item.filename} (${SgCodec.formatBytes(bytes.length)})');
+      return bytes;
+    } finally {
+      dropBusy = false;
+      dropProgress = 0;
+      dropProgressText = '';
+      notifyListeners();
+    }
+  }
+
+  Future<void> deleteDropItem(String id) async {
+    await dropClient.deleteItem(id);
+    await pollDrop(force: true, silent: true);
+  }
+
+  Future<void> clearDropItems() async {
+    await dropClient.clearItems();
+    await pollDrop(force: true, silent: true);
+  }
+
   // ===================== Incoming JSON Message Handler =====================
   void _onDeviceMessage(Map<String, dynamic> obj) {
     final type = obj['type']?.toString() ?? '';
@@ -971,6 +1260,8 @@ class SgController extends ChangeNotifier {
   @override
   void dispose() {
     _stopTimers();
+    _stopDropPoll();
+    unawaited(dropClient.disconnect(sendStop: false));
     _wifiPollTimer?.cancel();
     _padFlushTimer?.cancel();
     bleTx.disconnect(silent: true);

@@ -31,4 +31,17 @@ class SgLinks {
       );
     }
   }
+
+  static Future<String> saveFileToDownloads(
+    String filename,
+    Uint8List bytes, {
+    String mimeType = 'application/octet-stream',
+  }) async {
+    final res = await _channel.invokeMethod<String>('saveDownload', {
+      'filename': filename,
+      'bytes': bytes,
+      'mimeType': mimeType,
+    });
+    return res ?? 'Download/SG-Drop/$filename';
+  }
 }

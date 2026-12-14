@@ -104,4 +104,24 @@ class WifiTransport {
     }
     return {'ok': false, 'msg': 'HTTP ${streamed.statusCode}'};
   }
+
+  Future<Uint8List> downloadBytes(
+    String endpointPath, {
+    Map<String, String>? query,
+  }) async {
+    final base = getBaseUrl();
+    final qp = <String, String>{
+      ...?query,
+      'token': getToken(),
+    };
+    final uri = Uri.parse('$base$endpointPath').replace(queryParameters: qp);
+    final res = await http.get(
+      uri,
+      headers: {'X-Auth-Token': getToken()},
+    ).timeout(const Duration(seconds: 120));
+    if (res.statusCode != 200) {
+      throw StateError('下载失败 (HTTP ${res.statusCode})');
+    }
+    return res.bodyBytes;
+  }
 }
