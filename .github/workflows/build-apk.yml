@@ -7,12 +7,14 @@ on:
       - 'sg_duck_app/**'
       - '!sg_duck_app/**/*.md'
       - '.github/workflows/build-apk.yml'
+    tags:
+      - 'v*'
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release 标签名（默认 app-latest，直接覆盖更新最新包）'
+        description: '可选留档标签名（留空则自动生成 app-v<版本>-b<构建号>，同时同步更新 app-latest）'
         required: false
-        default: 'app-latest'
+        default: ''
 
 permissions:
   contents: write
@@ -26,8 +28,10 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout repository
+      - name: Checkout repository (full history for Release Notes)
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -78,47 +82,172 @@ jobs:
       - name: Build Release APK
         run: flutter build apk --release --build-number=${{ github.run_number }}
 
-      - name: Prepare direct Release APK
+      - name: Prepare dual-track Release APKs (versioned archive + latest)
         run: |
           mkdir -p dist
-          TAG="${{ github.event.inputs.release_tag || 'app-latest' }}"
-          if [ "${TAG}" = "app-latest" ]; then
-            APK_NAME="SG-DUCK-latest.apk"
-            TITLE="SG-DUCK Android APK (Latest)"
-          else
-            APK_NAME="SG-DUCK-${TAG}.apk"
-            TITLE="SG-DUCK ${TAG}"
-          fi
-          cp build/app/outputs/flutter-apk/app-release.apk "dist/${APK_NAME}"
-          echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
-          echo "APK_NAME=${APK_NAME}" >> "$GITHUB_ENV"
-          echo "RELEASE_TITLE=${TITLE}" >> "$GITHUB_ENV"
+          APP_VER=$(grep -E '^version:' pubspec.yaml | head -n 1 | awk '{print $2}' | cut -d'+' -f1)
+          APP_VER="${APP_VER:-1.0.0}"
+          BUILD_NUM="${{ github.run_number }}"
 
-      - name: Publish direct APK to GitHub Release (no zip)
+          INPUT_TAG="${{ github.event.inputs.release_tag }}"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            ARCHIVE_TAG="${GITHUB_REF_NAME}"
+          elif [ -n "${INPUT_TAG}" ] && [ "${INPUT_TAG}" != "app-latest" ]; then
+            ARCHIVE_TAG="${INPUT_TAG}"
+          else
+            ARCHIVE_TAG="app-v${APP_VER}-b${BUILD_NUM}"
+          fi
+
+          ARCHIVE_APK="SG-DUCK-${ARCHIVE_TAG}.apk"
+          LATEST_APK="SG-DUCK-latest.apk"
+
+          cp build/app/outputs/flutter-apk/app-release.apk "dist/${ARCHIVE_APK}"
+          cp build/app/outputs/flutter-apk/app-release.apk "dist/${LATEST_APK}"
+
+          echo "APP_VER=${APP_VER}" >> "$GITHUB_ENV"
+          echo "BUILD_NUM=${BUILD_NUM}" >> "$GITHUB_ENV"
+          echo "ARCHIVE_TAG=${ARCHIVE_TAG}" >> "$GITHUB_ENV"
+          echo "ARCHIVE_APK=${ARCHIVE_APK}" >> "$GITHUB_ENV"
+          echo "LATEST_APK=${LATEST_APK}" >> "$GITHUB_ENV"
+
+      - name: Generate Release Notes and publish dual-track GitHub Releases
         working-directory: .
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          APK_PATH="sg_duck_app/dist/${APK_NAME}"
-          SHORT_SHA="${GITHUB_SHA::7}"
+          ARCHIVE_PATH="sg_duck_app/dist/${ARCHIVE_APK}"
+          LATEST_PATH="sg_duck_app/dist/${LATEST_APK}"
           NOTES_FILE="/tmp/release_notes.md"
-          printf '%s\n' \
-            "🚀 **SG-DUCK V11 Android 移动控制台**（Commit \`${SHORT_SHA}\`）" \
-            "" \
-            "直接点击下方 **\`${APK_NAME}\`** 即可下载安装，**无需解压 zip**！" \
-            "" \
-            "- 📦 项目主页：https://github.com/xsgteamx/SG-DUCK" \
-            "- 🌐 在线网页控制台：https://xsgteamx.github.io/SG-DUCK/" \
-            "- 🔐 首次连接请在「连接」页填写固件 \`secrets.h\` 中配置的 \`WEB_PASSWORD\`" > "${NOTES_FILE}"
+
+          python3 - "${ARCHIVE_PATH}" "${NOTES_FILE}" <<'PY'
+          import datetime
+          import hashlib
+          import os
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          apk_path = Path(sys.argv[1])
+          notes_file = Path(sys.argv[2])
+
+          app_ver = os.environ["APP_VER"]
+          build_num = os.environ["BUILD_NUM"]
+          archive_tag = os.environ["ARCHIVE_TAG"]
+          archive_apk = os.environ["ARCHIVE_APK"]
+          sha_full = os.environ.get("GITHUB_SHA", "")
+          sha_short = sha_full[:7]
+
+          apk_bytes = apk_path.read_bytes()
+          apk_mb = len(apk_bytes) / (1024 * 1024)
+          apk_sha256 = hashlib.sha256(apk_bytes).hexdigest()
+
+          # 查找上一个历史留档 Tag（排除 app-latest 与当前标签）
+          tags_raw = subprocess.check_output(
+              ["git", "tag", "--sort=-creatordate"], text=True
+          ).splitlines()
+          prev_tag = ""
+          for t in tags_raw:
+              t = t.strip()
+              if not t or t in ("app-latest", archive_tag):
+                  continue
+              if t.startswith("app-v") or t.startswith("v"):
+                  prev_tag = t
+                  break
+
+          log_range = f"{prev_tag}..HEAD" if prev_tag else "-n 15"
+          cmd = ["git", "log", "--no-merges", "--pretty=format:%h|%s"]
+          if prev_tag:
+              cmd.append(log_range)
+          else:
+              cmd.extend(["-n", "15"])
+          commits = [ln for ln in subprocess.check_output(cmd, text=True).splitlines() if ln.strip()]
+
+          groups = {
+              "feat": [],
+              "fix": [],
+              "perf": [],
+              "other": [],
+          }
+          for line in commits:
+              h, subj = line.split("|", 1)
+              m = re.match(r"^(feat|fix|perf|refactor|ci|docs|chore|style)(?:\(([^)]+)\))?:\s*(.+)$", subj, re.I)
+              if m:
+                  kind = m.group(1).lower()
+                  scope = f"**{m.group(2)}**: " if m.group(2) else ""
+                  desc = m.group(3).strip()
+                  entry = f"- {scope}{desc} (`{h}`)"
+                  if kind == "feat":
+                      groups["feat"].append(entry)
+                  elif kind == "fix":
+                      groups["fix"].append(entry)
+                  elif kind in ("perf", "refactor"):
+                      groups["perf"].append(entry)
+                  else:
+                      groups["other"].append(entry)
+              else:
+                  groups["other"].append(f"- {subj} (`{h}`)")
+
+          now_cst = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=8)).strftime("%Y-%m-%d %H:%M CST")
+
+          lines = [
+              f"## 🚀 SG-DUCK Android `v{app_ver}` (Build #{build_num})",
+              "",
+              f"直接点击下方 **`{archive_apk}`** 下载安装（固定签名支持直接覆盖升级，**无需解压 zip**）。",
+              "",
+              f"- 🏷️ **版本标签**：`{archive_tag}`（Commit `{sha_short}` · {now_cst}）",
+              f"- 📦 **安装包体积**：`{apk_mb:.2f} MB`",
+              f"- 🔐 **SHA-256**：`{apk_sha256}`",
+              f"- ⬇️ **永久最新直链**：https://github.com/xsgteamx/SG-DUCK/releases/download/app-latest/SG-DUCK-latest.apk",
+              f"- 🌐 **在线网页控制台**：https://xsgteamx.github.io/SG-DUCK/",
+              "",
+              f"### 📝 更新内容" + (f"（对比 `{prev_tag}`）" if prev_tag else ""),
+          ]
+
+          section_map = [
+              ("feat", "#### ✨ 新功能"),
+              ("fix", "#### 🐛 问题修复"),
+              ("perf", "#### ⚡ 性能与重构"),
+              ("other", "#### 🔧 构建、文档与其他"),
+          ]
+          has_any = False
+          for key, title in section_map:
+              if groups[key]:
+                  has_any = True
+                  lines.append("")
+                  lines.append(title)
+                  lines.extend(groups[key])
+          if not has_any:
+              lines.append("- 例行版本构建与同步发布。")
+
+          lines.extend([
+              "",
+              "---",
+              "- 首次连接请在「连接」页填写固件 `secrets.h` 中配置的 `WEB_PASSWORD`。",
+          ])
+
+          notes_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+          PY
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -f "${RELEASE_TAG}"
-          git push -f origin "${RELEASE_TAG}"
 
-          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
-            gh release upload "${RELEASE_TAG}" "${APK_PATH}" --clobber
-            gh release edit "${RELEASE_TAG}" --title "${RELEASE_TITLE}" --notes-file "${NOTES_FILE}" --latest
+          # 轨道 1：逐版本永久留档 Release（不覆盖历史版本）
+          git tag -f "${ARCHIVE_TAG}"
+          git push -f origin "${ARCHIVE_TAG}"
+          if gh release view "${ARCHIVE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${ARCHIVE_TAG}" "${ARCHIVE_PATH}" --clobber
+            gh release edit "${ARCHIVE_TAG}" --title "SG-DUCK Android ${ARCHIVE_TAG}" --notes-file "${NOTES_FILE}" --latest
           else
-            gh release create "${RELEASE_TAG}" "${APK_PATH}" --title "${RELEASE_TITLE}" --notes-file "${NOTES_FILE}" --latest
+            gh release create "${ARCHIVE_TAG}" "${ARCHIVE_PATH}" --title "SG-DUCK Android ${ARCHIVE_TAG}" --notes-file "${NOTES_FILE}" --latest
+          fi
+
+          # 轨道 2：同步更新 app-latest 永久最新直链（不抢占 Latest 标记，便于首页清晰展示逐版留档）
+          git tag -f "app-latest"
+          git push -f origin "app-latest"
+          if gh release view "app-latest" >/dev/null 2>&1; then
+            gh release upload "app-latest" "${LATEST_PATH}" --clobber
+            gh release edit "app-latest" --title "SG-DUCK Android APK (Latest → ${ARCHIVE_TAG})" --notes-file "${NOTES_FILE}" --latest=false
+          else
+            gh release create "app-latest" "${LATEST_PATH}" --title "SG-DUCK Android APK (Latest → ${ARCHIVE_TAG})" --notes-file "${NOTES_FILE}" --latest=false
           fi
