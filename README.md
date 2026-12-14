@@ -1,24 +1,31 @@
 # 🦆 SG-DUCK
 
-**ESP32-S3 All-in-One Wireless HID Console, Zero-NIC Dual-Serial Bridge & Mobile App**
+**ESP32-S3 All-in-One Wireless HID Console, Zero-NIC Dual-Serial/BLE Bridge, SG-Drop Bidirectional Share, 4 MB Virtual USB Drive & Mobile App**
 
-SG-DUCK（V11）是一个基于 **ESP32-S3（推荐 16MB Flash + 8MB OPI PSRAM + 双 Type-C）** 的多合一开源硬件工具套件，集成了 **USB 串口 / BLE 5.0 / Wi-Fi 三模无线键鼠控制**、**零新增网卡双机高速串口隧道**、**板载 DuckyScript 宏库**、**Web OTA** 以及配套的 **Flutter 移动控制台 App**。
+SG-DUCK（V12.2）是一个基于 **ESP32-S3（推荐 16MB Flash + 8MB OPI PSRAM + 双 Type-C）** 的多合一开源硬件工具套件，集成了 **USB 串口 / BLE 5.0 / Wi-Fi 三模无线键鼠控制**、**零新增网卡双机高速串口 / BLE 5.0 隧道**、**SG-Drop 双向仿 LocalSend 网页互传**、**4 MB PSRAM 虚拟 U 盘（USB MSC）**、**板载 DuckyScript 宏库**、**Web OTA** 以及配套的 **Flutter 移动控制台 App（`v1.1.1`）**。
 
 - 🌐 **在线控制台（GitHub Pages）**：https://xsgteamx.github.io/SG-DUCK/
 - 📦 **开源仓库**：https://github.com/xsgteamx/SG-DUCK
+- 📱 **Android APK 下载（双轨 Releases）**：https://github.com/xsgteamx/SG-DUCK/releases
 
 ---
 
-## ✨ 核心特性（V11）
+## ✨ 核心特性（V12.2）
 
-- **三合一原生 USB OTG 复合设备**：同时枚举为 `USB CDC (/dev/ttyACM0) + HID 键盘 + HID 鼠标`，**目标机零新增虚拟网卡**。
-- **V11 零网卡双串口透传（CH343 ↔ 原生 USB CDC）**：
-  - 最高支持 `2,000,000 bps`（推荐 `921600 bps`），透传期间 BLE 5.0 / Wi-Fi 带外监控与启停依然在线。
-  - 配套纯 Python 桥接工具 [`sg_serial_bridge.py`](ESP32_HID_Console_LittleFS/tools/sg_serial_bridge.py)（COBS + CRC32 + 滑动窗口重传），支持 **免网卡多路并发 TCP 隧道（SSH / SCP / SFTP / VS Code Remote）** 与 **免 SSH 双向文件直传（SHA-256 校验）**。
-- **三模统一控板（USB Serial / BLE 5.0 NUS / Wi-Fi HTTP）**：支持 1MB PSRAM 大包缓冲、6 档打字速度（最低 0ms 硬件极速）、中文 `\uXXXX` 转义、文件自动 gzip 转 Base64（PowerShell / Bash / TXT 一键还原）。
-- **虚拟触控板 & 实时键盘 & DuckyScript 宏库**：板载 LittleFS 持久化存储快捷宏，手机端可直连 BLE 5.0 当目标机无线触控板使用。
+- **原生 USB OTG 多合一复合设备**：枚举为 `USB CDC (/dev/ttyACM0) + HID 键盘 + HID 鼠标 + 消费者媒体键 + 按需挂载 4 MB 虚拟 U 盘 (USB MSC)`，**目标机零新增虚拟网卡**。
+- **4 MB PSRAM 虚拟 U 盘（USB MSC）**：基于片上 OPI PSRAM 构建 FAT16 虚拟盘（支持 Windows / Linux 8.3 短文件名、流式零拷贝读写与可写挂载保护），可在无驱动/无网环境下通过手机或 Web 控制台向目标机快速投递与回传文件。
+- **SG-Drop 双向仿 LocalSend 网页互传**：
+  - 纯 Python 标准库零依赖（[`sg_drop.py`](ESP32_HID_Console_LittleFS/tools/sg_drop.py)），经由串口/BLE 隧道在目标机与控制机均提供 `http://127.0.0.1:8088` 网页互传面板，按端口自动识别身份。
+  - 支持 **128 KB 分片上传 + 自动重试 + SHA-256 校验**、**HTTP Range 流式下载**、**双向文本/剪贴板互传**、**截图粘贴直传** 与安全主机/来源校验。
+  - 提供 Windows 一键启动器（[`SG-Drop.cmd`](ESP32_HID_Console_LittleFS/tools/SG-Drop.cmd) / [`sg-drop-win.ps1`](ESP32_HID_Console_LittleFS/tools/sg-drop-win.ps1)）与 Linux 目标机自动初始化脚本（[`init-linux.sh`](ESP32_HID_Console_LittleFS/tools/init-linux.sh)）。
+- **零网卡双串口 / BLE 5.0 透传隧道**：
+  - 支持 `CH343 ↔ 原生 USB CDC`（最高 `2,000,000 bps`，推荐 `921600 bps`）及 **`BLE 5.0 NUS ↔ USB CDC`** 无线二进制透传，透传期间带外监控与启停保持在线。
+  - 配套纯 Python 桥接工具 [`sg_serial_bridge.py`](ESP32_HID_Console_LittleFS/tools/sg_serial_bridge.py)（COBS + CRC32 + 滑动窗口重传 + WinRT BLE 退避与 ACK 合并），支持 **免网卡多路并发 TCP 隧道（SSH / SCP / SFTP / VS Code Remote / SG-Drop）** 与 **免 SSH 双向文件直传（SHA-256 校验）**。
+- **三模统一控板（USB Serial / BLE 5.0 NUS / Wi-Fi HTTP）**：支持 1 MB PSRAM 大包缓冲、6 档打字速度（最低 0ms 硬件极速）、中文 `\uXXXX` 转义、文件自动 gzip 转 Base64（PowerShell / Bash / TXT 一键还原）、虚拟触控板与板载 LittleFS DuckyScript 宏库。
 - **物理按键盲操 & RGB 状态灯 & Web OTA**：`BOOT (GPIO0)` 短按切保活/退出透传、中按 1.5s 一键进透传、长按 5s 恢复出厂；支持局域网 Web OTA 无线升级与 LittleFS 在线文件管理。
-- **Flutter 移动控制台 App（`sg_duck_app/`）**：定制橡皮鸭图标，内置 GitHub Actions 免费云端自动编译 Android APK。
+- **Flutter 移动控制台 App（`sg_duck_app/`，v1.1.1）**：
+  - 新增 **BLE 5.0 SG-Drop 双向流式互传** 与 **4 MB 虚拟 U 盘管理** 标签页，支持启动自动重连上次 BLE / Wi-Fi 设备。
+  - GitHub Actions 内置 `flutter analyze` + `flutter test` 质量门禁、固定 Release 签名（支持手机直接覆盖升级）与 **双轨版本化 APK 发布（`app-v<版本>-b<构建号>` 永久留档 + `app-latest` 固定直链）**。
 
 ---
 
@@ -27,15 +34,23 @@ SG-DUCK（V11）是一个基于 **ESP32-S3（推荐 16MB Flash + 8MB OPI PSRAM +
 ```text
 SG-DUCK/
 ├── index.html                                  # 外部 Web 控制台（供 GitHub Pages 部署）
-├── .github/workflows/build-apk.yml             # GitHub Actions 云端自动打包 Android APK
-├── ESP32_HID_Console_LittleFS/                 # V11 ESP32-S3 固件 + 内置网页 + 串口桥工具
+├── .github/workflows/build-apk.yml             # GitHub Actions 测试门禁 + 双轨版本化 APK 发布流水线
+├── ESP32_HID_Console_LittleFS/                 # V12.2 ESP32-S3 固件 + 内置网页 + 跨平台工具链
 │   ├── ESP32_HID_Console_LittleFS.ino          # 主固件源码
+│   ├── sg_psram_msc.h                          # 4 MB OPI PSRAM 虚拟 U 盘（FAT16 USB MSC）
+│   ├── sg_ble_hid.h                            # BLE 5.0 HID / NUS 无线通道
+│   ├── sg_ws_server.h                          # WebSocket 实时控制服务
 │   ├── secrets.example.h                       # 密码/热点/设备名配置模板（不含真实密钥）
 │   ├── partitions.csv                          # 16MB Flash 分区表（双 6.25MB OTA + LittleFS）
 │   ├── data/index.html                         # 烧录进 LittleFS 的设备内置网页
 │   ├── web_src/                                # 网页前端源码与构建脚本（build.mjs）
-│   └── tools/sg_serial_bridge.py               # V11 零网卡双机 TCP 隧道与文件传输工具
-└── sg_duck_app/                                # Flutter 移动端控制台（Android APK / iOS 通用架构）
+│   └── tools/
+│       ├── sg_serial_bridge.py                 # 零网卡双机串口 / BLE 5.0 TCP 隧道与文件直传工具
+│       ├── sg_drop.py                          # SG-Drop 双向仿 LocalSend 网页互传服务（纯标准库）
+│       ├── SG-Drop.cmd / sg-drop-win.ps1       # Windows 控制机一键启动器（自动连桥并打开网页）
+│       ├── init-linux.sh / sg-duck-console.sh  # Linux 目标机自动部署脚本与终端控制台
+│       ├── sg_kvm.py / sg_duck_mcp.py          # KVM 辅助与 MCP 集成工具
+└── sg_duck_app/                                # Flutter 移动端控制台（v1.1.1，Android APK / iOS 通用架构）
 ```
 
 ---
@@ -78,7 +93,16 @@ const char* DEVICE_NAME   = "SG_Duck";              // 设备名称 & BLE 广播
 node ESP32_HID_Console_LittleFS/web_src/build.mjs
 ```
 
-### 3. 使用 V11 零网卡双机串口隧道
+### 3. 启动 SG-Drop 双向互传 & 零网卡隧道
+```bash
+# 1) 目标机（Linux）一键部署串口桥 + SG-Drop 服务（可选离线 --from-local）
+bash ESP32_HID_Console_LittleFS/tools/init-linux.sh
+
+# 2) 控制机（Windows）双击运行一键启动器（自动建桥并打开 http://127.0.0.1:8088）
+ESP32_HID_Console_LittleFS\tools\SG-Drop.cmd
+```
+
+或手动运行命令行隧道（零新增网卡 SSH / 任意 TCP 端口转发）：
 ```bash
 # 目标机（Linux /dev/ttyACM0）放行本地 SSH
 python3 ESP32_HID_Console_LittleFS/tools/sg_serial_bridge.py tunnel \
@@ -92,9 +116,10 @@ python ESP32_HID_Console_LittleFS/tools/sg_serial_bridge.py tunnel \
 ssh -p 2222 user@127.0.0.1
 ```
 
-### 4. 获取 Android APK（直接下载 `.apk`，无需解压）
-- 每次更新 `sg_duck_app/**` 或手动运行 **Actions → Build SG-DUCK Android APK**，GitHub Actions 会自动编译并**直接发布裸 `.apk` 到 GitHub Releases**。
-- 打开 **[Releases 页面](https://github.com/xsgteamx/SG-DUCK/releases)** 或直接下载最新包：[`SG-DUCK-latest.apk`](https://github.com/xsgteamx/SG-DUCK/releases/download/app-latest/SG-DUCK-latest.apk)，在手机上安装即可（无需解压 zip）。
+### 4. 获取 Android APK（双轨 Releases，直接下载 `.apk`）
+- 每次更新 `sg_duck_app/**` 或手动触发 **Actions → Build SG-DUCK Android APK**，通过 `flutter analyze` 与 `flutter test` 后，CI 会使用固定签名密钥构建并同步发布两条 Release 轨道：
+  - **最新版固定直链（`app-latest`）**：[`SG-DUCK-latest.apk`](https://github.com/xsgteamx/SG-DUCK/releases/download/app-latest/SG-DUCK-latest.apk)（支持手机直接覆盖升级，无需卸载旧版、无需解压 zip）
+  - **历史版本永久留档（`app-v<版本>-b<构建号>`）**：在 **[Releases 页面](https://github.com/xsgteamx/SG-DUCK/releases)** 查看各版本变更日志与历史 APK（如 `app-v1.1.1-b8`）。
 
 ---
 
