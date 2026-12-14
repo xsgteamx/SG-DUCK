@@ -207,15 +207,23 @@
               <button class="btn btn-primary btn-sm" id="settingsBtn" onclick="sendKeepAliveSettings()" disabled>保存保活设置</button>
             </div>
           </div>
+        </div>
+      </div>
 
-          <div class="card">
-            <div class="card-head">
-              <h2>实时日志</h2>
-              <button class="btn btn-ghost btn-xs" onclick="clearLog()">清空</button>
-            </div>
-            <div class="log-box" id="log"></div>
+      <!-- Full-Width Bottom Log Console -->
+      <div class="card log-card" id="logCard">
+        <div class="card-head" style="margin-bottom:8px">
+          <div style="display:flex;align-items:center;gap:8px">
+            <h2>实时日志</h2>
+            <span class="badge" id="logCountBadge">0 条</span>
+          </div>
+          <div style="display:flex;gap:6px">
+            <button class="btn btn-ghost btn-xs" onclick="copyLog()">复制</button>
+            <button class="btn btn-ghost btn-xs" id="logToggleBtn" onclick="toggleLogCollapse()">折叠</button>
+            <button class="btn btn-ghost btn-xs" onclick="clearLog()">清空</button>
           </div>
         </div>
+        <div class="log-box workbench-log" id="log"></div>
       </div>
     </section>
 
@@ -347,7 +355,73 @@
               <button class="btn btn-primary btn-sm" onclick="sendLiveQuickText()">直发</button>
             </div>
           </div>
-          <div class="hint">配合 <strong>BLE 5.0</strong> 或 <strong>Wi-Fi</strong>，手机/平板可直接作为目标机的无线触控板和键盘。</div>
+          <div class="hint">配合 <strong>BLE 5.0</strong> 或 <strong>Wi-Fi WebSocket (81)</strong>，手机/平板可直接作为目标机的低延迟无线触控板和键盘。</div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head">
+            <h2>多媒体遥控 & HID LED 反向信道</h2>
+            <button class="btn btn-ghost btn-xs" onclick="refreshLedStatus()">刷新灯态</button>
+          </div>
+          <div class="shortcut-bar" style="margin-bottom:12px">
+            <button class="btn btn-secondary btn-sm" onclick="sendMediaKey('VOL_DOWN')">🔉 音量-</button>
+            <button class="btn btn-secondary btn-sm" onclick="sendMediaKey('MUTE')">🔇 静音</button>
+            <button class="btn btn-secondary btn-sm" onclick="sendMediaKey('VOL_UP')">🔊 音量+</button>
+            <button class="btn btn-secondary btn-sm" onclick="sendMediaKey('PREV')">⏮ 上一曲</button>
+            <button class="btn btn-primary btn-sm" onclick="sendMediaKey('PLAY_PAUSE')">⏯ 播放/暂停</button>
+            <button class="btn btn-secondary btn-sm" onclick="sendMediaKey('NEXT')">⏭ 下一曲</button>
+            <button class="btn btn-secondary btn-sm" onclick="sendMediaKey('BRIGHT_DOWN')">🔅 亮度-</button>
+            <button class="btn btn-secondary btn-sm" onclick="sendMediaKey('BRIGHT_UP')">🔆 亮度+</button>
+          </div>
+          <div class="grid-3" style="margin-bottom:10px">
+            <div class="stat-mini"><div class="k">CapsLock</div><div class="v" id="ledCapsVal">OFF</div></div>
+            <div class="stat-mini"><div class="k">NumLock</div><div class="v" id="ledNumVal">OFF</div></div>
+            <div class="stat-mini"><div class="k">ScrollLock</div><div class="v" id="ledScrollVal">OFF</div></div>
+          </div>
+          <label class="switch-row" style="margin-bottom:6px">
+            <input id="autoFixCapsLock" type="checkbox" checked onchange="saveLedSettings()">
+            <span>打字前自动检测并关闭 CapsLock（防大小写全反）</span>
+          </label>
+          <label class="switch-row" style="margin-bottom:8px">
+            <input id="hidLedChannelEnabled" type="checkbox" onchange="saveLedSettings()">
+            <span>启用 NumLock+ScrollLock 2-line 反向比特流接收</span>
+          </label>
+          <div style="display:flex;gap:8px;align-items:center">
+            <input id="hidLedRxBox" readonly placeholder="LED 反向信道回传内容..." style="flex:1;font-family:var(--font-mono)">
+            <button class="btn btn-ghost btn-sm" onclick="clearLedRx()">清空</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>虚拟手柄 & USB MIDI 打击垫</h2>
+            <span class="badge" id="midiModeBadge">MIDI 需切配置</span>
+          </div>
+          <div class="shortcut-bar" style="margin-bottom:10px">
+            <button class="btn btn-secondary btn-sm" onpointerdown="sendGamepadBtn(0,true)" onpointerup="sendGamepadBtn(0,false)" onpointercancel="sendGamepadBtn(0,false)" onpointerleave="sendGamepadBtn(0,false)">A</button>
+            <button class="btn btn-secondary btn-sm" onpointerdown="sendGamepadBtn(1,true)" onpointerup="sendGamepadBtn(1,false)" onpointercancel="sendGamepadBtn(1,false)" onpointerleave="sendGamepadBtn(1,false)">B</button>
+            <button class="btn btn-secondary btn-sm" onpointerdown="sendGamepadBtn(2,true)" onpointerup="sendGamepadBtn(2,false)" onpointercancel="sendGamepadBtn(2,false)" onpointerleave="sendGamepadBtn(2,false)">X</button>
+            <button class="btn btn-secondary btn-sm" onpointerdown="sendGamepadBtn(3,true)" onpointerup="sendGamepadBtn(3,false)" onpointercancel="sendGamepadBtn(3,false)" onpointerleave="sendGamepadBtn(3,false)">Y</button>
+            <button class="btn btn-secondary btn-sm" onpointerdown="sendGamepadHat(1)" onpointerup="sendGamepadHat(0)" onpointercancel="sendGamepadHat(0)" onpointerleave="sendGamepadHat(0)">▲</button>
+            <button class="btn btn-secondary btn-sm" onpointerdown="sendGamepadHat(5)" onpointerup="sendGamepadHat(0)" onpointercancel="sendGamepadHat(0)" onpointerleave="sendGamepadHat(0)">▼</button>
+            <button class="btn btn-secondary btn-sm" onpointerdown="sendGamepadHat(7)" onpointerup="sendGamepadHat(0)" onpointercancel="sendGamepadHat(0)" onpointerleave="sendGamepadHat(0)">◀</button>
+            <button class="btn btn-secondary btn-sm" onpointerdown="sendGamepadHat(3)" onpointerup="sendGamepadHat(0)" onpointercancel="sendGamepadHat(0)" onpointerleave="sendGamepadHat(0)">▶</button>
+            <button class="btn btn-ghost btn-sm" onclick="sendGamepadReset()">复位</button>
+          </div>
+          <p class="card-sub" style="margin-bottom:8px">MIDI 8 键打击垫（C4-C5，需在「设备」页将 USB 形态切为 <code>midi</code> 并重启）</p>
+          <div class="shortcut-bar" id="midiPadBar">
+            <button class="btn btn-secondary btn-sm" onclick="sendMidiPad(60)">C4</button>
+            <button class="btn btn-secondary btn-sm" onclick="sendMidiPad(62)">D4</button>
+            <button class="btn btn-secondary btn-sm" onclick="sendMidiPad(64)">E4</button>
+            <button class="btn btn-secondary btn-sm" onclick="sendMidiPad(65)">F4</button>
+            <button class="btn btn-secondary btn-sm" onclick="sendMidiPad(67)">G4</button>
+            <button class="btn btn-secondary btn-sm" onclick="sendMidiPad(69)">A4</button>
+            <button class="btn btn-secondary btn-sm" onclick="sendMidiPad(71)">B4</button>
+            <button class="btn btn-secondary btn-sm" onclick="sendMidiPad(72)">C5</button>
+          </div>
+          <div class="muted hidden" id="midiModeHint" style="margin-top:6px"></div>
         </div>
       </div>
     </section>
@@ -405,8 +479,12 @@
       <div class="card">
         <div class="card-head">
           <h2>开发板 Wi-Fi 配网（2.4GHz）</h2>
-          <span class="muted">支持经 USB / BLE / Wi-Fi 任意在线通道配置</span>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <span class="badge" id="apStateBadge">热点已关闭</span>
+            <button class="btn btn-danger btn-xs" id="apStopBtn" onclick="stopSetupAp()" disabled title="仅在热点开启时可手动关闭；热点仅于断电重上电无可用 Wi-Fi 时自动拉起">手动关闭配网热点</button>
+          </div>
         </div>
+        <p class="card-sub">支持经 USB / BLE / Wi-Fi 任意在线通道配网；配网热点仅在下电重新上电且无可用 Wi-Fi 时开启，运行中可随时手动关闭。</p>
         <div class="alert hidden" id="wifiAlert">
           <div class="alert-title" id="wifiAlertTitle"></div>
           <div id="wifiAlertText"></div>
@@ -414,30 +492,43 @@
         <div class="actions" style="margin-top:0">
           <button class="btn btn-primary btn-sm" onclick="scanWifi()">扫描附近 Wi-Fi</button>
           <button class="btn btn-secondary btn-sm" onclick="queryWifiStatus()">查询 Wi-Fi 状态</button>
-          <button class="btn btn-danger btn-sm" onclick="clearWifiConfig()">清空 Wi-Fi 配置</button>
+          <button class="btn btn-secondary btn-sm" onclick="loadSavedWifiProfiles()">刷新已保存列表</button>
+          <button class="btn btn-danger btn-sm" onclick="clearWifiConfig()">清空全部 Wi-Fi</button>
         </div>
+
+        <div class="wifi-saved-section">
+          <div class="row-between" style="margin-bottom:6px">
+            <strong style="font-size:13px">已保存 Wi-Fi 账密 <span class="badge" id="savedWifiCountBadge">0 / 10</span></strong>
+            <span class="muted">开机连不上首选热点时自动回退尝试列表内其他热点</span>
+          </div>
+          <div class="list-stack" id="savedWifiList" style="margin-top:0">
+            <div class="muted" style="padding:4px 0">连接开发板后自动加载已保存的 Wi-Fi 列表。</div>
+          </div>
+        </div>
+
         <div class="list-stack" id="wifiList">
           <div class="muted" style="padding:8px 0">点击“扫描附近 Wi-Fi”获取 2.4GHz 热点列表。</div>
         </div>
         <div class="grid-2" style="margin-top:12px">
           <div class="field"><label>SSID</label><input id="wifiSsid" placeholder="点击上方列表或手动输入"></div>
-          <div class="field"><label>Wi-Fi 密码</label><input id="wifiPassword" type="password" placeholder="输入 Wi-Fi 密码"></div>
+          <div class="field"><label>Wi-Fi 密码</label><input id="wifiPassword" type="password" placeholder="输入 Wi-Fi 密码（已保存热点可留空复用）"></div>
         </div>
         <div class="actions">
-          <button class="btn btn-primary btn-sm" onclick="saveWifi()">保存并异步连接</button>
+          <button class="btn btn-primary btn-sm" onclick="saveWifi(true)">保存并连接</button>
+          <button class="btn btn-secondary btn-sm" onclick="saveWifi(false)">仅保存账密（不切网）</button>
         </div>
       </div>
 
       <div class="card">
         <div class="card-head">
-          <h2>双机免网卡串口透传（CH343 ↔ 原生 USB CDC）</h2>
+          <h2>双机免网卡串口 / BLE 透传（CH343 / BLE 5.0 ↔ 原生 USB CDC）</h2>
           <span class="badge" id="bridgeBadge">待机</span>
         </div>
-        <p class="card-sub">将板载 CH343（接控制机）与原生 USB OTG CDC（接目标机 <code>/dev/ttyACM0</code>）直接双向桥接，零新增网卡；开启后可经 BLE / Wi-Fi 监控流量或随时退出。</p>
+        <p class="card-sub">支持 <strong>CH343 有线双串口</strong> 与 <strong>BLE 5.0 纯无线</strong> 两种透传模式，均直接桥接至目标机原生 USB OTG CDC（<code>/dev/ttyACM0</code>），双端零新增网卡。</p>
         <div class="grid-3" style="margin-bottom:10px">
           <div class="stat-mini"><div class="k">OTG CDC 状态</div><div class="v" id="bridgeCdcState">未打开</div></div>
-          <div class="stat-mini"><div class="k">CH343 → OTG</div><div class="v" id="bridgeTxStat">0 B</div></div>
-          <div class="stat-mini"><div class="k">OTG → CH343</div><div class="v" id="bridgeRxStat">0 B</div></div>
+          <div class="stat-mini"><div class="k">控制机 → OTG</div><div class="v" id="bridgeTxStat">0 B</div></div>
+          <div class="stat-mini"><div class="k">OTG → 控制机</div><div class="v" id="bridgeRxStat">0 B</div></div>
         </div>
         <div class="grid-2">
           <div class="field">
@@ -464,7 +555,29 @@
           <button class="btn btn-ghost btn-sm" onclick="refreshBridgeStatus()">刷新流量</button>
         </div>
         <div class="hint">
-          <strong>提示：</strong>经 USB 串口页点击「开启」后会自动释放浏览器串口，避免占用 COM 口影响 PC 桥接脚本；退出方式：点上方停止按钮（经 BLE/Wi-Fi）、脚本发退出魔数、或<strong>短按板载 BOOT 键</strong>。
+          <strong>提示：</strong>经 USB 串口页点击「开启」后会自动释放浏览器串口；若使用 <strong>纯蓝牙无线透传</strong>，请在控制机直接运行 <code>python sg_serial_bridge.py tunnel --ble --listen 127.0.0.1:2222=ssh</code>（脚本自动鉴权启停，注意需先断开浏览器 BLE 连接以免独占设备）。退出方式：点上方停止按钮、脚本自动退出、或<strong>短按板载 BOOT 键</strong>。
+        </div>
+
+        <div class="wifi-saved-section" style="margin-top:12px">
+          <div class="row-between" style="margin-bottom:6px">
+            <strong style="font-size:13px">目标机快速初始化 & 工具脚本下载（GitHub）</strong>
+            <span class="muted">目标机持久化目录：<code>&lt;桌面&gt;/workspace/sg-duck/</code></span>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
+            <input id="bridgeInitCmd" readonly value="curl -fsSL https://raw.githubusercontent.com/xsgteamx/SG-DUCK/main/ESP32_HID_Console_LittleFS/tools/init-linux.sh | bash" style="flex:1;min-width:260px;font-family:var(--font-mono);font-size:12px;padding:7px 10px;border:1px solid var(--border);border-radius:8px;background:var(--bg-elev);color:var(--text)">
+            <button class="btn btn-secondary btn-xs" onclick="copyBridgeInitCmd()">复制一键命令</button>
+            <button class="btn btn-primary btn-xs" id="bridgeHidTypeBtn" onclick="typeBridgeInitCmd()" title="直接通过 USB/BLE HID 键盘将初始化命令敲入目标机终端">HID 敲入目标机</button>
+          </div>
+          <div class="shortcut-bar">
+            <button class="btn btn-secondary btn-xs" onclick="downloadBridgeTool('init-linux.sh')">⬇ init-linux.sh</button>
+            <button class="btn btn-secondary btn-xs" onclick="downloadBridgeTool('sg_serial_bridge.py')">⬇ sg_serial_bridge.py</button>
+            <button class="btn btn-secondary btn-xs" onclick="downloadBridgeTool('sg-duck-console.sh')">⬇ sg-duck-console.sh</button>
+            <button class="btn btn-secondary btn-xs" onclick="downloadBridgeTool('sg_kvm.py')">⬇ sg_kvm.py</button>
+            <button class="btn btn-secondary btn-xs" onclick="downloadBridgeTool('sg_duck_mcp.py')">⬇ sg_duck_mcp.py</button>
+          </div>
+          <div class="muted" style="margin-top:6px">
+            全部脚本统一托管于 GitHub，<code>init-linux.sh</code> 会自动拉取并持久化保存至目标机 <code>&lt;桌面&gt;/workspace/sg-duck/</code>（无桌面为 <code>~/workspace/sg-duck/</code>），同步创建桌面图标与 <code>systemd --user</code> 开机自启。
+          </div>
         </div>
       </div>
     </section>
@@ -526,10 +639,116 @@
       <div class="grid-2">
         <div class="card">
           <div class="card-head">
-            <h2>Web OTA 无线固件升级</h2>
+            <h2>PSRAM 瞬时虚拟 U 盘（4 MB 断电即焚）</h2>
+            <span class="badge" id="mscBadge">未挂载</span>
+          </div>
+          <p class="card-sub">从 8MB PSRAM 动态划出 4MB FAT16 内存 U 盘：上传工具 → 一键热挂载给目标机拷贝 → 弹出并覆写清零，不留痕。</p>
+          <div class="alert warn hidden" id="mscModeHint" style="margin-bottom:8px"></div>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
+            <input id="mscUploadInput" type="file" style="flex:1;min-width:170px">
+            <button class="btn btn-primary btn-sm" id="mscUploadBtn" onclick="uploadMscFile()">写入内存盘</button>
+          </div>
+          <label class="switch-row" style="margin-bottom:8px">
+            <input id="mscWritable" type="checkbox">
+            <span>挂载为可写模式（允许目标机把文件拷进内存盘再下载回本机）</span>
+          </label>
+          <div class="actions">
+            <button class="btn btn-primary btn-sm" id="mscMountBtn" onclick="mscMount()">热挂载给目标机</button>
+            <button class="btn btn-secondary btn-sm" id="mscEjectBtn" onclick="mscEject()">安全弹出</button>
+            <button class="btn btn-danger btn-sm" id="mscWipeBtn" onclick="mscWipe()">弹出并覆写清零</button>
+            <button class="btn btn-ghost btn-sm" id="mscRefreshBtn" onclick="refreshMscStatus()">刷新列表</button>
+          </div>
+          <div class="muted" id="mscInfo" style="margin-top:6px">未分配</div>
+          <div class="list-stack" id="mscList"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>USB 变色龙伪装 & BLE HID 多设备切换</h2>
+            <span class="badge" id="chameleonBadge">standard</span>
+          </div>
+          <div class="grid-2">
+            <div class="field">
+              <label>USB 接口形态（重启生效）</label>
+              <select id="usbProfile">
+                <option value="standard">standard（CDC+键鼠+手柄+瞬时U盘）</option>
+                <option value="midi">midi（CDC+键鼠+手柄+USB MIDI）</option>
+                <option value="stealth">stealth（隐身纯键鼠+多媒体）</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>身份伪装预设</label>
+              <select id="usbPreset" onchange="applyUsbSpoofPreset()">
+                <option value="">-- 选择预设 --</option>
+                <option value="default">SG-DUCK 默认</option>
+                <option value="logitech">Logitech K120 办公键盘</option>
+                <option value="dell">Dell Wired Keyboard</option>
+                <option value="apple">Apple Aluminum Keyboard</option>
+              </select>
+            </div>
+            <div class="field"><label>VID (Hex，如 0x046D)</label><input id="usbVid" placeholder="0x0000"></div>
+            <div class="field"><label>PID (Hex，如 0xC31C)</label><input id="usbPid" placeholder="0x0000"></div>
+            <div class="field"><label>厂商名</label><input id="usbManufacturer" placeholder="留空默认"></div>
+            <div class="field"><label>产品名</label><input id="usbProduct" placeholder="留空默认"></div>
+            <div class="field">
+              <label>BLE 蓝牙模式（重启生效）</label>
+              <select id="bleMode">
+                <option value="nus">nus（App/Web 控板 + 无线透传）</option>
+                <option value="hid">hid（标准蓝牙键鼠直连 iPad/手机/TV）</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>HID 输出目标（多设备切换）</label>
+              <select id="hidTarget">
+                <option value="usb">仅 USB 目标机</option>
+                <option value="ble">仅 BLE HID 设备</option>
+                <option value="both">USB + BLE 同步双控</option>
+              </select>
+            </div>
+          </div>
+          <div class="actions">
+            <button class="btn btn-primary btn-sm" onclick="saveChameleonSettings(false)">保存配置</button>
+            <button class="btn btn-danger btn-sm" onclick="saveChameleonSettings(true)">保存并重启生效</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>无线生态：mDNS / Wake-on-LAN / Webhook / BOOT 快捷键</h2>
+        </div>
+        <div class="grid-3">
+          <div class="field"><label>mDNS 域名（免记 IP）</label><input id="mdnsHost" value="sgduck" placeholder="sgduck -> sgduck.local"></div>
+          <div class="field"><label>Wake-on-LAN 默认 MAC</label><input id="wolDefaultMac" placeholder="AA:BB:CC:DD:EE:FF"></div>
+          <div class="field">
+            <label>BOOT 物理键短按动作</label>
+            <select id="buttonShortAction">
+              <option value="keepalive">切换防休眠保活（默认）</option>
+              <option value="wol">发送 Wake-on-LAN 唤醒包</option>
+              <option value="webhook">触发下方 Webhook</option>
+            </select>
+          </div>
+        </div>
+        <div class="grid-2" style="margin-top:8px">
+          <div class="field"><label>Webhook URL</label><input id="webhookUrl" placeholder="http://192.168.1.10:8123/api/webhook/..."></div>
+          <div class="field"><label>Webhook JSON Body</label><input id="webhookBody" value='{"source":"sg_duck","event":"trigger"}'></div>
+        </div>
+        <div class="actions">
+          <button class="btn btn-primary btn-sm" onclick="saveEcoSettings()">保存生态配置</button>
+          <button class="btn btn-secondary btn-sm" id="wolBtn" onclick="triggerWolNow()">立即唤醒 (WoL)</button>
+          <button class="btn btn-secondary btn-sm" id="webhookBtn" onclick="triggerWebhookNow()">测试 Webhook</button>
+        </div>
+        <div class="muted hidden" id="ecoWifiHint" style="margin-top:6px"></div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head">
+            <h2>三模无线 / 串口固件升级 (OTA)</h2>
             <span class="badge">app1 · 6.25 MB</span>
           </div>
-          <p class="card-sub">选择 Arduino 导出的 <code>.ino.bin</code> 固件文件直接刷入 <code>app1</code> 分区并自动重启（需局域网 HTTP 访问）。</p>
+          <p class="card-sub">选择 Arduino 导出的 <code>.ino.bin</code> 固件直接刷入 <code>app1</code> 分区（Wi-Fi HTTP 约 2 秒秒刷；BLE 5.0 / USB 串口自动切分片流式写入约 2–3 分钟，断线自动回滚 0 变砖风险）。</p>
+          <div class="alert warn hidden" id="otaModeHint" style="margin-bottom:10px"></div>
           <div class="field">
             <label>固件文件（*.bin）</label>
             <input id="otaFileInput" type="file" accept=".bin">
@@ -537,20 +756,24 @@
           <div class="progress-track hidden" id="otaProgressWrap"><div class="progress-fill" id="otaProgressFill"></div></div>
           <div class="muted" id="otaStatus" style="margin-top:8px">待机</div>
           <div class="actions">
-            <button class="btn btn-primary btn-sm" id="otaBtn" onclick="startWebOta()">开始无线升级 (OTA)</button>
+            <button class="btn btn-primary btn-sm" id="otaBtn" onclick="startWebOta()">开始升级 (OTA)</button>
+            <button class="btn btn-danger btn-sm hidden" id="otaCancelBtn" onclick="cancelFrameTransfer('ota')">中止传输</button>
           </div>
         </div>
 
         <div class="card">
           <div class="card-head">
             <h2>LittleFS 在线文件管理</h2>
-            <button class="btn btn-ghost btn-xs" onclick="refreshFsList()">刷新列表</button>
+            <button class="btn btn-ghost btn-xs" id="fsRefreshBtn" onclick="refreshFsList()">刷新列表</button>
           </div>
-          <p class="card-sub">直接上传新版 <code>index.html</code> 或自定义资源覆盖板载存储，免重新打包烧录。</p>
+          <p class="card-sub">支持三模上传新版 <code>index.html</code> 或资源覆盖板载存储（Wi-Fi 走极速 HTTP；BLE / USB 自动走分片临时文件校验后原子替换）。</p>
+          <div class="alert warn hidden" id="fsModeHint" style="margin-bottom:10px"></div>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
             <input id="fsUploadInput" type="file" style="flex:1;min-width:180px">
-            <button class="btn btn-primary btn-sm" onclick="uploadFsFile()">上传到 LittleFS</button>
+            <button class="btn btn-primary btn-sm" id="fsUploadBtn" onclick="uploadFsFile()">上传到 LittleFS</button>
+            <button class="btn btn-danger btn-xs hidden" id="fsCancelBtn" onclick="cancelFrameTransfer('fs')">中止</button>
           </div>
+          <div class="progress-track hidden" id="fsProgressWrap" style="margin-top:8px"><div class="progress-fill" id="fsProgressFill"></div></div>
           <div class="muted" id="fsStatus" style="margin-top:6px"></div>
           <div class="list-stack" id="fsList"></div>
         </div>

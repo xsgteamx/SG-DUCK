@@ -45,13 +45,19 @@ class JsonStreamFramer {
 
 class ResponseQueue {
   constructor() { this.pending = []; }
+  static normalizeExpectType(type) {
+    const t = type || "";
+    if (t.startsWith("msc_")) return "msc_status";
+    if (t === "hid_led_clear") return "hid_led_status";
+    return t;
+  }
   wait(timeoutMs, expectType) {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending = this.pending.filter((x) => x.resolve !== resolve);
         reject(new Error("等待设备响应超时 (" + Math.round(timeoutMs / 1000) + "s)"));
       }, timeoutMs);
-      this.pending.push({ resolve, reject, timer, expectType: expectType || "" });
+      this.pending.push({ resolve, reject, timer, expectType: ResponseQueue.normalizeExpectType(expectType) });
     });
   }
   resolve(obj) {
@@ -225,6 +231,7 @@ class BleTransport {
       this.rxChar = null;
       this.txChar = null;
       this.server = null;
+      this.writeChain = Promise.resolve();
       this.queue.clear("BLE 已断开");
       this.onState(false, "ble");
     };
@@ -279,6 +286,7 @@ class BleTransport {
     this.rxChar = null;
     this.txChar = null;
     this.server = null;
+    this.writeChain = Promise.resolve();
     this.framer.reset();
     this.onState(false, "ble");
     if (!silent) this.onLog("BLE 已断开");
@@ -301,10 +309,16 @@ class BleTransport {
     const payload = Object.assign({}, obj, { token: this.getToken() });
     const pkt = buildFramedPacket(payload);
     const wait = obj.silent ? Promise.resolve({ ok: true }) : this.queue.wait(estimateFrameTimeout(obj, pkt.length, true), obj.type);
-    this.writeChain = this.writeChain
-      .then(() => this._writeChunked(pkt))
-      .catch((err) => { this.onLog("BLE 发送分片失败：" + err.message); throw err; });
-    return this.writeChain.then(() => wait);
+    const writeOp = this.writeChain.then(() => this._writeChunked(pkt));
+    this.writeChain = writeOp.catch(() => {});
+    return writeOp.then(
+      () => wait,
+      (err) => {
+        this.onLog("BLE 发送分片失败：" + err.message);
+        if (!obj.silent) wait.catch(() => {});
+        throw err;
+      }
+    );
   }
 }
 
@@ -315,20 +329,80 @@ class WifiTransport {
     this.getEndpoint = getEndpoint;
     this.getToken = getToken;
     this.isLocal = isLocal;
+    this.ws = null;
+    this.wsUrl = "";
+    this._wsRetryAfter = 0;
   }
   get connected() {
     return this.isLocal || !!this.getEndpoint();
   }
+  get wsConnected() {
+    return !!(this.ws && this.ws.readyState === WebSocket.OPEN);
+  }
   getBaseUrl() {
     if (this.isLocal) return "";
     const ip = this.getEndpoint();
-    if (!ip) throw new Error("请先填写开发板 IP");
+    if (!ip) throw new Error("请先填写开发板 IP 或 sgduck.local");
     return ip.startsWith("http") ? ip.replace(/\/$/, "") : ("http://" + ip);
   }
+  getWsUrl() {
+    if (window.location.protocol === "https:") return "";
+    const rawTok = (this.getToken() || "").trim();
+    if (!rawTok) return "";
+    const host = this.isLocal ? window.location.hostname : this.getEndpoint().replace(/^https?:\/\//i, "").split(/[/:]/)[0];
+    if (!host) return "";
+    return "ws://" + host + ":81/ws?token=" + encodeURIComponent(rawTok);
+  }
+  ensureWs() {
+    const url = this.getWsUrl();
+    if (!url) {
+      if (this.ws) { try { this.ws.close(); } catch (_) {} this.ws = null; this.wsUrl = ""; }
+      return;
+    }
+    if (this.ws && this.wsUrl === url && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) return;
+    if (Date.now() < this._wsRetryAfter) return;
+    try { if (this.ws) this.ws.close(); } catch (_) {}
+    this.wsUrl = url;
+    try {
+      const ws = new WebSocket(url);
+      ws.onopen = () => {
+        this._wsRetryAfter = 0;
+        this.onLog("WebSocket 低延迟通道已连接 (端口 81)");
+      };
+      ws.onmessage = (ev) => {
+        try {
+          const obj = JSON.parse(ev.data);
+          if (obj && obj.ok === false && obj.msg === "unauthorized") {
+            this._wsRetryAfter = Date.now() + 5000;
+            try { ws.close(); } catch (_) {}
+          }
+          this.onMessage(obj, "wifi");
+        } catch (_) {}
+      };
+      ws.onclose = () => {
+        if (this.ws === ws) {
+          this.ws = null;
+          this._wsRetryAfter = Math.max(this._wsRetryAfter, Date.now() + 5000);
+        }
+      };
+      ws.onerror = () => {};
+      this.ws = ws;
+    } catch (_) {
+      this._wsRetryAfter = Date.now() + 5000;
+    }
+  }
   async send(obj) {
-    const base = this.getBaseUrl();
     const payload = Object.assign({}, obj);
-    if (!this.isLocal) payload.token = this.getToken();
+    if (!this.isLocal || this.wsConnected) payload.token = this.getToken();
+    // 高频实时操控指令优先走 WebSocket (端口 81) 极速直通
+    if (obj.silent && (obj.type === "hid_mouse" || obj.type === "hid_gamepad" || obj.type === "hid_midi" || obj.type === "hid_key_event")) {
+      this.ensureWs();
+      if (this.wsConnected) {
+        this.ws.send(JSON.stringify(payload));
+        return { ok: true, via: "ws" };
+      }
+    }
+    const base = this.getBaseUrl();
     const bodyStr = JSON.stringify(payload);
     const ctrl = new AbortController();
     const timeoutMs = obj.type === "wifi_scan" ? 20000 : Math.max(10000, Math.ceil(bodyStr.length / 20000) * 1000 + 10000);
@@ -339,6 +413,7 @@ class WifiTransport {
       const res = await fetch(base + "/api/message", { method: "POST", headers, body: bodyStr, signal: ctrl.signal });
       const data = await res.json();
       if (!obj.silent) this.onMessage(data, "wifi");
+      if (this.isLocal || base.startsWith("http://")) this.ensureWs();
       return data;
     } finally {
       clearTimeout(timer);

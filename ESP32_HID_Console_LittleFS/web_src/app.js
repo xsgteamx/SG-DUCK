@@ -11,7 +11,7 @@ const DRAFT_IDS = [
   "charDelay", "riskDelay", "lineDelay", "lineStartDelay", "chunkSize", "chunkDelay", "startDelay",
   "keepAliveEnabled", "keepAliveInterval", "keepAliveAction",
   "bleEnabled", "rgbEnabled", "rgbPin", "rgbBrightness",
-  "wifiDeviceIp", "authToken", "wifiSsid", "wifiPassword"
+  "wifiDeviceIp", "authToken", "wifiSsid"
 ];
 
 let currentMode = IS_LOCAL ? "wifi" : (localStorage.getItem(MODE_KEY) || "usb");
@@ -23,7 +23,19 @@ let typingStartedAt = 0;
 let b64IsGzipped = false;
 let b64SourceFile = null;
 let lastWifiNetworks = [];
+let savedWifiProfiles = [];
+let logLineCount = 0;
+let deviceSetupPortalActive = false;
+let deviceWifiConnected = false;
+let deviceUsbMidiEnabled = false;
+let deviceMscUsbEnabled = true;
+let deviceUsbProfile = "standard";
+let frameOtaAbortFlag = false;
+let frameFsAbortFlag = false;
+let frameXferRunning = false;
 let macrosList = [];
+let mscFilesList = [];
+let fsFilesList = [];
 let editingMacroId = null;
 
 const $ = (id) => document.getElementById(id);
@@ -35,8 +47,176 @@ function log(msg) {
   el.textContent += line;
   if (el.textContent.length > 50000) el.textContent = el.textContent.slice(-36000);
   el.scrollTop = el.scrollHeight;
+  logLineCount += 1;
+  if ($("logCountBadge")) $("logCountBadge").innerText = logLineCount + " 条";
 }
-function clearLog() { if ($("log")) $("log").textContent = ""; }
+function clearLog() {
+  if ($("log")) $("log").textContent = "";
+  logLineCount = 0;
+  if ($("logCountBadge")) $("logCountBadge").innerText = "0 条";
+}
+function toggleLogCollapse() {
+  const card = $("logCard");
+  if (!card) return;
+  const collapsed = card.classList.toggle("collapsed");
+  if ($("logToggleBtn")) $("logToggleBtn").innerText = collapsed ? "展开" : "折叠";
+}
+async function copyLog() {
+  const text = $("log")?.textContent || "";
+  if (!text.trim()) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    log("已复制日志到剪贴板");
+  } catch (_) {}
+}
+
+const GITHUB_TOOLS_RAW_BASE = "https://raw.githubusercontent.com/xsgteamx/SG-DUCK/main/ESP32_HID_Console_LittleFS/tools/";
+
+async function copyBridgeInitCmd() {
+  const cmd = $("bridgeInitCmd")?.value || "";
+  if (!cmd) return;
+  try {
+    await navigator.clipboard.writeText(cmd);
+    log("已复制 Linux 目标机一键初始化命令");
+  } catch (_) {
+    prompt("请手动复制以下命令：", cmd);
+  }
+}
+
+async function typeBridgeInitCmd() {
+  const cmd = $("bridgeInitCmd")?.value || "";
+  if (!cmd) return;
+  if (!isCurrentConnected()) { alert("请先连接开发板（USB / BLE / Wi-Fi）"); return; }
+  if (!confirm("确认立即通过 HID 键盘向目标机光标处输入一键初始化命令并回车？\n请确保目标机终端已聚焦且关闭中文输入法。")) return;
+  try {
+    await sendMessage({ type: "hid_text_raw", text: cmd + "\n" });
+    log("已通过 HID 向目标机发送 init-linux.sh 初始化命令");
+  } catch (e) {
+    alert("HID 发送失败：" + e.message);
+  }
+}
+
+function downloadBridgeTool(filename) {
+  window.open(GITHUB_TOOLS_RAW_BASE + encodeURIComponent(filename), "_blank", "noopener");
+  log("正在从 GitHub Raw 下载：" + filename);
+}
+
+function getHttpDirectAvailability() {
+  if (IS_LOCAL) return { ok: true, warn: "", reason: "" };
+  if (currentMode !== "wifi") {
+    return {
+      ok: false,
+      warn: "",
+      reason: "当前处于 " + currentMode.toUpperCase() + " 模式，不支持 HTTP 文件上传/OTA（请切至 Wi-Fi 模式或打开设备内置页）。"
+    };
+  }
+  if (!getWifiIp()) {
+    return {
+      ok: false,
+      warn: "",
+      reason: "请先在「连接 & Wi-Fi」填写开发板 IP 并测试连接。"
+    };
+  }
+  if (window.location && window.location.protocol === "https:") {
+    return {
+      ok: true,
+      warn: "公网 HTTPS 页直连同 Wi-Fi 的局域网 HTTP 需在 Chrome/Edge 地址栏左侧 → 网站设置 →「不安全内容」设为允许（设一次即可永久生效）；若被拦截也可点「打开设备内置页」。",
+      reason: ""
+    };
+  }
+  return { ok: true, warn: "", reason: "" };
+}
+
+function syncChannelCapabilityGuards(connected) {
+  const httpAvail = getHttpDirectAvailability();
+
+  // 1. OTA & LittleFS 上传：三模全支持（Wi-Fi 走极速 HTTP，BLE/USB 走流式分片帧；未连接时置灰）
+  const canOtaOrFs = connected && !frameXferRunning;
+  const otaViaFrame = !IS_LOCAL && currentMode !== "wifi";
+  if ($("otaFileInput")) $("otaFileInput").disabled = !canOtaOrFs;
+  if ($("otaBtn")) {
+    $("otaBtn").disabled = !canOtaOrFs;
+    $("otaBtn").innerText = otaViaFrame ? ("经 " + currentMode.toUpperCase() + " 分片刷机 (OTA)") : "开始极速升级 (HTTP OTA)";
+    $("otaBtn").title = connected ? "" : "请先连接开发板（USB / BLE / Wi-Fi）";
+  }
+  if ($("otaModeHint")) {
+    let msg = "";
+    if (!connected) msg = "未连接开发板，请先连接 USB、BLE 5.0 或 Wi-Fi。";
+    else if (otaViaFrame) msg = "当前将经 " + currentMode.toUpperCase() + " 走流式分片写入 app1 备用槽（1.5MB 约需 2–3 分钟，中途断线自动回滚不伤原固件）；同 Wi-Fi 下建议切 Wi-Fi 2 秒极速升级。";
+    else if (httpAvail.warn) msg = "提示：" + httpAvail.warn;
+    $("otaModeHint").classList.toggle("hidden", !msg);
+    if (msg) $("otaModeHint").innerText = msg;
+  }
+
+  if ($("fsUploadInput")) $("fsUploadInput").disabled = !canOtaOrFs;
+  if ($("fsUploadBtn")) {
+    $("fsUploadBtn").disabled = !canOtaOrFs;
+    $("fsUploadBtn").innerText = otaViaFrame ? ("经 " + currentMode.toUpperCase() + " 分片上传") : "上传到 LittleFS";
+    $("fsUploadBtn").title = connected ? "" : "请先连接开发板（USB / BLE / Wi-Fi）";
+  }
+  if ($("fsModeHint")) {
+    let msg = "";
+    if (!connected) msg = "未连接开发板，请先建立连接。";
+    else if (otaViaFrame) msg = "当前将经 " + currentMode.toUpperCase() + " 走分片临时文件校验后原子替换（175KB 约需 15–25 秒，断线不损坏原网页）。";
+    else if (httpAvail.warn) msg = "提示：" + httpAvail.warn;
+    $("fsModeHint").classList.toggle("hidden", !msg);
+    if (msg) $("fsModeHint").innerText = msg;
+  }
+  if ($("fsRefreshBtn")) $("fsRefreshBtn").disabled = !connected;
+
+  // 2. PSRAM 虚拟 U 盘：非 standard USB 形态时置灰；USB/BLE 下标明 720KB 帧写入上限与下载需 HTTP
+  const mscDisabled = !connected || !deviceMscUsbEnabled;
+  ["mscUploadInput", "mscUploadBtn", "mscMountBtn", "mscEjectBtn", "mscWipeBtn"].forEach((id) => {
+    if ($(id)) $(id).disabled = mscDisabled;
+  });
+  if ($("mscRefreshBtn")) $("mscRefreshBtn").disabled = !connected;
+  if ($("mscModeHint")) {
+    let mscMsg = "";
+    if (!connected) {
+      mscMsg = "未连接开发板，请先建立连接。";
+    } else if (!deviceMscUsbEnabled) {
+      mscMsg = "当前 USB 形态为 " + deviceUsbProfile + "，未启用瞬时虚拟 U 盘（需在右侧切换为 standard 并重启）。";
+    } else if (!httpAvail.ok) {
+      mscMsg = "提示：" + currentMode.toUpperCase() + " 通道写入内存盘单文件上限 720 KB；从内存盘「下载回本机」需切至局域网 Wi-Fi / 设备内置页。";
+    }
+    $("mscModeHint").classList.toggle("hidden", !mscMsg);
+    if (mscMsg) $("mscModeHint").innerText = mscMsg;
+  }
+
+  // 3. MIDI 打击垫：仅 usbProfile=midi 时启用
+  const midiReady = connected && deviceUsbMidiEnabled;
+  document.querySelectorAll("#midiPadBar button").forEach((b) => {
+    b.disabled = !midiReady;
+    b.title = midiReady ? "" : "需在「设备 & OTA」页将 USB 接口形态切为 midi 并重启";
+  });
+  if ($("midiModeHint")) {
+    const showMidiHint = connected && !deviceUsbMidiEnabled;
+    $("midiModeHint").classList.toggle("hidden", !showMidiHint);
+    if (showMidiHint) $("midiModeHint").innerText = "当前 USB 形态为 " + deviceUsbProfile + "，MIDI 打击垫已置灰；切换为 midi 并重启后自动启用。";
+  }
+
+  // 4. WoL 与 Webhook：依赖开发板已连接 Wi-Fi 局域网
+  const wifiNetReady = connected && (deviceWifiConnected || IS_LOCAL);
+  ["wolBtn", "webhookBtn"].forEach((id) => {
+    if ($(id)) {
+      $(id).disabled = !wifiNetReady;
+      $(id).title = wifiNetReady ? "" : "需开发板已连接 Wi-Fi 局域网后方可使用";
+    }
+  });
+  if ($("ecoWifiHint")) {
+    const showEcoHint = connected && !wifiNetReady;
+    $("ecoWifiHint").classList.toggle("hidden", !showEcoHint);
+    if (showEcoHint) $("ecoWifiHint").innerText = "开发板当前未连接 Wi-Fi，WoL 与 Webhook 按钮已置灰。";
+  }
+
+  // 5. HID 一键敲入初始化命令 & 手动关闭热点按钮
+  if ($("bridgeHidTypeBtn")) $("bridgeHidTypeBtn").disabled = !connected;
+  if ($("apStopBtn")) $("apStopBtn").disabled = !connected || !deviceSetupPortalActive;
+  if ($("apStateBadge")) {
+    $("apStateBadge").innerText = deviceSetupPortalActive ? "热点运行中 (SG_Duck)" : "热点已关闭";
+    $("apStateBadge").className = "badge " + (deviceSetupPortalActive ? "warn" : "");
+  }
+}
 
 function getToken() { return ($("authToken")?.value || "").trim(); }
 function getWifiIp() { return ($("wifiDeviceIp")?.value || "").trim(); }
@@ -78,6 +258,7 @@ function showPage(name) {
   document.querySelectorAll(".page").forEach((el) => el.classList.toggle("active", el.id === "page-" + name));
   document.querySelectorAll(".nav-tab").forEach((b) => b.classList.toggle("active", b.dataset.page === name));
   if (name === "macros" && isCurrentConnected() && !macrosList.length) loadMacrosFromDevice();
+  if (name === "network" && isCurrentConnected()) loadSavedWifiProfiles(true);
   if (name === "system" && isCurrentConnected()) refreshFsList();
 }
 
@@ -181,6 +362,7 @@ function refreshUiState() {
   $("statusBtn").disabled = !connected;
   $("rebootBtn").disabled = !connected;
   if ($("statChannel")) $("statChannel").innerText = IS_LOCAL ? "本地 HTTP" : currentMode.toUpperCase();
+  syncChannelCapabilityGuards(connected);
 }
 
 // ===================== Config & Draft =====================
@@ -493,12 +675,15 @@ async function sendHardwareSettings() {
 function updateBridgeUi(obj) {
   if (!obj || typeof obj !== "object") return;
   const active = !!obj.bridgeActive;
+  const mode = obj.bridgeMode || (active ? "uart" : "none");
   const baud = obj.bridgeBaud || 921600;
   const cdc = !!obj.usbCdcConnected;
-  if ($("statBridge")) $("statBridge").innerText = active ? ("透传 " + baud) : "待机";
+  const modeLabel = mode === "ble" ? "BLE 无线透传" : ("透传 " + baud);
+  const badgeLabel = mode === "ble" ? "BLE 无线透传中" : ("透传中 · " + baud + " bps");
+  if ($("statBridge")) $("statBridge").innerText = active ? modeLabel : "待机";
   if ($("statUsbCdc")) $("statUsbCdc").innerText = cdc ? "已打开" : "未打开";
   if ($("bridgeBadge")) {
-    $("bridgeBadge").innerText = active ? ("透传中 · " + baud + " bps") : "待机";
+    $("bridgeBadge").innerText = active ? badgeLabel : "待机";
     $("bridgeBadge").className = "badge " + (active ? "ok" : "");
   }
   if ($("bridgeCdcState")) $("bridgeCdcState").innerText = cdc ? "目标机已连接" : "目标机未打开";
@@ -545,6 +730,262 @@ async function saveBridgeSettings() {
   } catch (e) { log("保存透传配置失败：" + e.message); }
 }
 
+// ===================== V12: Media / Gamepad / MIDI / LED / MSC / Chameleon / Eco =====================
+async function sendMediaKey(key) {
+  try {
+    await sendMessage({ type: "hid_media", key, silent: true });
+    log("多媒体键：" + key);
+  } catch (e) { log("多媒体键失败：" + e.message); }
+}
+
+async function sendGamepadBtn(button, down) {
+  try { await sendMessage({ type: "hid_gamepad", action: down ? "press" : "release", button, silent: true }); }
+  catch (e) { log("手柄失败：" + e.message); }
+}
+
+async function sendGamepadHat(hat) {
+  try { await sendMessage({ type: "hid_gamepad", action: "state", hat, silent: true }); }
+  catch (e) { log("手柄十字键失败：" + e.message); }
+}
+
+async function sendGamepadReset() {
+  try { await sendMessage({ type: "hid_gamepad", action: "reset", silent: true }); log("游戏手柄已复位"); }
+  catch (e) { log("手柄复位失败：" + e.message); }
+}
+
+async function sendMidiPad(note) {
+  try { await sendMessage({ type: "hid_midi", action: "note_on", note, velocity: 110, durationMs: 120, silent: true }); }
+  catch (e) { log("MIDI 失败：" + e.message); }
+}
+
+function updateLedUi(obj) {
+  if (!obj) return;
+  if ($("ledCapsVal") && obj.capsLock !== undefined) $("ledCapsVal").innerText = obj.capsLock ? "ON" : "OFF";
+  if ($("ledNumVal") && obj.numLock !== undefined) $("ledNumVal").innerText = obj.numLock ? "ON" : "OFF";
+  if ($("ledScrollVal") && obj.scrollLock !== undefined) $("ledScrollVal").innerText = obj.scrollLock ? "ON" : "OFF";
+  if ($("autoFixCapsLock") && obj.autoFixCapsLock !== undefined) $("autoFixCapsLock").checked = !!obj.autoFixCapsLock;
+  if ($("hidLedChannelEnabled") && obj.hidLedChannelEnabled !== undefined) $("hidLedChannelEnabled").checked = !!obj.hidLedChannelEnabled;
+  if ($("hidLedRxBox") && obj.hidLedRxText !== undefined) $("hidLedRxBox").value = obj.hidLedRxText;
+}
+
+async function refreshLedStatus() {
+  try { updateLedUi(await sendMessage({ type: "hid_led_status" })); }
+  catch (e) { log("查询 LED 状态失败：" + e.message); }
+}
+
+async function clearLedRx() {
+  try { updateLedUi(await sendMessage({ type: "hid_led_clear" })); log("已清空 LED 反向信道缓冲"); }
+  catch (e) { log("清空失败：" + e.message); }
+}
+
+async function saveLedSettings() {
+  try {
+    await sendMessage({
+      type: "settings",
+      autoFixCapsLock: !!$("autoFixCapsLock")?.checked,
+      hidLedChannelEnabled: !!$("hidLedChannelEnabled")?.checked,
+    });
+    log("HID LED 反向信道配置已保存");
+  } catch (e) { log("保存 LED 配置失败：" + e.message); }
+}
+
+function renderMscStatus(obj) {
+  if (!obj) return;
+  const mounted = !!obj.mounted || !!obj.mscMounted;
+  const allocated = !!obj.allocated || !!obj.mscAllocated;
+  if ($("mscBadge")) {
+    $("mscBadge").innerText = mounted ? (obj.writable ? "已挂载 (可写)" : "已挂载 (只读)") : (allocated ? "已就绪 (未挂载)" : "未挂载");
+    $("mscBadge").className = "badge " + (mounted ? "ok" : "");
+  }
+  if ($("mscInfo")) {
+    const used = obj.usedKB !== undefined ? obj.usedKB : (obj.mscUsedKB || 0);
+    const total = obj.totalKB !== undefined ? obj.totalKB : (obj.mscTotalKB || 4082);
+    $("mscInfo").innerText = allocated ? ("已用 " + used + " KB / " + total + " KB（4MB PSRAM FAT16）") : "未分配 PSRAM（上传文件或挂载时自动创建）";
+  }
+  if ($("mscList") && Array.isArray(obj.files)) {
+    mscFilesList = obj.files;
+    const el = $("mscList");
+    if (!mscFilesList.length) {
+      el.innerHTML = "<div class='muted' style='margin-top:6px'>内存盘为空</div>";
+    } else {
+      const httpAvail = getHttpDirectAvailability();
+      el.innerHTML = mscFilesList.map((f, i) =>
+        `<div class="list-item"><span><strong>${escapeHtml(f.name)}</strong> · ${formatBytes(f.size)}</span>` +
+        `<div style="display:flex;gap:6px"><button class="btn btn-ghost btn-xs" onclick="downloadMscFileByIndex(${i})" ${httpAvail.ok ? "" : `disabled title="${escapeHtml(httpAvail.reason)}"`}>下载</button>` +
+        `<button class="btn btn-danger btn-xs" onclick="deleteMscFileByIndex(${i})">删</button></div></div>`
+      ).join("");
+    }
+  }
+}
+
+async function refreshMscStatus() {
+  try {
+    const res = await sendMessage({ type: "msc_status" });
+    if (!res || res.ok === false) { log("刷新瞬时 U 盘状态失败：" + (res?.msg || "error")); return; }
+    renderMscStatus(res);
+  } catch (e) { log("刷新瞬时 U 盘状态失败：" + e.message); }
+}
+
+async function mscMount() {
+  try {
+    const writable = !!$("mscWritable")?.checked;
+    const res = await sendMessage({ type: "msc_mount", writable });
+    if (!res || res.ok === false) { log("挂载失败：" + (res?.msg || "error")); return; }
+    renderMscStatus(res);
+    log("PSRAM 瞬时虚拟 U 盘已热挂载给目标机");
+  } catch (e) { log("挂载失败：" + e.message); }
+}
+
+async function mscEject() {
+  try {
+    const res = await sendMessage({ type: "msc_eject" });
+    if (!res || res.ok === false) { log("弹出失败：" + (res?.msg || "error")); return; }
+    renderMscStatus(res);
+    log("PSRAM 虚拟 U 盘已弹出");
+  } catch (e) { log("弹出失败：" + e.message); }
+}
+
+async function mscWipe() {
+  try {
+    const res = await sendMessage({ type: "msc_wipe" });
+    if (!res || res.ok === false) { log("清零失败：" + (res?.msg || "error")); return; }
+    renderMscStatus(res);
+    log("PSRAM 虚拟 U 盘已弹出并覆写清零释放内存");
+  } catch (e) { log("清零失败：" + e.message); }
+}
+
+async function deleteMscFile(name) {
+  try {
+    const res = await sendMessage({ type: "msc_delete", name });
+    if (!res || res.ok === false) { log("删除失败：" + (res?.msg || "error")); return; }
+    renderMscStatus(res);
+    log("已从内存盘删除：" + name);
+  } catch (e) { log("删除失败：" + e.message); }
+}
+
+function downloadMscFile(name) {
+  try {
+    const base = wifiTx.getBaseUrl();
+    const tok = encodeURIComponent(getToken());
+    window.open(base + "/api/msc/download?name=" + encodeURIComponent(name) + (IS_LOCAL ? "" : ("&token=" + tok)), "_blank");
+  } catch (e) { log("下载需在 Wi-Fi HTTP 模式下使用：" + e.message); }
+}
+
+function downloadMscFileByIndex(i) {
+  const f = mscFilesList[i];
+  if (f && f.name) downloadMscFile(f.name);
+}
+
+function deleteMscFileByIndex(i) {
+  const f = mscFilesList[i];
+  if (f && f.name) deleteMscFile(f.name);
+}
+
+const MAX_FRAME_MSC_BYTES = 720 * 1024;
+
+async function uploadMscFile() {
+  const f = $("mscUploadInput")?.files?.[0];
+  if (!f) { alert("请先选择要写入内存 U 盘的文件"); return; }
+  try {
+    if (IS_LOCAL || currentMode === "wifi") {
+      const base = wifiTx.getBaseUrl();
+      const fd = new FormData();
+      fd.append("file", f, f.name);
+      const headers = {};
+      if (!IS_LOCAL) headers["X-Auth-Token"] = getToken();
+      const res = await fetch(base + "/api/msc/upload?name=" + encodeURIComponent(f.name), { method: "POST", headers, body: fd });
+      const data = await res.json();
+      if (!res.ok || !data || data.ok === false) {
+        log("写入内存盘失败：" + (data?.msg || ("HTTP " + res.status)));
+        return;
+      }
+      renderMscStatus(data);
+      log("已通过 HTTP 写入内存盘：" + f.name + " (" + formatBytes(f.size) + ")");
+    } else {
+      if (f.size > MAX_FRAME_MSC_BYTES) {
+        const msg = "USB / BLE 单文件上限 720 KB（当前 " + formatBytes(f.size) + "），请切换 Wi-Fi HTTP 模式上传大文件。";
+        alert(msg);
+        log("写入内存盘失败：" + msg);
+        return;
+      }
+      const buf = new Uint8Array(await f.arrayBuffer());
+      const res = await sendMessage({ type: "msc_put", name: f.name, b64: bytesToBase64(buf), mount: false });
+      if (!res || res.ok === false) {
+        log("写入内存盘失败：" + (res?.msg || "error"));
+        return;
+      }
+      renderMscStatus(res);
+      log("已写入内存盘：" + f.name);
+    }
+  } catch (e) { log("写入内存盘失败：" + e.message); }
+}
+
+function applyUsbSpoofPreset() {
+  const p = $("usbPreset")?.value || "";
+  const map = {
+    default: { vid: "0x0000", pid: "0x0000", mfg: "", prod: "" },
+    logitech: { vid: "0x046D", pid: "0xC31C", mfg: "Logitech", prod: "USB Keyboard" },
+    dell: { vid: "0x413C", pid: "0x2113", mfg: "Dell", prod: "Dell KB216 Wired Keyboard" },
+    apple: { vid: "0x05AC", pid: "0x024F", mfg: "Apple Inc.", prod: "Apple Keyboard" },
+  };
+  const cfg = map[p];
+  if (!cfg) return;
+  if ($("usbVid")) $("usbVid").value = cfg.vid;
+  if ($("usbPid")) $("usbPid").value = cfg.pid;
+  if ($("usbManufacturer")) $("usbManufacturer").value = cfg.mfg;
+  if ($("usbProduct")) $("usbProduct").value = cfg.prod;
+}
+
+async function saveChameleonSettings(doReboot) {
+  try {
+    const vid = parseInt(($("usbVid")?.value || "0").trim(), 16) || 0;
+    const pid = parseInt(($("usbPid")?.value || "0").trim(), 16) || 0;
+    await sendMessage({
+      type: "settings",
+      usbProfile: $("usbProfile")?.value || "standard",
+      usbVid: vid,
+      usbPid: pid,
+      usbManufacturer: ($("usbManufacturer")?.value || "").trim(),
+      usbProduct: ($("usbProduct")?.value || "").trim(),
+      bleMode: $("bleMode")?.value || "nus",
+      hidTarget: $("hidTarget")?.value || "usb",
+    });
+    log("USB 变色龙 / BLE HID 配置已保存" + (doReboot ? "，正在重启..." : "（USB/BLE 模式变更需重启生效）"));
+    if (doReboot) await sendMessage({ type: "reboot" });
+  } catch (e) { log("保存变色龙配置失败：" + e.message); }
+}
+
+async function saveEcoSettings() {
+  try {
+    await sendMessage({
+      type: "settings",
+      mdnsHost: ($("mdnsHost")?.value || "sgduck").trim(),
+      wolDefaultMac: ($("wolDefaultMac")?.value || "").trim(),
+      buttonShortAction: $("buttonShortAction")?.value || "keepalive",
+      webhookUrl: ($("webhookUrl")?.value || "").trim(),
+      webhookBody: ($("webhookBody")?.value || "").trim(),
+    });
+    log("无线生态配置（mDNS / WoL / Webhook / BOOT 快捷键）已保存");
+  } catch (e) { log("保存生态配置失败：" + e.message); }
+}
+
+async function triggerWolNow() {
+  try {
+    const mac = ($("wolDefaultMac")?.value || "").trim();
+    const res = await sendMessage({ type: "wol_send", mac, save: true });
+    log("Wake-on-LAN：" + (res.ok ? ("已广播唤醒 " + res.mac) : res.msg));
+  } catch (e) { log("WoL 发送失败：" + e.message); }
+}
+
+async function triggerWebhookNow() {
+  try {
+    const url = ($("webhookUrl")?.value || "").trim();
+    const body = ($("webhookBody")?.value || "").trim();
+    const res = await sendMessage({ type: "webhook_trigger", url, body, save: true });
+    log("Webhook 响应：HTTP " + (res.code || "err") + " " + (res.response || ""));
+  } catch (e) { log("Webhook 触发失败：" + e.message); }
+}
+
 // ===================== Macros & Shortcuts =====================
 async function sendKeyCombo(combo) {
   try {
@@ -580,7 +1021,7 @@ function renderMacroGrid() {
     <div class="macro-card">
       <div class="row-between">
         <div class="macro-name">${escapeHtml(m.name)}</div>
-        <span class="badge">${kindLabel[m.kind] || m.kind}</span>
+        <span class="badge">${kindLabel[m.kind] || escapeHtml(m.kind)}</span>
       </div>
       <div class="macro-desc">${escapeHtml(m.desc || "")}</div>
       <div class="macro-code">${escapeHtml(m.content || "")}</div>
@@ -896,23 +1337,131 @@ async function queryWifiStatus() {
 }
 
 async function clearWifiConfig() {
-  if (!confirm("确认清空板子保存的 Wi-Fi 配置？")) return;
+  if (!confirm("确认清空板子保存的全部 Wi-Fi 账密配置？（不会自动弹出热点，断电重新上电后按需开启）")) return;
   try {
-    await sendViaAnyTransport({ type: "wifi_clear" });
-    showWifiAlert("warn", "已清空 Wi-Fi", "开发板已切回 SG_Duck 配网热点");
+    const { data } = await sendViaAnyTransport({ type: "wifi_clear" });
+    savedWifiProfiles = [];
+    if (data && data.setupPortalActive !== undefined) deviceSetupPortalActive = !!data.setupPortalActive;
+    deviceWifiConnected = false;
+    renderSavedWifiProfiles();
+    refreshUiState();
+    showWifiAlert("warn", "已清空全部 Wi-Fi", "已断开 Wi-Fi 且未擅自拉起热点；可经 USB/BLE 配网或断电重新上电开启热点。");
   } catch (e) {
     showWifiAlert("err", "清空失败", e.message);
   }
 }
 
-async function saveWifi() {
+async function stopSetupAp() {
+  try {
+    const { data, via } = await sendViaAnyTransport({ type: "wifi_ap_stop" });
+    deviceSetupPortalActive = !!(data && data.setupPortalActive);
+    refreshUiState();
+    showWifiAlert("ok", "已关闭配网热点（经 " + via + "）", "SG_Duck 配网热点已手动关闭，仅在下电重新上电且无可用 Wi-Fi 时自动开启。");
+  } catch (e) {
+    showWifiAlert("err", "关闭配网热点失败", e.message);
+  }
+}
+
+async function loadSavedWifiProfiles(quiet = false) {
+  try {
+    const { data } = await sendViaAnyTransport({ type: "wifi_list" }, quiet);
+    if (data && Array.isArray(data.profiles)) {
+      savedWifiProfiles = data.profiles;
+      renderSavedWifiProfiles(data.maxProfiles || 10);
+      if (lastWifiNetworks.length) renderWifiList(lastWifiNetworks);
+    }
+  } catch (e) {
+    if (!quiet) showWifiAlert("err", "读取已保存 Wi-Fi 失败", e.message);
+  }
+}
+
+function renderSavedWifiProfiles(maxProfiles = 10) {
+  if ($("savedWifiCountBadge")) $("savedWifiCountBadge").innerText = savedWifiProfiles.length + " / " + maxProfiles;
+  const box = $("savedWifiList");
+  if (!box) return;
+  if (!savedWifiProfiles.length) {
+    box.innerHTML = '<div class="muted" style="padding:4px 0">暂无已保存 Wi-Fi，请在下方输入 SSID 与密码保存。</div>';
+    return;
+  }
+  box.innerHTML = savedWifiProfiles.map((p, i) => `
+    <div class="list-item">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <strong>${escapeHtml(p.ssid)}</strong>
+        ${p.connected ? '<span class="badge ok">当前已连</span>' : (p.primary ? '<span class="badge">首选</span>' : '')}
+        <span class="muted">${p.hasPassword ? "已存密码" : "开放网络"}</span>
+      </div>
+      <div style="display:flex;gap:6px">
+        <button class="btn btn-primary btn-xs" onclick="connectSavedWifi(${i})" ${p.connected ? "disabled" : ""}>${p.connected ? "已连接" : "一键连接"}</button>
+        <button class="btn btn-ghost btn-xs" onclick="fillSavedWifiSsid(${i})">改密码</button>
+        <button class="btn btn-danger btn-xs" onclick="deleteSavedWifi(${i})">删除</button>
+      </div>
+    </div>
+  `).join("");
+}
+
+function fillSavedWifiSsid(idx) {
+  const p = savedWifiProfiles[idx];
+  if (!p) return;
+  $("wifiSsid").value = p.ssid;
+  $("wifiPassword").value = "";
+  $("wifiPassword").focus();
+}
+
+async function connectSavedWifi(idx) {
+  const p = savedWifiProfiles[idx];
+  if (!p) return;
+  try {
+    const { via } = await sendViaAnyTransport({ type: "wifi_connect", ssid: p.ssid });
+    showWifiAlert("warn", "正在切换 Wi-Fi（经 " + via + "）", "正在使用已保存密码连接 " + p.ssid + "...");
+    startWifiStatusPoll();
+  } catch (e) {
+    showWifiAlert("err", "切换 Wi-Fi 失败", e.message);
+  }
+}
+
+async function deleteSavedWifi(idx) {
+  const p = savedWifiProfiles[idx];
+  if (!p || !confirm("确认删除已保存的 Wi-Fi「" + p.ssid + "」？")) return;
+  try {
+    const { data } = await sendViaAnyTransport({ type: "wifi_delete", ssid: p.ssid });
+    if (data && Array.isArray(data.profiles)) {
+      savedWifiProfiles = data.profiles;
+      renderSavedWifiProfiles(data.maxProfiles || 10);
+      if (lastWifiNetworks.length) renderWifiList(lastWifiNetworks);
+    }
+    showWifiAlert("ok", "已删除 Wi-Fi", "已从板载列表移除 " + p.ssid);
+  } catch (e) {
+    showWifiAlert("err", "删除失败", e.message);
+  }
+}
+
+async function saveWifi(connectNow = true) {
   const ssid = ($("wifiSsid").value || "").trim();
   const password = $("wifiPassword").value || "";
   if (!ssid) { alert("SSID 不能为空"); return; }
+  const existsSaved = savedWifiProfiles.some((p) => p.ssid === ssid);
   try {
-    const { via } = await sendViaAnyTransport({ type: "wifi_save", ssid, password });
+    const { data, via } = await sendViaAnyTransport({
+      type: "wifi_save",
+      ssid,
+      password,
+      connect: !!connectNow,
+      useSaved: !password && existsSaved
+    });
+    if (!connectNow) {
+      if (data && Array.isArray(data.profiles)) {
+        savedWifiProfiles = data.profiles;
+        renderSavedWifiProfiles(data.maxProfiles || 10);
+        if (lastWifiNetworks.length) renderWifiList(lastWifiNetworks);
+      } else {
+        loadSavedWifiProfiles(true);
+      }
+      showWifiAlert("ok", "已保存 Wi-Fi 账密（经 " + via + "）", "已将 " + ssid + " 写入板载列表（未切换当前网络）。");
+      return;
+    }
     showWifiAlert("warn", "正在连接 Wi-Fi（经 " + via + "）", "已提交 " + ssid + "，连上后会自动同步新 IP 到「开发板 IP」框（最多等待 15 秒）...");
     startWifiStatusPoll();
+    loadSavedWifiProfiles(true);
   } catch (e) {
     showWifiAlert("err", "提交配网失败", e.message);
   }
@@ -922,12 +1471,34 @@ function renderWifiList(networks) {
   lastWifiNetworks = [...(networks || [])].sort((a, b) => (b.rssi || -999) - (a.rssi || -999));
   const box = $("wifiList");
   if (!lastWifiNetworks.length) { box.innerHTML = '<div class="muted">未扫描到 2.4GHz Wi-Fi。</div>'; return; }
-  box.innerHTML = lastWifiNetworks.map((n, i) => `
-    <div class="list-item clickable" onclick="selectWifi(${i})">
-      <div><strong>${escapeHtml(n.ssid || "(隐藏 SSID)")}</strong> <span class="muted">CH ${n.channel || ""} · ${n.encrypted ? "加密" : "开放"}</span></div>
-      <span class="badge">${n.rssi} dBm</span>
-    </div>
-  `).join("");
+  const savedSet = new Set(savedWifiProfiles.map((p) => p.ssid));
+  box.innerHTML = lastWifiNetworks.map((n, i) => {
+    const isSaved = n.ssid && savedSet.has(n.ssid);
+    return `
+      <div class="list-item clickable" onclick="selectWifi(${i})">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <strong>${escapeHtml(n.ssid || "(隐藏 SSID)")}</strong>
+          ${isSaved ? '<span class="badge ok">已存账密</span>' : ''}
+          <span class="muted">CH ${n.channel || ""} · ${n.encrypted ? "加密" : "开放"}</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px">
+          ${isSaved ? `<button class="btn btn-primary btn-xs" onclick="event.stopPropagation();connectSavedWifiBySsid(${i})">直连</button>` : ''}
+          <span class="badge">${n.rssi} dBm</span>
+        </div>
+      </div>
+    `;
+  }).join("");
+}
+async function connectSavedWifiBySsid(i) {
+  const n = lastWifiNetworks[i];
+  if (!n || !n.ssid) return;
+  try {
+    const { via } = await sendViaAnyTransport({ type: "wifi_connect", ssid: n.ssid });
+    showWifiAlert("warn", "正在切换 Wi-Fi（经 " + via + "）", "正在使用已保存密码连接 " + n.ssid + "...");
+    startWifiStatusPoll();
+  } catch (e) {
+    showWifiAlert("err", "直连失败", e.message);
+  }
 }
 function selectWifi(i) {
   const n = lastWifiNetworks[i];
@@ -944,10 +1515,130 @@ function getHttpBaseForUpload() {
   return ip.startsWith("http") ? ip.replace(/\/$/, "") : ("http://" + ip);
 }
 
+function cancelFrameTransfer(kind) {
+  if (kind === "ota") frameOtaAbortFlag = true;
+  if (kind === "fs") frameFsAbortFlag = true;
+}
+
+async function runFrameOta(file) {
+  const wrap = $("otaProgressWrap"), fill = $("otaProgressFill"), st = $("otaStatus"), btn = $("otaBtn"), cancelBtn = $("otaCancelBtn");
+  const chunkBytes = currentMode === "ble" ? 4096 : 8192;
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const total = bytes.length;
+  frameOtaAbortFlag = false;
+  frameXferRunning = true;
+  wrap.classList.remove("hidden"); fill.style.width = "0%";
+  btn.disabled = true; cancelBtn?.classList.remove("hidden");
+  const startedAt = Date.now();
+  try {
+    st.innerText = "正在初始化 " + currentMode.toUpperCase() + " 分片 OTA（" + formatBytes(total) + "）...";
+    const beginRes = await sendMessage({ type: "ota_begin", size: total });
+    if (!beginRes || beginRes.ok === false) throw new Error(beginRes?.msg || "ota_begin 失败");
+
+    let seq = 0, offset = 0;
+    while (offset < total) {
+      if (frameOtaAbortFlag) {
+        await sendMessage({ type: "ota_abort" }).catch(() => {});
+        st.innerText = "已手动中止 OTA（原固件未受影响）。";
+        log("用户中止分片 OTA");
+        return;
+      }
+      const slice = bytes.subarray(offset, Math.min(total, offset + chunkBytes));
+      const res = await sendMessage({ type: "ota_chunk", seq, b64: bytesToBase64(slice) });
+      if (!res || res.ok === false) throw new Error(res?.msg || ("分片 #" + seq + " 写入失败"));
+      offset += slice.length;
+      seq++;
+      const pct = Math.min(99, Math.round((offset / total) * 100));
+      const sec = Math.max(0.5, (Date.now() - startedAt) / 1000);
+      const kbps = (offset / 1024 / sec).toFixed(1);
+      const eta = Math.ceil(((total - offset) / Math.max(1, offset)) * sec);
+      fill.style.width = pct + "%";
+      st.innerText = currentMode.toUpperCase() + " 分片刷写中：" + pct + "% (" + formatBytes(offset) + " / " + formatBytes(total) + ") · " + kbps + " KB/s · 约剩 " + formatDurationText(eta);
+    }
+
+    st.innerText = "分片已传完，正在校验并激活新固件...";
+    const endRes = await sendMessage({ type: "ota_end" });
+    if (!endRes || endRes.ok === false) throw new Error(endRes?.msg || "ota_end 校验失败");
+    fill.style.width = "100%";
+    st.innerText = currentMode.toUpperCase() + " 分片 OTA 成功！开发板正在重启，约 3~5 秒后可重新连接。";
+    log(currentMode.toUpperCase() + " 分片 OTA 成功：" + formatBytes(total));
+  } catch (e) {
+    await sendMessage({ type: "ota_abort" }).catch(() => {});
+    st.innerText = "分片 OTA 失败（已自动回滚，原固件完好）：" + e.message;
+    log("分片 OTA 失败：" + e.message);
+  } finally {
+    frameXferRunning = false;
+    cancelBtn?.classList.add("hidden");
+    refreshUiState();
+  }
+}
+
+async function runFrameFsUpload(file) {
+  const wrap = $("fsProgressWrap"), fill = $("fsProgressFill"), st = $("fsStatus"), btn = $("fsUploadBtn"), cancelBtn = $("fsCancelBtn");
+  const chunkBytes = currentMode === "ble" ? 4096 : 8192;
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const total = bytes.length;
+  frameFsAbortFlag = false;
+  frameXferRunning = true;
+  wrap?.classList.remove("hidden");
+  if (fill) fill.style.width = "0%";
+  if (btn) btn.disabled = true;
+  cancelBtn?.classList.remove("hidden");
+  const startedAt = Date.now();
+  try {
+    if (st) st.innerText = "正在初始化 " + currentMode.toUpperCase() + " 分片上传 " + file.name + "...";
+    const beginRes = await sendMessage({ type: "fs_begin", name: file.name, size: total });
+    if (!beginRes || beginRes.ok === false) throw new Error(beginRes?.msg || "fs_begin 失败");
+
+    let seq = 0, offset = 0;
+    while (offset < total) {
+      if (frameFsAbortFlag) {
+        await sendMessage({ type: "fs_abort" }).catch(() => {});
+        if (st) st.innerText = "已手动中止上传（原文件未受影响）。";
+        return;
+      }
+      const slice = bytes.subarray(offset, Math.min(total, offset + chunkBytes));
+      const res = await sendMessage({ type: "fs_chunk", seq, b64: bytesToBase64(slice) });
+      if (!res || res.ok === false) throw new Error(res?.msg || ("分片 #" + seq + " 写入失败"));
+      offset += slice.length;
+      seq++;
+      const pct = Math.min(99, Math.round((offset / total) * 100));
+      const sec = Math.max(0.4, (Date.now() - startedAt) / 1000);
+      const kbps = (offset / 1024 / sec).toFixed(1);
+      if (fill) fill.style.width = pct + "%";
+      if (st) st.innerText = currentMode.toUpperCase() + " 上传中：" + pct + "% (" + formatBytes(offset) + " / " + formatBytes(total) + ") · " + kbps + " KB/s";
+    }
+
+    const endRes = await sendMessage({ type: "fs_end" });
+    if (!endRes || endRes.ok === false) throw new Error(endRes?.msg || "fs_end 原子替换失败");
+    if (fill) fill.style.width = "100%";
+    if (st) st.innerText = "上传成功：" + endRes.path + " (" + formatBytes(endRes.size) + ")";
+    log("LittleFS 分片上传成功（" + currentMode.toUpperCase() + "）：" + endRes.path + " (" + formatBytes(endRes.size) + ")");
+    refreshFsList();
+  } catch (e) {
+    await sendMessage({ type: "fs_abort" }).catch(() => {});
+    if (st) st.innerText = "分片上传失败（已清理临时文件）：" + e.message;
+    log("LittleFS 分片上传失败：" + e.message);
+  } finally {
+    frameXferRunning = false;
+    cancelBtn?.classList.add("hidden");
+    refreshUiState();
+  }
+}
+
 function startWebOta() {
   const file = $("otaFileInput")?.files?.[0];
   if (!file) { alert("请先选择编译好的 .bin 固件文件"); return; }
-  if (!confirm("确认通过 Web OTA 刷入「" + file.name + "」(" + formatBytes(file.size) + ")？升级后设备将自动重启。")) return;
+  if (!isCurrentConnected()) { alert("请先连接开发板"); return; }
+  const useFrame = !IS_LOCAL && currentMode !== "wifi";
+  const tip = useFrame
+    ? ("确认经 " + currentMode.toUpperCase() + " 分片刷入「" + file.name + "」(" + formatBytes(file.size) + ")？\n预计耗时 2~3 分钟，期间请勿断电/断开连接（中断将自动回滚，不会变砖）。")
+    : ("确认通过 Web OTA 刷入「" + file.name + "」(" + formatBytes(file.size) + ")？升级后设备将自动重启。");
+  if (!confirm(tip)) return;
+  if (useFrame) {
+    runFrameOta(file);
+    return;
+  }
   let base = "";
   try { base = getHttpBaseForUpload(); } catch (e) { alert(e.message); return; }
 
@@ -995,13 +1686,19 @@ function renderFsList(res) {
   const box = $("fsList");
   if ($("fsStatus")) $("fsStatus").innerText = "已用 " + (res.usedKB || 0) + " KB / 共 " + (res.totalKB || 0) + " KB";
   if (!box) return;
-  if (!res.files || !res.files.length) { box.innerHTML = '<div class="muted">LittleFS 目录为空</div>'; return; }
-  box.innerHTML = res.files.map((f) => `
+  fsFilesList = Array.isArray(res.files) ? res.files : [];
+  if (!fsFilesList.length) { box.innerHTML = '<div class="muted">LittleFS 目录为空</div>'; return; }
+  box.innerHTML = fsFilesList.map((f, i) => `
     <div class="list-item">
       <div><code>${escapeHtml(f.name)}</code> <span class="muted">(${formatBytes(f.size || 0)})</span></div>
-      ${f.name === "/index.html" ? '<span class="badge ok">核心页</span>' : `<button class="btn btn-ghost btn-xs" onclick="deleteFsFile('${escapeHtml(f.name)}')">删除</button>`}
+      ${f.name === "/index.html" ? '<span class="badge ok">核心页</span>' : `<button class="btn btn-ghost btn-xs" onclick="deleteFsFileByIndex(${i})">删除</button>`}
     </div>
   `).join("");
+}
+
+function deleteFsFileByIndex(i) {
+  const f = fsFilesList[i];
+  if (f && f.name) deleteFsFile(f.name);
 }
 
 async function deleteFsFile(path) {
@@ -1013,6 +1710,11 @@ async function deleteFsFile(path) {
 function uploadFsFile() {
   const file = $("fsUploadInput")?.files?.[0];
   if (!file) { alert("请先选择要上传的文件（如 index.html）"); return; }
+  if (!isCurrentConnected()) { alert("请先连接开发板"); return; }
+  if (!IS_LOCAL && currentMode !== "wifi") {
+    runFrameFsUpload(file);
+    return;
+  }
   let base = "";
   try { base = getHttpBaseForUpload(); } catch (e) { alert(e.message); return; }
   const st = $("fsStatus");
@@ -1058,6 +1760,11 @@ function onDeviceMessage(obj) {
   if (obj.type === "status") {
     const wasBusy = isDeviceBusy;
     isDeviceBusy = !!obj.typingActive;
+    if (obj.setupPortalActive !== undefined) deviceSetupPortalActive = !!obj.setupPortalActive;
+    if (obj.wifiConnected !== undefined) deviceWifiConnected = !!obj.wifiConnected;
+    if (obj.usbMidiEnabled !== undefined) deviceUsbMidiEnabled = !!obj.usbMidiEnabled;
+    if (obj.mscUsbEnabled !== undefined) deviceMscUsbEnabled = !!obj.mscUsbEnabled;
+    if (obj.usbProfile) deviceUsbProfile = obj.usbProfile;
     refreshUiState();
 
     if ($("statIp")) $("statIp").innerText = obj.wifiConnected ? (obj.ip || "已连接") : (obj.setupPortalActive ? "热点 192.168.4.1" : "未连接");
@@ -1074,20 +1781,48 @@ function onDeviceMessage(obj) {
       startWifiStatusPoll();
     }
 
-    if ($("keepAliveEnabled")) $("keepAliveEnabled").checked = !!obj.keepAliveEnabled;
-    if (obj.keepAliveInterval && $("keepAliveInterval")) $("keepAliveInterval").value = obj.keepAliveInterval;
-    if (obj.keepAliveAction && $("keepAliveAction")) $("keepAliveAction").value = obj.keepAliveAction;
-    if (obj.bleEnabled !== undefined && $("bleEnabled")) $("bleEnabled").checked = !!obj.bleEnabled;
-    if (obj.rgbEnabled !== undefined && $("rgbEnabled")) $("rgbEnabled").checked = !!obj.rgbEnabled;
-    if (obj.rgbPin !== undefined && $("rgbPin")) $("rgbPin").value = String(obj.rgbPin);
-    if (obj.rgbBrightness !== undefined && $("rgbBrightness")) {
+    const setValIdle = (id, val) => {
+      const el = $(id);
+      if (el && document.activeElement !== el) el.value = val;
+    };
+    const setChkIdle = (id, val) => {
+      const el = $(id);
+      if (el && document.activeElement !== el) el.checked = !!val;
+    };
+
+    setChkIdle("keepAliveEnabled", obj.keepAliveEnabled);
+    if (obj.keepAliveInterval) setValIdle("keepAliveInterval", obj.keepAliveInterval);
+    if (obj.keepAliveAction) setValIdle("keepAliveAction", obj.keepAliveAction);
+    if (obj.bleEnabled !== undefined) setChkIdle("bleEnabled", obj.bleEnabled);
+    if (obj.rgbEnabled !== undefined) setChkIdle("rgbEnabled", obj.rgbEnabled);
+    if (obj.rgbPin !== undefined) setValIdle("rgbPin", String(obj.rgbPin));
+    if (obj.rgbBrightness !== undefined && $("rgbBrightness") && document.activeElement !== $("rgbBrightness")) {
       $("rgbBrightness").value = obj.rgbBrightness;
       if ($("rgbBrightVal")) $("rgbBrightVal").innerText = obj.rgbBrightness;
     }
 
     ["charDelay", "riskDelay", "lineDelay", "lineStartDelay", "chunkSize", "chunkDelay", "startDelay"].forEach((id) => {
-      if ($(id) && obj[id] !== undefined) $(id).value = obj[id];
+      if (obj[id] !== undefined) setValIdle(id, obj[id]);
     });
+    updateLedUi(obj);
+    renderMscStatus(obj);
+    if (obj.usbProfile) setValIdle("usbProfile", obj.usbProfile);
+    if ($("chameleonBadge") && obj.usbProfile) $("chameleonBadge").innerText = obj.usbProfile + " · " + (obj.bleMode || "nus");
+    if ($("midiModeBadge")) {
+      $("midiModeBadge").innerText = obj.usbMidiEnabled ? "MIDI 已激活" : "MIDI 需切配置";
+      $("midiModeBadge").className = "badge " + (obj.usbMidiEnabled ? "ok" : "");
+    }
+    if (obj.usbVid !== undefined) setValIdle("usbVid", "0x" + Number(obj.usbVid).toString(16).toUpperCase().padStart(4, "0"));
+    if (obj.usbPid !== undefined) setValIdle("usbPid", "0x" + Number(obj.usbPid).toString(16).toUpperCase().padStart(4, "0"));
+    if (obj.usbManufacturer !== undefined) setValIdle("usbManufacturer", obj.usbManufacturer);
+    if (obj.usbProduct !== undefined) setValIdle("usbProduct", obj.usbProduct);
+    if (obj.bleMode) setValIdle("bleMode", obj.bleMode);
+    if (obj.hidTarget) setValIdle("hidTarget", obj.hidTarget);
+    if (obj.mdnsHost) setValIdle("mdnsHost", obj.mdnsHost);
+    if (obj.wolDefaultMac !== undefined) setValIdle("wolDefaultMac", obj.wolDefaultMac);
+    if (obj.webhookUrl !== undefined) setValIdle("webhookUrl", obj.webhookUrl);
+    if (obj.webhookBody !== undefined) setValIdle("webhookBody", obj.webhookBody);
+    if (obj.buttonShortAction) setValIdle("buttonShortAction", obj.buttonShortAction);
     syncSpeedPresetFromInputs();
 
     if (isDeviceBusy && (obj.typingState === "typing" || obj.typingState === "macro")) {
@@ -1114,12 +1849,22 @@ function onDeviceMessage(obj) {
   }
 
   if (obj.type === "wifi_scan" && Array.isArray(obj.networks)) { renderWifiList(obj.networks); return; }
+  if (obj.type === "wifi_list" && Array.isArray(obj.profiles)) {
+    savedWifiProfiles = obj.profiles;
+    renderSavedWifiProfiles(obj.maxProfiles || 10);
+    if (lastWifiNetworks.length) renderWifiList(lastWifiNetworks);
+    return;
+  }
   if (obj.type === "wifi_status" || obj.type === "wifi_save") {
+    if (obj.setupPortalActive !== undefined) deviceSetupPortalActive = !!obj.setupPortalActive;
+    if (obj.connected !== undefined) deviceWifiConnected = !!obj.connected;
+    refreshUiState();
     if (obj.ip) { syncDeviceIpToUi(obj.ip, obj.ssid); }
     if (obj.connected) {
       if (wifiPollTimer) { clearInterval(wifiPollTimer); wifiPollTimer = null; }
       showWifiAlert("ok", "Wi-Fi 已连接（已自动同步 IP）", "SSID: " + obj.ssid + " · IP: " + obj.ip);
       if ($("statIp")) $("statIp").innerText = obj.ip;
+      loadSavedWifiProfiles(true);
     } else if (obj.type === "wifi_save" && !obj.connecting) {
       showWifiAlert("err", "Wi-Fi 连接失败", obj.msg || "请检查密码或 2.4GHz 网络");
     }

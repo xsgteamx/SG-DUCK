@@ -29,22 +29,12 @@ function buildTarget({ outPath, webVersion, targetMode }) {
 
 buildTarget({
   outPath: path.join(rootDir, "index.html"),
-  webVersion: "2026-12-12-ext-v11",
+  webVersion: "2026-12-14-ext-v12.2",
   targetMode: "external"
 });
 
 buildTarget({
   outPath: path.join(rootDir, "data", "index.html"),
-  webVersion: "2026-12-12-local-v11",
+  webVersion: "2026-12-14-local-v12.2",
   targetMode: "local"
 });
-
-// 若处于 Monorepo（存在上级 .github 目录），自动同步外部控制台到仓库根目录 index.html（供 GitHub Pages）
-const monorepoRoot = path.resolve(rootDir, "..");
-if (fs.existsSync(path.join(monorepoRoot, ".github"))) {
-  buildTarget({
-    outPath: path.join(monorepoRoot, "index.html"),
-    webVersion: "2026-12-12-ext-v11",
-    targetMode: "external"
-  });
-}

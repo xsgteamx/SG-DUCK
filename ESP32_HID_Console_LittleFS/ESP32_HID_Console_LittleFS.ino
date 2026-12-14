@@ -13,6 +13,12 @@
 #include "USBCDC.h"
 #include "USBHIDKeyboard.h"
 #include "USBHIDMouse.h"
+#include "USBHIDConsumerControl.h"
+#include "USBHIDGamepad.h"
+#include "USBMIDI.h"
+#include "sg_psram_msc.h"
+#include "sg_ble_hid.h"
+#include "sg_ws_server.h"
 
 #if !ARDUINO_USB_MODE && ARDUINO_USB_CDC_ON_BOOT
   #error "请保持 Arduino 编译选项 CDCOnBoot=default (USB CDC On Boot: Disabled)，确保 Serial 指向 CH343 (UART0)，USBSerial 指向原生 USB OTG。"
@@ -26,7 +32,7 @@
 #include "secrets.example.h"
 #endif
 
-const char* FIRMWARE_VERSION = "2026-12-12-v11-cdc-bridge";
+const char* FIRMWARE_VERSION = "2026-12-14-v12.2-tri-mode-ota";
 const char* REPO_URL = "https://github.com/xsgteamx/SG-DUCK";
 const char* ONLINE_CONSOLE_URL = "https://xsgteamx.github.io/SG-DUCK/";
 
@@ -34,6 +40,9 @@ const char* ONLINE_CONSOLE_URL = "https://xsgteamx.github.io/SG-DUCK/";
 static const char* BLE_SERVICE_UUID = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
 static const char* BLE_CHAR_RX_UUID = "6e400002-b5a3-f393-e0a9-e50e24dcca9e";
 static const char* BLE_CHAR_TX_UUID = "6e400003-b5a3-f393-e0a9-e50e24dcca9e";
+// BLE 5.0 <-> USB OTG CDC 专用二进制透传特征值（需经控制通道鉴权开启 bridge_start mode="ble"）
+static const char* BLE_BRIDGE_RX_UUID = "6e400004-b5a3-f393-e0a9-e50e24dcca9e";
+static const char* BLE_BRIDGE_TX_UUID = "6e400005-b5a3-f393-e0a9-e50e24dcca9e";
 
 // ===================== PSRAM Allocator =====================
 class PsramAllocator : public ArduinoJson::Allocator {
@@ -68,9 +77,205 @@ WebServer server(80);
 USBCDC USBSerial(0);
 USBHIDKeyboard Keyboard;
 USBHIDMouse Mouse;
+USBHIDConsumerControl ConsumerControl;
+USBHIDGamepad* GamepadPtr = nullptr;
+USBMIDI* MidiPtr = nullptr;
 Preferences prefs;
 
-// ===================== Dual-Serial Bridge (CH343 UART0 <-> USB OTG CDC) =====================
+// ===================== V12 Chameleon USB / BLE HID / LED / Eco State =====================
+String usbProfile = "standard";          // "standard" (CDC+HID+MSC) | "midi" (CDC+HID+MIDI) | "stealth" (纯键鼠+多媒体)
+uint16_t usbVid = 0;                     // 0 = 使用默认 VID
+uint16_t usbPid = 0;                     // 0 = 使用默认 PID
+String usbManufacturer = "";
+String usbProduct = "";
+String usbSerialNum = "";
+bool usbCdcRuntimeEnabled = true;
+bool usbMidiRuntimeEnabled = false;
+
+String bleMode = "nus";                  // "nus" (控板 + BLE 无线透传) | "hid" (标准 BLE 蓝牙键鼠直连手机/iPad/TV)
+String hidTarget = "usb";                // "usb" | "ble" | "both"
+
+// HID LED 反向信道（CapsLock / NumLock / ScrollLock 状态与 2-line 比特流接收）
+volatile uint8_t hidLedMask = 0;
+volatile uint32_t hidLedChangeCount = 0;
+bool autoFixCapsLock = true;
+bool hidLedChannelEnabled = false;
+volatile uint8_t hidLedRxBitAcc = 0;
+volatile uint8_t hidLedRxBitCount = 0;
+volatile uint8_t hidLedPrevNumLock = 0;
+static const size_t HID_LED_RX_MAX = 256;
+char hidLedRxBuf[HID_LED_RX_MAX + 1] = {0};
+size_t hidLedRxLen = 0;
+portMUX_TYPE hidLedMux = portMUX_INITIALIZER_UNLOCKED;
+
+// 非阻塞 USB MIDI 定时 NoteOff 队列（避免 durationMs 阻塞主循环）
+struct PendingMidiNoteOff {
+  bool active = false;
+  uint8_t note = 0;
+  uint8_t ch = 1;
+  unsigned long offAtMs = 0;
+};
+static const int MIDI_PENDING_MAX = 16;
+PendingMidiNoteOff pendingMidiOffs[MIDI_PENDING_MAX];
+
+void scheduleMidiNoteOff(uint8_t note, uint8_t ch, int durMs) {
+  unsigned long target = millis() + (unsigned long)durMs;
+  int slot = -1;
+  int earliestIdx = 0;
+  for (int i = 0; i < MIDI_PENDING_MAX; i++) {
+    if (pendingMidiOffs[i].active && pendingMidiOffs[i].note == note && pendingMidiOffs[i].ch == ch) {
+      pendingMidiOffs[i].offAtMs = target;
+      return;
+    }
+    if (!pendingMidiOffs[i].active && slot < 0) slot = i;
+    if (pendingMidiOffs[i].active && (long)(pendingMidiOffs[i].offAtMs - pendingMidiOffs[earliestIdx].offAtMs) < 0) {
+      earliestIdx = i;
+    }
+  }
+  if (slot < 0) {
+    if (MidiPtr && usbMidiRuntimeEnabled && pendingMidiOffs[earliestIdx].active) {
+      MidiPtr->noteOff(pendingMidiOffs[earliestIdx].note, 0, pendingMidiOffs[earliestIdx].ch);
+    }
+    slot = earliestIdx;
+  }
+  pendingMidiOffs[slot].active = true;
+  pendingMidiOffs[slot].note = note;
+  pendingMidiOffs[slot].ch = ch;
+  pendingMidiOffs[slot].offAtMs = target;
+}
+
+void cancelMidiNoteOff(uint8_t note, uint8_t ch) {
+  for (int i = 0; i < MIDI_PENDING_MAX; i++) {
+    if (pendingMidiOffs[i].active && pendingMidiOffs[i].note == note && pendingMidiOffs[i].ch == ch) {
+      pendingMidiOffs[i].active = false;
+    }
+  }
+}
+
+void processPendingMidiNotes() {
+  if (!MidiPtr || !usbMidiRuntimeEnabled) return;
+  unsigned long now = millis();
+  for (int i = 0; i < MIDI_PENDING_MAX; i++) {
+    if (pendingMidiOffs[i].active && (long)(now - pendingMidiOffs[i].offAtMs) >= 0) {
+      pendingMidiOffs[i].active = false;
+      MidiPtr->noteOff(pendingMidiOffs[i].note, 0, pendingMidiOffs[i].ch);
+    }
+  }
+}
+
+String getHidLedRxTextCopy() {
+  char tmp[HID_LED_RX_MAX + 1];
+  size_t len = 0;
+  portENTER_CRITICAL(&hidLedMux);
+  len = hidLedRxLen;
+  if (len > HID_LED_RX_MAX) len = HID_LED_RX_MAX;
+  memcpy(tmp, hidLedRxBuf, len);
+  tmp[len] = '\0';
+  portEXIT_CRITICAL(&hidLedMux);
+  return String(tmp);
+}
+
+// DuckyScript WAIT_LED 状态
+bool macroWaitLedActive = false;
+uint8_t macroWaitLedMask = 0;
+uint8_t macroWaitLedExpect = 0; // 0=OFF, 1=ON, 2=TOGGLE
+uint8_t macroWaitLedInitBit = 0;
+unsigned long macroWaitLedDeadlineMs = 0;
+
+// mDNS / Wake-on-LAN / Webhook / BOOT 按键动作
+String mdnsHost = "sgduck";
+String wolDefaultMac = "";
+String webhookUrl = "";
+String webhookMethod = "POST";
+String webhookBody = "{\"source\":\"sg_duck\",\"event\":\"trigger\"}";
+String buttonShortAction = "keepalive";  // "keepalive" | "wol" | "webhook"
+
+// 统一 HID 输出路由（支持 USB / BLE HID / Both 多设备切换）
+inline bool hidUseUsb() { return hidTarget == "usb" || hidTarget == "both" || !sgBleHidActive; }
+inline bool hidUseBle() { return sgBleHidActive && (hidTarget == "ble" || hidTarget == "both"); }
+
+void hidOutKeyPress(uint8_t k) {
+  if (hidUseUsb()) Keyboard.press(k);
+  if (hidUseBle()) sgBleHidKeyPress(k);
+}
+void hidOutKeyRelease(uint8_t k) {
+  if (hidUseUsb()) Keyboard.release(k);
+  if (hidUseBle()) sgBleHidKeyRelease(k);
+}
+void hidOutKeyReleaseAll() {
+  if (hidUseUsb()) Keyboard.releaseAll();
+  if (hidUseBle()) sgBleHidKeyReleaseAll();
+}
+void hidOutKeyWrite(uint8_t k) {
+  if (hidUseUsb()) Keyboard.write(k);
+  if (hidUseBle()) sgBleHidKeyWrite(k);
+}
+void hidOutMouseMove(int8_t dx, int8_t dy, int8_t wheel) {
+  if (hidUseUsb()) Mouse.move(dx, dy, wheel);
+  if (hidUseBle()) sgBleHidMouseMove(dx, dy, wheel);
+}
+void hidOutMouseClick(uint8_t btn) {
+  if (hidUseUsb()) Mouse.click(btn);
+  if (hidUseBle()) sgBleHidMouseClick(btn);
+}
+void hidOutMousePress(uint8_t btn) {
+  if (hidUseUsb()) Mouse.press(btn);
+  if (hidUseBle()) sgBleHidMousePress(btn);
+}
+void hidOutMouseRelease(uint8_t btn) {
+  if (hidUseUsb()) Mouse.release(btn);
+  if (hidUseBle()) sgBleHidMouseRelease(btn);
+}
+void hidOutMediaTap(uint16_t usage) {
+  if (hidUseUsb()) {
+    ConsumerControl.press(usage);
+    delay(25);
+    ConsumerControl.release();
+  }
+  if (hidUseBle()) {
+    sgBleHidMediaTap(usage);
+  }
+}
+
+static void onUsbKeyboardLedEvent(void* arg, esp_event_base_t event_base, int32_t event_id, void* event_data) {
+  (void)arg;
+  (void)event_base;
+  if (event_id != ARDUINO_USB_HID_KEYBOARD_LED_EVENT || !event_data) return;
+  arduino_usb_hid_keyboard_event_data_t* data = (arduino_usb_hid_keyboard_event_data_t*)event_data;
+  uint8_t leds = data->leds;
+  portENTER_CRITICAL(&hidLedMux);
+  hidLedMask = leds;
+  hidLedChangeCount++;
+  if (hidLedChannelEnabled) {
+    uint8_t numBit = (leds & LED_NUMLOCK) ? 1 : 0;
+    if (numBit != hidLedPrevNumLock) {
+      hidLedPrevNumLock = numBit;
+      uint8_t dataBit = (leds & LED_SCROLLLOCK) ? 1 : 0;
+      hidLedRxBitAcc = (uint8_t)((hidLedRxBitAcc << 1) | dataBit);
+      hidLedRxBitCount++;
+      if (hidLedRxBitCount >= 8) {
+        char ch = (char)hidLedRxBitAcc;
+        hidLedRxBitAcc = 0;
+        hidLedRxBitCount = 0;
+        if (ch >= 0x09 && ch <= 0x7E) {
+          if (hidLedRxLen >= HID_LED_RX_MAX) {
+            memmove(hidLedRxBuf, hidLedRxBuf + 64, HID_LED_RX_MAX - 64);
+            hidLedRxLen = HID_LED_RX_MAX - 64;
+          }
+          hidLedRxBuf[hidLedRxLen++] = ch;
+          hidLedRxBuf[hidLedRxLen] = '\0';
+        }
+      }
+    }
+  }
+  portEXIT_CRITICAL(&hidLedMux);
+}
+
+// ===================== Dual-Serial & BLE Bridge (CH343/BLE <-> USB OTG CDC) =====================
+static const uint8_t BRIDGE_MODE_NONE = 0;
+static const uint8_t BRIDGE_MODE_UART = 1;
+static const uint8_t BRIDGE_MODE_BLE  = 2;
+
 const uint32_t CONSOLE_UART_BAUD = 115200;
 const uint32_t DEFAULT_BRIDGE_BAUD = 921600;
 const uint32_t MIN_BRIDGE_BAUD = 115200;
@@ -80,7 +285,10 @@ const size_t BRIDGE_EXIT_MAGIC_LEN = 20;
 const unsigned long BRIDGE_EXIT_QUIET_MS = 600;
 const unsigned long BRIDGE_EXIT_MATCH_TIMEOUT_MS = 250;
 
-bool bridgeActive = false;
+volatile bool bridgeActive = false;
+volatile uint8_t bridgeMode = BRIDGE_MODE_NONE;
+volatile uint32_t bridgeBleSessionGen = 0;
+uint8_t bridgePendingMode = BRIDGE_MODE_NONE;
 bool bridgeAutoStart = false;
 uint32_t bridgeBaud = DEFAULT_BRIDGE_BAUD;
 bool bridgePendingStart = false;
@@ -94,16 +302,42 @@ uint8_t bridgeExitBuf[24];
 size_t bridgeExitMatchLen = 0;
 unsigned long bridgeExitMatchStartMs = 0;
 static uint8_t bridgeIoBuf[1024];
+static uint8_t bridgeUsbTxPending[1024];
+static size_t bridgeUsbTxPendingLen = 0;
+static size_t bridgeUsbTxPendingOff = 0;
 
-#define CONSOLE_LOG_PRINT(...)   do { if (!bridgeActive && !bridgePendingStart) Serial.print(__VA_ARGS__); } while (0)
-#define CONSOLE_LOG_PRINTLN(...) do { if (!bridgeActive && !bridgePendingStart) Serial.println(__VA_ARGS__); } while (0)
-#define CONSOLE_LOG_PRINTF(...)  do { if (!bridgeActive && !bridgePendingStart) Serial.printf(__VA_ARGS__); } while (0)
+static uint8_t bleBridgeTxPending[512];
+static size_t bleBridgeTxPendingLen = 0;
+static unsigned long bleBridgeTxRetryAtMs = 0;
+static unsigned long bleBridgeCoalesceStartMs = 0;
+
+inline const char* bridgeModeName(uint8_t m) {
+  if (m == BRIDGE_MODE_UART) return "uart";
+  if (m == BRIDGE_MODE_BLE) return "ble";
+  return "none";
+}
+
+inline bool isUartBridgeClaimed() {
+  return (bridgeMode == BRIDGE_MODE_UART) ||
+         (bridgePendingStart && bridgePendingMode == BRIDGE_MODE_UART);
+}
+
+#define CONSOLE_LOG_PRINT(...)   do { if (!isUartBridgeClaimed()) Serial.print(__VA_ARGS__); } while (0)
+#define CONSOLE_LOG_PRINTLN(...) do { if (!isUartBridgeClaimed()) Serial.println(__VA_ARGS__); } while (0)
+#define CONSOLE_LOG_PRINTF(...)  do { if (!isUartBridgeClaimed()) Serial.printf(__VA_ARGS__); } while (0)
 
 // ===================== Session Auth =====================
 String sessionToken = "";
 bool littleFsMounted = false;
 
 // ===================== Wi-Fi State =====================
+struct WifiProfile {
+  String ssid;
+  String pass;
+};
+const size_t MAX_WIFI_PROFILES = 10;
+std::vector<WifiProfile> savedWifiProfiles;
+bool wifiAutoFallbackTried = false;
 String savedWifiSsid = "";
 String savedWifiPass = "";
 bool setupPortalActive = false;
@@ -122,10 +356,15 @@ bool bleInitialized = false;
 volatile bool bleConnected = false;
 volatile uint16_t bleConnHandle = BLE_HS_CONN_HANDLE_NONE;
 volatile uint16_t bleNegotiatedMtu = 23;
+volatile uint32_t bleSessionGen = 0;
+volatile bool bleDisconnectedPendingCleanup = false;
 
 NimBLEServer* bleServer = nullptr;
 NimBLECharacteristic* bleTxChar = nullptr;
 NimBLECharacteristic* bleRxChar = nullptr;
+NimBLECharacteristic* bleBridgeTxChar = nullptr;
+NimBLECharacteristic* bleBridgeRxChar = nullptr;
+volatile bool bleBridgeSubscribed = false;
 
 // 线程安全环形缓冲区：NimBLE 回调线程写，Arduino loop() 主线程读
 static const size_t BLE_RING_SIZE = 32768;
@@ -133,6 +372,13 @@ uint8_t* bleRingBuf = nullptr;
 volatile size_t bleRingHead = 0;
 volatile size_t bleRingTail = 0;
 portMUX_TYPE bleRxMux = portMUX_INITIALIZER_UNLOCKED;
+
+// BLE 无线透传专用 RX 环形缓冲区（与 JSON 控制通道完全隔离）
+static const size_t BLE_BRIDGE_RING_SIZE = 32768;
+uint8_t* bleBridgeRingBuf = nullptr;
+volatile size_t bleBridgeRingHead = 0;
+volatile size_t bleBridgeRingTail = 0;
+portMUX_TYPE bleBridgeRxMux = portMUX_INITIALIZER_UNLOCKED;
 
 // ===================== RGB Status LED Config =====================
 const bool DEFAULT_RGB_ENABLED = true;
@@ -281,7 +527,7 @@ body{margin:0;padding:28px 14px;background:#0f172a;color:#e2e8f0;font-family:-ap
 
 const char PORTAL_HTML[] PROGMEM = R"rawliteral(
 <!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SG-DUCK Wi-Fi 配置</title><style>
-body{margin:0;padding:20px 14px;background:#0f172a;color:#e2e8f0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",Arial,sans-serif}.card{max-width:680px;margin:0 auto;background:#1e293b;border:1px solid #334155;border-radius:18px;padding:22px;box-shadow:0 20px 50px rgba(0,0,0,.35)}h1{margin:0 0 8px;font-size:22px;color:#fff}p{color:#94a3b8;line-height:1.6;font-size:14px}.field{margin-top:12px}label{display:block;color:#94a3b8;font-size:13px;margin-bottom:6px}input{width:100%;border:1px solid #475569;border-radius:10px;padding:11px;font-size:15px;outline:none;box-sizing:border-box;background:#0f172a;color:#fff}button,a{display:inline-block;margin-top:14px;margin-right:8px;border:none;border-radius:10px;padding:10px 16px;font-size:14px;font-weight:600;color:#fff;background:#2563eb;text-decoration:none;cursor:pointer}.secondary{background:#334155;color:#e2e8f0}.danger{background:#dc2626;color:#fff}.hint{margin-top:14px;color:#94a3b8;font-size:13px;line-height:1.8;background:#0f172a;border:1px dashed #475569;border-radius:12px;padding:12px}</style></head><body><div class="card"><h1>SG-DUCK Wi-Fi 配网</h1><p>开发板当前处于配网热点模式。保存 Wi-Fi 后，串口 / BLE 会输出新 IP。</p><form method="POST" action="/portal_save"><div class="field"><label>SSID（仅 2.4GHz）</label><input name="ssid" placeholder="输入 Wi-Fi 名称"></div><div class="field"><label>Wi-Fi 密码</label><input name="password" type="password" placeholder="输入 Wi-Fi 密码"></div><button type="submit">保存并连接</button><a class="secondary" href="/portal_scan">扫描 Wi-Fi</a><a class="danger" href="/portal_clear">清空配置</a></form><div class="hint">配网热点名称与密码请在固件 <code>secrets.h</code> 中自定义。<br>ESP32-S3 仅支持 2.4GHz Wi-Fi，也可用蓝牙 BLE 5.0 或 USB 串口直接配网。<br><a class="secondary" href="https://github.com/xsgteamx/SG-DUCK" target="_blank" rel="noopener">GitHub 项目主页</a></div></div></body></html>
+body{margin:0;padding:20px 14px;background:#0f172a;color:#e2e8f0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",Arial,sans-serif}.card{max-width:680px;margin:0 auto;background:#1e293b;border:1px solid #334155;border-radius:18px;padding:22px;box-shadow:0 20px 50px rgba(0,0,0,.35)}h1{margin:0 0 8px;font-size:22px;color:#fff}p{color:#94a3b8;line-height:1.6;font-size:14px}.field{margin-top:12px}label{display:block;color:#94a3b8;font-size:13px;margin-bottom:6px}input{width:100%;border:1px solid #475569;border-radius:10px;padding:11px;font-size:15px;outline:none;box-sizing:border-box;background:#0f172a;color:#fff}button,a{display:inline-block;margin-top:14px;margin-right:8px;border:none;border-radius:10px;padding:10px 16px;font-size:14px;font-weight:600;color:#fff;background:#2563eb;text-decoration:none;cursor:pointer}.secondary{background:#334155;color:#e2e8f0}.danger{background:#dc2626;color:#fff}.hint{margin-top:14px;color:#94a3b8;font-size:13px;line-height:1.8;background:#0f172a;border:1px dashed #475569;border-radius:12px;padding:12px}</style></head><body><div class="card"><h1>SG-DUCK Wi-Fi 配网</h1><p>开发板当前处于配网热点模式。保存 Wi-Fi 后，串口 / BLE 会输出新 IP。</p><form method="POST" action="/portal_save"><div class="field"><label>SSID（仅 2.4GHz）</label><input name="ssid" placeholder="输入 Wi-Fi 名称"></div><div class="field"><label>Wi-Fi 密码</label><input name="password" type="password" placeholder="输入 Wi-Fi 密码"></div><button type="submit">保存并连接</button><a class="secondary" href="/portal_scan">扫描 Wi-Fi</a></form><form method="POST" action="/portal_clear" style="display:inline"><button type="submit" class="danger">清空配置</button></form><div class="hint">配网热点名称与密码请在固件 <code>secrets.h</code> 中自定义。<br>ESP32-S3 仅支持 2.4GHz Wi-Fi，也可用蓝牙 BLE 5.0 或 USB 串口直接配网。<br><a class="secondary" href="https://github.com/xsgteamx/SG-DUCK" target="_blank" rel="noopener">GitHub 项目主页</a></div></div></body></html>
 )rawliteral";
 
 // ===================== Forward Declarations =====================
@@ -296,7 +542,12 @@ void saveAppSettings();
 void clearAppSettingsOnly();
 void factoryResetAllSettings();
 void handleResetButton();
+String sanitizeFsUploadName(const String& raw);
+void processFrameTransferTimeouts();
+String handleFrameOtaCommand(const String& type, JsonDocument& doc);
+String handleFrameFsCommand(const String& type, JsonDocument& doc);
 void startSetupPortal();
+void stopSetupPortal();
 void startConnectWifiAsync(const String& ssid, const String& pass, bool fallbackPortal, bool notifySerial, bool notifyBle);
 void processWifiConnection();
 void processTypingTask();
@@ -307,13 +558,13 @@ void stopTypingTask(bool notifySerial, bool notifyBle, size_t* outSent, size_t* 
 void stopMacroTask(bool notifySerial, bool notifyBle, size_t* outDone, size_t* outTotal);
 void sendBleLine(const String& line);
 void notifyChannels(const String& line, bool toSerial, bool toBle);
-String handleJsonCommand(JsonDocument& doc, bool allowTyping, bool fromSerial, bool fromBle);
+String handleJsonCommand(JsonDocument& doc, bool fromSerial, bool fromBle);
 void initBleIfNeeded();
 void applyRgbColor(uint8_t r, uint8_t g, uint8_t b);
 uint32_t clampBridgeBaud(uint32_t baud);
 String buildBridgeStatusJson(const char* msg = nullptr);
-void enterSerialBridgeNow();
-void scheduleSerialBridgeStart(unsigned long delayMs = 45);
+void enterSerialBridgeNow(uint8_t mode = BRIDGE_MODE_UART, bool notifyBleEvent = true);
+void scheduleSerialBridgeStart(unsigned long delayMs = 45, uint8_t mode = BRIDGE_MODE_UART);
 void stopSerialBridge(const char* reason = "bridge_stopped");
 void processSerialBridge();
 void resetFrameReceiver(struct FrameReceiver& rx);
@@ -325,9 +576,26 @@ int clampInt(int value, int minValue, int maxValue) {
   return value;
 }
 
-int readIntArg(const char* name, int defaultValue, int minValue, int maxValue) {
-  if (!server.hasArg(name)) return defaultValue;
-  return clampInt(server.arg(name).toInt(), minValue, maxValue);
+bool isSafeRgbPin(int pin) {
+  if (pin < 0 || pin > 48) return false;
+  if (pin == 19 || pin == 20) return false; // ESP32-S3 USB OTG D-/D+
+  if (pin >= 26 && pin <= 37) return false; // SPI Flash / OPI PSRAM
+  return true;
+}
+
+String htmlEscape(const String& s) {
+  String out;
+  out.reserve(s.length() + 16);
+  for (size_t i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (c == '&') out += "&amp;";
+    else if (c == '<') out += "&lt;";
+    else if (c == '>') out += "&gt;";
+    else if (c == '"') out += "&quot;";
+    else if (c == '\'') out += "&#39;";
+    else out += c;
+  }
+  return out;
 }
 
 void generateSessionToken() {
@@ -413,7 +681,7 @@ void markLedError(unsigned long durationMs = 2000) {
 }
 
 void notifyChannels(const String& line, bool toSerial, bool toBle) {
-  if (toSerial && !bridgeActive && !bridgePendingStart) Serial.println(line);
+  if (toSerial && !isUartBridgeClaimed()) Serial.println(line);
   if (toBle && bleConnected) sendBleLine(line);
 }
 
@@ -489,10 +757,19 @@ void processStatusLed() {
     return;
   }
 
-  // 2.5) 双串口透传模式：翠绿呼吸 / 数据流动时亮白青闪烁
+  // 2.5) 串口/蓝牙透传模式：有线翠绿呼吸 / BLE 青蓝呼吸，数据流动时亮闪
   if (bridgeActive) {
     bool activeFlow = (now - bridgeLastActivityMs) < 140;
-    if (activeFlow) {
+    if (bridgeMode == BRIDGE_MODE_BLE) {
+      if (activeFlow) {
+        applyRgbColor(140, 220, 255);
+      } else {
+        uint16_t phase = (now / 8) % 512;
+        uint8_t v = phase < 256 ? (uint8_t)phase : (uint8_t)(511 - phase);
+        if (v < 45) v = 45;
+        applyRgbColor(0, (uint8_t)(v * 3 / 4), v);
+      }
+    } else if (activeFlow) {
       applyRgbColor(110, 255, 220);
     } else {
       uint16_t phase = (now / 8) % 512;
@@ -568,9 +845,44 @@ int blePopRxByte() {
   return out;
 }
 
+void bleBridgeClearRx() {
+  portENTER_CRITICAL(&bleBridgeRxMux);
+  bleBridgeRingHead = 0;
+  bleBridgeRingTail = 0;
+  portEXIT_CRITICAL(&bleBridgeRxMux);
+}
+
+void bleBridgePushRxBytes(const uint8_t* data, size_t len) {
+  if (!bleBridgeRingBuf || !data || len == 0) return;
+  portENTER_CRITICAL(&bleBridgeRxMux);
+  for (size_t i = 0; i < len; i++) {
+    size_t nextHead = (bleBridgeRingHead + 1) % BLE_BRIDGE_RING_SIZE;
+    if (nextHead == bleBridgeRingTail) {
+      bleBridgeRingTail = (bleBridgeRingTail + 1) % BLE_BRIDGE_RING_SIZE;
+    }
+    bleBridgeRingBuf[bleBridgeRingHead] = data[i];
+    bleBridgeRingHead = nextHead;
+  }
+  portEXIT_CRITICAL(&bleBridgeRxMux);
+}
+
+size_t bleBridgePopRxBytes(uint8_t* dst, size_t maxLen) {
+  if (!bleBridgeRingBuf || !dst || maxLen == 0) return 0;
+  size_t count = 0;
+  portENTER_CRITICAL(&bleBridgeRxMux);
+  while (count < maxLen && bleBridgeRingTail != bleBridgeRingHead) {
+    dst[count++] = bleBridgeRingBuf[bleBridgeRingTail];
+    bleBridgeRingTail = (bleBridgeRingTail + 1) % BLE_BRIDGE_RING_SIZE;
+  }
+  portEXIT_CRITICAL(&bleBridgeRxMux);
+  return count;
+}
+
 class SGServerCallbacks : public NimBLEServerCallbacks {
   void onConnect(NimBLEServer* pServer, NimBLEConnInfo& connInfo) override {
+    bleSessionGen++;
     bleConnected = true;
+    bleBridgeSubscribed = false;
     bleConnHandle = connInfo.getConnHandle();
     bleNegotiatedMtu = pServer->getPeerMTU(bleConnHandle);
     // 请求低连接间隔并设置 6s 监督超时，避免 Wi-Fi 信道扫描期间断连
@@ -580,9 +892,17 @@ class SGServerCallbacks : public NimBLEServerCallbacks {
 
   void onDisconnect(NimBLEServer* pServer, NimBLEConnInfo& connInfo, int reason) override {
     (void)connInfo;
+    bleSessionGen++;
     bleConnected = false;
+    bleBridgeSubscribed = false;
     bleConnHandle = BLE_HS_CONN_HANDLE_NONE;
     bleNegotiatedMtu = 23;
+    if (bridgeMode == BRIDGE_MODE_BLE) {
+      bridgeMode = BRIDGE_MODE_NONE;
+      bridgeActive = false;
+    }
+    bleDisconnectedPendingCleanup = true;
+    sgBleHidResetState();
     CONSOLE_LOG_PRINTF("BLE disconnected, reason=%d\n", reason);
     if (bleEnabled) {
       NimBLEDevice::startAdvertising();
@@ -606,11 +926,43 @@ class SGRxCallbacks : public NimBLECharacteristicCallbacks {
   }
 };
 
+class SGBridgeRxCallbacks : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic* pCharacteristic, NimBLEConnInfo& connInfo) override {
+    (void)connInfo;
+    if (!bleConnected || bridgeMode != BRIDGE_MODE_BLE || bleSessionGen != bridgeBleSessionGen) return;
+    std::string val = pCharacteristic->getValue();
+    if (!val.empty()) {
+      bleBridgePushRxBytes(reinterpret_cast<const uint8_t*>(val.data()), val.size());
+    }
+  }
+};
+
+class SGBridgeTxCallbacks : public NimBLECharacteristicCallbacks {
+  void onSubscribe(NimBLECharacteristic* pCharacteristic, NimBLEConnInfo& connInfo, uint16_t subValue) override {
+    (void)pCharacteristic;
+    (void)connInfo;
+    bleBridgeSubscribed = (subValue != 0);
+    CONSOLE_LOG_PRINTF("BLE bridge TX subscribed=%u\n", (unsigned)subValue);
+  }
+};
+
 static SGServerCallbacks sgBleServerCallbacks;
 static SGRxCallbacks sgBleRxCallbacks;
+static SGBridgeRxCallbacks sgBleBridgeRxCallbacks;
+static SGBridgeTxCallbacks sgBleBridgeTxCallbacks;
 
 void initBleIfNeeded() {
   if (!bleEnabled || bleInitialized) return;
+  if (bleMode == "hid") {
+    NimBLEDevice::init(DEVICE_NAME);
+    NimBLEDevice::setPower(ESP_PWR_LVL_P9);
+    bleServer = NimBLEDevice::createServer();
+    bleServer->setCallbacks(&sgBleServerCallbacks);
+    sgBleHidInitOnServer(bleServer, DEVICE_NAME);
+    bleInitialized = true;
+    Serial.println("BLE 5.0 HID (Keyboard+Mouse+Media) advertising started.");
+    return;
+  }
   if (!bleRingBuf) {
     bleRingBuf = (uint8_t*)allocBigBuffer(BLE_RING_SIZE);
     if (!bleRingBuf) {
@@ -618,6 +970,14 @@ void initBleIfNeeded() {
       return;
     }
   }
+  if (!bleBridgeRingBuf) {
+    bleBridgeRingBuf = (uint8_t*)allocBigBuffer(BLE_BRIDGE_RING_SIZE);
+    if (!bleBridgeRingBuf) {
+      Serial.println("BLE bridge ring buffer alloc failed.");
+      return;
+    }
+  }
+
   NimBLEDevice::init(DEVICE_NAME);
   NimBLEDevice::setMTU(517);
   NimBLEDevice::setPower(ESP_PWR_LVL_P9);
@@ -629,6 +989,10 @@ void initBleIfNeeded() {
   bleTxChar = svc->createCharacteristic(BLE_CHAR_TX_UUID, NIMBLE_PROPERTY::NOTIFY);
   bleRxChar = svc->createCharacteristic(BLE_CHAR_RX_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
   bleRxChar->setCallbacks(&sgBleRxCallbacks);
+  bleBridgeTxChar = svc->createCharacteristic(BLE_BRIDGE_TX_UUID, NIMBLE_PROPERTY::NOTIFY);
+  bleBridgeTxChar->setCallbacks(&sgBleBridgeTxCallbacks);
+  bleBridgeRxChar = svc->createCharacteristic(BLE_BRIDGE_RX_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
+  bleBridgeRxChar->setCallbacks(&sgBleBridgeRxCallbacks);
   svc->start();
 
   NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
@@ -680,25 +1044,122 @@ void sendBleLine(const String& line) {
 }
 
 // ===================== Wi-Fi =====================
+void persistWifiProfiles() {
+  JsonDocument doc;
+  JsonArray arr = doc.to<JsonArray>();
+  for (size_t i = 0; i < savedWifiProfiles.size() && i < MAX_WIFI_PROFILES; i++) {
+    JsonObject o = arr.add<JsonObject>();
+    o["s"] = savedWifiProfiles[i].ssid;
+    o["p"] = savedWifiProfiles[i].pass;
+  }
+  String jsonStr;
+  serializeJson(doc, jsonStr);
+
+  if (!savedWifiProfiles.empty()) {
+    savedWifiSsid = savedWifiProfiles[0].ssid;
+    savedWifiPass = savedWifiProfiles[0].pass;
+  } else {
+    savedWifiSsid = "";
+    savedWifiPass = "";
+  }
+
+  prefs.begin("wifi", false);
+  prefs.putString("ssid", savedWifiSsid);
+  prefs.putString("pass", savedWifiPass);
+  prefs.putString("profiles", jsonStr);
+  prefs.end();
+}
+
 void loadWifiConfig() {
+  savedWifiProfiles.clear();
   prefs.begin("wifi", true);
   savedWifiSsid = prefs.getString("ssid", "");
   savedWifiPass = prefs.getString("pass", "");
+  String profilesJson = prefs.getString("profiles", "");
   prefs.end();
+
+  if (profilesJson.length()) {
+    JsonDocument doc;
+    if (!deserializeJson(doc, profilesJson) && doc.is<JsonArray>()) {
+      for (JsonObject o : doc.as<JsonArray>()) {
+        String s = o["s"] | "";
+        String p = o["p"] | "";
+        if (!s.length()) continue;
+        bool dup = false;
+        for (const auto& existing : savedWifiProfiles) {
+          if (existing.ssid == s) { dup = true; break; }
+        }
+        if (!dup && savedWifiProfiles.size() < MAX_WIFI_PROFILES) {
+          savedWifiProfiles.push_back({s, p});
+        }
+      }
+    }
+  }
+
+  // 兼容旧版单组 NVS 升级：若旧 ssid 不在列表里，自动迁入首位
+  if (savedWifiSsid.length()) {
+    bool found = false;
+    for (const auto& existing : savedWifiProfiles) {
+      if (existing.ssid == savedWifiSsid) { found = true; break; }
+    }
+    if (!found) {
+      savedWifiProfiles.insert(savedWifiProfiles.begin(), {savedWifiSsid, savedWifiPass});
+      if (savedWifiProfiles.size() > MAX_WIFI_PROFILES) savedWifiProfiles.resize(MAX_WIFI_PROFILES);
+      persistWifiProfiles();
+    }
+  } else if (!savedWifiProfiles.empty()) {
+    savedWifiSsid = savedWifiProfiles[0].ssid;
+    savedWifiPass = savedWifiProfiles[0].pass;
+  }
+
   Serial.print("Saved Wi-Fi SSID: ");
-  Serial.println(savedWifiSsid.length() ? savedWifiSsid : "(empty)");
+  Serial.print(savedWifiSsid.length() ? savedWifiSsid : "(empty)");
+  Serial.print(" | profiles=");
+  Serial.println((unsigned)savedWifiProfiles.size());
 }
 
 void saveWifiConfig(const String& ssid, const String& pass) {
-  prefs.begin("wifi", false);
-  prefs.putString("ssid", ssid);
-  prefs.putString("pass", pass);
-  prefs.end();
-  savedWifiSsid = ssid;
-  savedWifiPass = pass;
+  if (!ssid.length()) return;
+  for (auto it = savedWifiProfiles.begin(); it != savedWifiProfiles.end(); ++it) {
+    if (it->ssid == ssid) {
+      savedWifiProfiles.erase(it);
+      break;
+    }
+  }
+  savedWifiProfiles.insert(savedWifiProfiles.begin(), {ssid, pass});
+  if (savedWifiProfiles.size() > MAX_WIFI_PROFILES) {
+    savedWifiProfiles.resize(MAX_WIFI_PROFILES);
+  }
+  persistWifiProfiles();
+}
+
+bool findWifiProfilePass(const String& ssid, String& outPass) {
+  for (const auto& item : savedWifiProfiles) {
+    if (item.ssid == ssid) {
+      outPass = item.pass;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool removeWifiProfile(const String& ssid) {
+  bool removed = false;
+  for (auto it = savedWifiProfiles.begin(); it != savedWifiProfiles.end(); ++it) {
+    if (it->ssid == ssid) {
+      savedWifiProfiles.erase(it);
+      removed = true;
+      break;
+    }
+  }
+  if (removed) {
+    persistWifiProfiles();
+  }
+  return removed;
 }
 
 void clearWifiConfig() {
+  savedWifiProfiles.clear();
   prefs.begin("wifi", false);
   prefs.clear();
   prefs.end();
@@ -724,6 +1185,22 @@ void setRuntimeDefaults() {
   rgbBrightness = DEFAULT_RGB_BRIGHTNESS;
   bridgeBaud = DEFAULT_BRIDGE_BAUD;
   bridgeAutoStart = false;
+  usbProfile = "standard";
+  usbVid = 0;
+  usbPid = 0;
+  usbManufacturer = "";
+  usbProduct = "";
+  usbSerialNum = "";
+  bleMode = "nus";
+  hidTarget = "usb";
+  autoFixCapsLock = true;
+  hidLedChannelEnabled = false;
+  mdnsHost = "sgduck";
+  wolDefaultMac = "";
+  webhookUrl = "";
+  webhookMethod = "POST";
+  webhookBody = "{\"source\":\"sg_duck\",\"event\":\"trigger\"}";
+  buttonShortAction = "keepalive";
 }
 
 void loadAppSettings() {
@@ -743,9 +1220,33 @@ void loadAppSettings() {
   bleEnabled = prefs.getBool("bleEnabled", DEFAULT_BLE_ENABLED);
   rgbEnabled = prefs.getBool("rgbEnabled", DEFAULT_RGB_ENABLED);
   rgbPin = clampInt(prefs.getInt("rgbPin", DEFAULT_RGB_PIN), 0, 48);
+  if (!isSafeRgbPin(rgbPin)) rgbPin = DEFAULT_RGB_PIN;
   rgbBrightness = clampInt(prefs.getInt("rgbBright", DEFAULT_RGB_BRIGHTNESS), 0, 255);
   bridgeBaud = clampBridgeBaud(prefs.getULong("brBaud", DEFAULT_BRIDGE_BAUD));
   bridgeAutoStart = prefs.getBool("brAuto", false);
+  usbProfile = prefs.getString("usbProf", "standard");
+  if (usbProfile != "standard" && usbProfile != "midi" && usbProfile != "stealth") usbProfile = "standard";
+  usbVid = (uint16_t)prefs.getUShort("usbVid", 0);
+  usbPid = (uint16_t)prefs.getUShort("usbPid", 0);
+  usbManufacturer = prefs.getString("usbMfg", "");
+  usbProduct = prefs.getString("usbProd", "");
+  usbSerialNum = prefs.getString("usbSer", "");
+  bleMode = prefs.getString("bleMode", "nus");
+  if (bleMode != "nus" && bleMode != "hid") bleMode = "nus";
+  hidTarget = prefs.getString("hidTgt", "usb");
+  if (hidTarget != "usb" && hidTarget != "ble" && hidTarget != "both") hidTarget = "usb";
+  autoFixCapsLock = prefs.getBool("fixCaps", true);
+  hidLedChannelEnabled = prefs.getBool("ledChan", false);
+  mdnsHost = prefs.getString("mdnsHost", "sgduck");
+  if (!mdnsHost.length()) mdnsHost = "sgduck";
+  wolDefaultMac = prefs.getString("wolMac", "");
+  webhookUrl = prefs.getString("whUrl", "");
+  webhookMethod = prefs.getString("whMeth", "POST");
+  webhookBody = prefs.getString("whBody", "{\"source\":\"sg_duck\",\"event\":\"trigger\"}");
+  buttonShortAction = prefs.getString("btnAct", "keepalive");
+  if (buttonShortAction != "keepalive" && buttonShortAction != "wol" && buttonShortAction != "webhook") {
+    buttonShortAction = "keepalive";
+  }
   prefs.end();
   if (!isValidKeepAliveAction(keepAliveAction)) keepAliveAction = DEFAULT_KEEP_ALIVE_ACTION;
 }
@@ -769,6 +1270,22 @@ void saveAppSettings() {
   prefs.putInt("rgbBright", rgbBrightness);
   prefs.putULong("brBaud", bridgeBaud);
   prefs.putBool("brAuto", bridgeAutoStart);
+  prefs.putString("usbProf", usbProfile);
+  prefs.putUShort("usbVid", usbVid);
+  prefs.putUShort("usbPid", usbPid);
+  prefs.putString("usbMfg", usbManufacturer);
+  prefs.putString("usbProd", usbProduct);
+  prefs.putString("usbSer", usbSerialNum);
+  prefs.putString("bleMode", bleMode);
+  prefs.putString("hidTgt", hidTarget);
+  prefs.putBool("fixCaps", autoFixCapsLock);
+  prefs.putBool("ledChan", hidLedChannelEnabled);
+  prefs.putString("mdnsHost", mdnsHost);
+  prefs.putString("wolMac", wolDefaultMac);
+  prefs.putString("whUrl", webhookUrl);
+  prefs.putString("whMeth", webhookMethod);
+  prefs.putString("whBody", webhookBody);
+  prefs.putString("btnAct", buttonShortAction);
   prefs.end();
 }
 
@@ -837,6 +1354,27 @@ void handleResetButton() {
         stopSerialBridge("button_bridge_off");
         return;
       }
+      if (buttonShortAction == "wol" && wolDefaultMac.length()) {
+        bool ok = sgSendWakeOnLan(wolDefaultMac);
+        JsonDocument res;
+        res["ok"] = ok;
+        res["type"] = "wol_send";
+        res["mac"] = wolDefaultMac;
+        res["msg"] = ok ? "button_wol_sent" : "button_wol_failed";
+        notifyChannels(serializeResponse(res), true, true);
+        return;
+      }
+      if (buttonShortAction == "webhook" && webhookUrl.length()) {
+        String resp;
+        int code = sgTriggerWebhook(webhookUrl, webhookMethod, webhookBody, &resp);
+        JsonDocument res;
+        res["ok"] = (code >= 200 && code < 400);
+        res["type"] = "webhook_trigger";
+        res["code"] = code;
+        res["msg"] = "button_webhook_triggered";
+        notifyChannels(serializeResponse(res), true, true);
+        return;
+      }
       keepAliveEnabled = !keepAliveEnabled;
       if (!keepAliveEnabled) keepAliveLoopRemaining = 0;
       lastKeepAliveAt = millis();
@@ -849,7 +1387,7 @@ void handleResetButton() {
       res["keepAliveInterval"] = keepAliveIntervalMs / 1000UL;
       res["keepAliveAction"] = keepAliveAction;
       notifyChannels(serializeResponse(res), true, true);
-    } else if (!wasLong && !bridgeActive && heldMs >= RESET_BUTTON_BRIDGE_MIN_MS && heldMs <= RESET_BUTTON_BRIDGE_MAX_MS) {
+    } else if (!wasLong && !bridgeActive && usbCdcRuntimeEnabled && heldMs >= RESET_BUTTON_BRIDGE_MIN_MS && heldMs <= RESET_BUTTON_BRIDGE_MAX_MS) {
       enterSerialBridgeNow();
     }
   }
@@ -868,32 +1406,59 @@ String buildBridgeStatusJson(const char* msg) {
   res["type"] = "bridge_status";
   if (msg && msg[0]) res["msg"] = msg;
   res["bridgeActive"] = bridgeActive;
+  res["bridgeMode"] = bridgeModeName(bridgeMode);
   res["bridgePendingStart"] = bridgePendingStart;
   res["bridgeBaud"] = bridgeBaud;
   res["bridgeAutoStart"] = bridgeAutoStart;
-  res["usbCdcConnected"] = (bool)USBSerial;
+  res["usbCdcConnected"] = usbCdcRuntimeEnabled ? (bool)USBSerial : false;
+  res["bleConnected"] = (bool)bleConnected;
+  res["bleBridgeSubscribed"] = (bool)bleBridgeSubscribed;
   res["bridgeUartToUsbBytes"] = bridgeUartToUsbBytes;
   res["bridgeUsbToUartBytes"] = bridgeUsbToUartBytes;
   res["bridgeUptimeSec"] = bridgeActive ? ((millis() - bridgeStartedAtMs) / 1000UL) : 0;
   return serializeResponse(res);
 }
 
-void enterSerialBridgeNow() {
+void enterSerialBridgeNow(uint8_t mode, bool notifyBleEvent) {
+  if (!usbCdcRuntimeEnabled) {
+    bridgePendingStart = false;
+    bridgePendingMode = BRIDGE_MODE_NONE;
+    return;
+  }
+  if (mode == BRIDGE_MODE_NONE) mode = BRIDGE_MODE_UART;
+  if (mode == BRIDGE_MODE_BLE && (!bleInitialized || !bleConnected || bleMode != "nus" || !bleBridgeTxChar || !bleBridgeRxChar)) {
+    bridgePendingStart = false;
+    bridgePendingMode = BRIDGE_MODE_NONE;
+    return;
+  }
+
   if (isTypingBusy()) stopTypingTask(false, true, nullptr, nullptr);
   if (isMacroBusy()) stopMacroTask(false, true, nullptr, nullptr);
-  Keyboard.releaseAll();
-  Mouse.release(MOUSE_ALL);
-  resetFrameReceiver(serialRx);
+  hidOutKeyReleaseAll();
+  hidOutMouseRelease(MOUSE_ALL);
 
-  Serial.flush();
-  delay(5);
-  if (bridgeBaud != CONSOLE_UART_BAUD) {
-    Serial.updateBaudRate(bridgeBaud);
+  if (mode == BRIDGE_MODE_UART) {
+    resetFrameReceiver(serialRx);
+    Serial.flush();
+    delay(5);
+    if (bridgeBaud != CONSOLE_UART_BAUD) {
+      Serial.updateBaudRate(bridgeBaud);
+    }
+    while (Serial.available() > 0) Serial.read();
+  } else {
+    bleBridgeClearRx();
+    bleBridgeTxPendingLen = 0;
+    bleBridgeTxRetryAtMs = 0;
+    bleBridgeCoalesceStartMs = 0;
   }
-  while (Serial.available() > 0) Serial.read();
   while (USBSerial.available() > 0) USBSerial.read();
 
   bridgePendingStart = false;
+  bridgePendingMode = BRIDGE_MODE_NONE;
+  bridgeUsbTxPendingLen = 0;
+  bridgeUsbTxPendingOff = 0;
+  bridgeBleSessionGen = (mode == BRIDGE_MODE_BLE) ? bleSessionGen : 0;
+  bridgeMode = mode;
   bridgeActive = true;
   bridgeUartToUsbBytes = 0;
   bridgeUsbToUartBytes = 0;
@@ -903,27 +1468,41 @@ void enterSerialBridgeNow() {
   bridgeExitMatchLen = 0;
   bridgeExitMatchStartMs = 0;
 
-  if (bleConnected) {
-    sendBleLine(buildBridgeStatusJson("bridge_started"));
+  if (notifyBleEvent && bleConnected) {
+    sendBleLine(buildBridgeStatusJson(mode == BRIDGE_MODE_BLE ? "ble_bridge_started" : "bridge_started"));
   }
 }
 
-void scheduleSerialBridgeStart(unsigned long delayMs) {
+void scheduleSerialBridgeStart(unsigned long delayMs, uint8_t mode) {
   bridgePendingStart = true;
+  bridgePendingMode = (mode == BRIDGE_MODE_NONE) ? BRIDGE_MODE_UART : mode;
   bridgePendingStartAtMs = millis() + delayMs;
 }
 
 void stopSerialBridge(const char* reason) {
-  if (!bridgeActive && !bridgePendingStart) return;
+  if (!bridgeActive && !bridgePendingStart && bridgeMode == BRIDGE_MODE_NONE) return;
+  bool wasUart = (bridgeMode == BRIDGE_MODE_UART) ||
+                 (bridgePendingStart && bridgePendingMode == BRIDGE_MODE_UART);
   bridgeActive = false;
+  bridgeMode = BRIDGE_MODE_NONE;
+  bridgeBleSessionGen = 0;
   bridgePendingStart = false;
+  bridgePendingMode = BRIDGE_MODE_NONE;
   bridgeExitMatchLen = 0;
+  bridgeUsbTxPendingLen = 0;
+  bridgeUsbTxPendingOff = 0;
+  bleBridgeClearRx();
+  bleBridgeTxPendingLen = 0;
+  bleBridgeTxRetryAtMs = 0;
+  bleBridgeCoalesceStartMs = 0;
 
-  Serial.flush();
-  delay(5);
-  Serial.updateBaudRate(CONSOLE_UART_BAUD);
-  while (Serial.available() > 0) Serial.read();
-  resetFrameReceiver(serialRx);
+  if (wasUart) {
+    Serial.flush();
+    delay(5);
+    Serial.updateBaudRate(CONSOLE_UART_BAUD);
+    while (Serial.available() > 0) Serial.read();
+    resetFrameReceiver(serialRx);
+  }
 
   String payload = buildBridgeStatusJson(reason ? reason : "bridge_stopped");
   if (bleConnected) {
@@ -931,32 +1510,155 @@ void stopSerialBridge(const char* reason) {
   }
 }
 
+bool bridgeFlushUsbTxPending(unsigned long nowMs) {
+  if (bridgeUsbTxPendingOff >= bridgeUsbTxPendingLen) {
+    bridgeUsbTxPendingLen = 0;
+    bridgeUsbTxPendingOff = 0;
+    return true;
+  }
+  if (!usbCdcRuntimeEnabled || !(bool)USBSerial) return false;
+  size_t rem = bridgeUsbTxPendingLen - bridgeUsbTxPendingOff;
+  size_t written = USBSerial.write(bridgeUsbTxPending + bridgeUsbTxPendingOff, rem);
+  bridgeUartToUsbBytes += written;
+  if (written > 0) {
+    bridgeUsbTxPendingOff += written;
+    bridgeLastActivityMs = nowMs;
+  }
+  if (bridgeUsbTxPendingOff >= bridgeUsbTxPendingLen) {
+    bridgeUsbTxPendingLen = 0;
+    bridgeUsbTxPendingOff = 0;
+    return true;
+  }
+  return false;
+}
+
+void bridgeWriteToUsb(const uint8_t* data, size_t len, unsigned long nowMs) {
+  if (!data || len == 0 || !usbCdcRuntimeEnabled || !(bool)USBSerial) return;
+  size_t written = USBSerial.write(data, len);
+  bridgeUartToUsbBytes += written;
+  if (written > 0) bridgeLastActivityMs = nowMs;
+  if (written < len) {
+    size_t rem = len - written;
+    if (rem > sizeof(bridgeUsbTxPending)) rem = sizeof(bridgeUsbTxPending);
+    memcpy(bridgeUsbTxPending, data + written, rem);
+    bridgeUsbTxPendingLen = rem;
+    bridgeUsbTxPendingOff = 0;
+  }
+}
+
 void bridgeFlushExitBufToUsb() {
   if (bridgeExitMatchLen == 0) return;
-  if ((bool)USBSerial) {
-    size_t written = USBSerial.write(bridgeExitBuf, bridgeExitMatchLen);
-    bridgeUartToUsbBytes += written;
-    if (written > 0) bridgeLastActivityMs = millis();
-  }
+  bridgeWriteToUsb(bridgeExitBuf, bridgeExitMatchLen, millis());
   bridgeExitMatchLen = 0;
 }
 
 void processSerialBridge() {
   unsigned long now = millis();
+  if (bleDisconnectedPendingCleanup) {
+    bleDisconnectedPendingCleanup = false;
+    resetFrameReceiver(bleRx);
+    bleBridgeClearRx();
+    bleBridgeTxPendingLen = 0;
+    bleBridgeTxRetryAtMs = 0;
+    bleBridgeCoalesceStartMs = 0;
+    bridgeUsbTxPendingLen = 0;
+    bridgeUsbTxPendingOff = 0;
+    if (bridgeActive && bridgeMode == BRIDGE_MODE_BLE) {
+      stopSerialBridge("ble_disconnected");
+    }
+  }
   if (bridgePendingStart && (long)(now - bridgePendingStartAtMs) >= 0) {
-    enterSerialBridgeNow();
+    enterSerialBridgeNow(bridgePendingMode, true);
     return;
   }
 
-  if (!bridgeActive) {
+  if (!bridgeActive || bridgeMode == BRIDGE_MODE_NONE) {
     // 非透传模式下排空 OTG CDC 避免 TinyUSB RX 队列积压溢出
-    int drain = 256;
-    while (drain-- > 0 && USBSerial.available() > 0) {
-      USBSerial.read();
+    if (usbCdcRuntimeEnabled) {
+      int drain = 256;
+      while (drain-- > 0 && USBSerial.available() > 0) {
+        USBSerial.read();
+      }
     }
     return;
   }
 
+  // ===== 模式 B：BLE 5.0 无线透传 (BLE GATT 6e400004/05 <-> USB OTG CDC) =====
+  if (bridgeMode == BRIDGE_MODE_BLE) {
+    if (!bleConnected || bleSessionGen != bridgeBleSessionGen) {
+      stopSerialBridge("ble_disconnected");
+      return;
+    }
+
+    // 1) BLE RX (控制机) -> USB OTG CDC (目标机)，带背压暂存防丢字节
+    if (usbCdcRuntimeEnabled && (bool)USBSerial) {
+      for (int round = 0; round < 8; round++) {
+        if (!bridgeFlushUsbTxPending(millis())) break;
+        int usbTxFree = USBSerial.availableForWrite();
+        size_t maxPop = (usbTxFree > 0) ? (size_t)usbTxFree : 512;
+        if (maxPop > 512) maxPop = 512;
+        size_t got = bleBridgePopRxBytes(bridgeIoBuf, maxPop);
+        if (got == 0) break;
+        bridgeWriteToUsb(bridgeIoBuf, got, millis());
+        if (bridgeUsbTxPendingLen > 0) break;
+      }
+    }
+
+    // 2) USB OTG CDC (目标机) -> BLE TX Notify (控制机)
+    if (!bleBridgeSubscribed || !bleBridgeTxChar) {
+      return;
+    }
+    uint16_t mtu = bleNegotiatedMtu;
+    size_t maxChunk = (mtu > 23) ? (size_t)(mtu - 3) : 20;
+    if (maxChunk > 244) maxChunk = 244;
+
+    for (int pkt = 0; pkt < 6; pkt++) {
+      unsigned long tNow = millis();
+      if (bleBridgeTxPendingLen > 0) {
+        if ((long)(tNow - bleBridgeTxRetryAtMs) < 0) break;
+        if (bleBridgeTxChar->notify(bleBridgeTxPending, bleBridgeTxPendingLen, bleConnHandle)) {
+          bridgeUsbToUartBytes += bleBridgeTxPendingLen;
+          bleBridgeTxPendingLen = 0;
+          bridgeLastActivityMs = tNow;
+        } else {
+          bleBridgeTxRetryAtMs = tNow + 2;
+          break;
+        }
+      }
+
+      int usbAvail = USBSerial.available();
+      if (usbAvail <= 0) {
+        bleBridgeCoalesceStartMs = 0;
+        break;
+      }
+      if ((size_t)usbAvail < maxChunk) {
+        if (bleBridgeCoalesceStartMs == 0) {
+          bleBridgeCoalesceStartMs = tNow;
+          break;
+        }
+        if ((tNow - bleBridgeCoalesceStartMs) < 3) {
+          break;
+        }
+      }
+      bleBridgeCoalesceStartMs = 0;
+
+      size_t toRead = (size_t)usbAvail;
+      if (toRead > maxChunk) toRead = maxChunk;
+      size_t got = USBSerial.read(bleBridgeTxPending, toRead);
+      if (got == 0) break;
+      if (bleBridgeTxChar->notify(bleBridgeTxPending, got, bleConnHandle)) {
+        bridgeUsbToUartBytes += got;
+        bridgeLastActivityMs = tNow;
+      } else {
+        bleBridgeTxPendingLen = got;
+        bleBridgeTxRetryAtMs = tNow + 2;
+        break;
+      }
+    }
+    return;
+  }
+
+  // ===== 模式 A：有线双串口透传 (CH343 UART0 <-> USB OTG CDC) =====
   if (bridgeExitMatchLen > 0 && (now - bridgeExitMatchStartMs) >= BRIDGE_EXIT_MATCH_TIMEOUT_MS) {
     bridgeFlushExitBufToUsb();
   }
@@ -965,52 +1667,61 @@ void processSerialBridge() {
   for (int round = 0; round < 16; round++) {
     bool moved = false;
 
-    // 1) CH343 UART0 (控制机) -> USB OTG CDC (目标机)
-    int uartAvail = Serial.available();
-    if (uartAvail > 0) {
-      int toRead = uartAvail > (int)sizeof(bridgeIoBuf) ? (int)sizeof(bridgeIoBuf) : uartAvail;
-      size_t got = Serial.readBytes(bridgeIoBuf, toRead);
-      if (got > 0) {
-        moved = true;
-        unsigned long rxNow = millis();
-        bool wasQuiet = (bridgeLastUartRxMs == 0) || ((rxNow - bridgeLastUartRxMs) >= BRIDGE_EXIT_QUIET_MS);
-        bridgeLastUartRxMs = rxNow;
+    // 1) CH343 UART0 (控制机) -> USB OTG CDC (目标机)，背压时暂存未发字节防丢失
+    if (bridgeFlushUsbTxPending(millis())) {
+      int uartAvail = Serial.available();
+      if (uartAvail > 0) {
+        int usbTxFree = (usbCdcRuntimeEnabled && (bool)USBSerial) ? USBSerial.availableForWrite() : (int)sizeof(bridgeIoBuf);
+        int maxRead = (usbTxFree > 0) ? usbTxFree : (int)sizeof(bridgeIoBuf);
+        if (maxRead > (int)sizeof(bridgeIoBuf)) maxRead = (int)sizeof(bridgeIoBuf);
+        int toRead = uartAvail > maxRead ? maxRead : uartAvail;
+        size_t got = Serial.readBytes(bridgeIoBuf, toRead);
+        if (got > 0) {
+          moved = true;
+          unsigned long rxNow = millis();
+          bool wasQuiet = (bridgeLastUartRxMs == 0) || ((rxNow - bridgeLastUartRxMs) >= BRIDGE_EXIT_QUIET_MS);
+          bridgeLastUartRxMs = rxNow;
 
-        if (bridgeExitMatchLen > 0 || (wasQuiet && bridgeIoBuf[0] == (uint8_t)BRIDGE_EXIT_MAGIC[0])) {
-          size_t idx = 0;
-          if (bridgeExitMatchLen == 0) {
-            bridgeExitMatchStartMs = rxNow;
-          }
-          while (idx < got) {
-            uint8_t b = bridgeIoBuf[idx];
-            if (b == (uint8_t)BRIDGE_EXIT_MAGIC[bridgeExitMatchLen]) {
-              bridgeExitBuf[bridgeExitMatchLen++] = b;
-              idx++;
-              if (bridgeExitMatchLen == BRIDGE_EXIT_MAGIC_LEN) {
-                bridgeExitMatchLen = 0;
-                stopSerialBridge("magic_exit");
-                return;
-              }
-            } else {
-              bridgeFlushExitBufToUsb();
-              break;
+          if (bridgeExitMatchLen > 0 || (wasQuiet && bridgeIoBuf[0] == (uint8_t)BRIDGE_EXIT_MAGIC[0])) {
+            size_t idx = 0;
+            if (bridgeExitMatchLen == 0) {
+              bridgeExitMatchStartMs = rxNow;
             }
+            while (idx < got) {
+              uint8_t b = bridgeIoBuf[idx];
+              if (b == (uint8_t)BRIDGE_EXIT_MAGIC[bridgeExitMatchLen]) {
+                bridgeExitBuf[bridgeExitMatchLen++] = b;
+                idx++;
+                if (bridgeExitMatchLen == BRIDGE_EXIT_MAGIC_LEN) {
+                  bridgeExitMatchLen = 0;
+                  stopSerialBridge("magic_exit");
+                  return;
+                }
+              } else {
+                bridgeFlushExitBufToUsb();
+                break;
+              }
+            }
+            if (idx < got && bridgeUsbTxPendingLen == 0) {
+              bridgeWriteToUsb(bridgeIoBuf + idx, got - idx, rxNow);
+            } else if (idx < got) {
+              size_t rem = got - idx;
+              size_t avail = sizeof(bridgeUsbTxPending) - bridgeUsbTxPendingLen;
+              if (rem > avail) rem = avail;
+              if (rem > 0) {
+                memcpy(bridgeUsbTxPending + bridgeUsbTxPendingLen, bridgeIoBuf + idx, rem);
+                bridgeUsbTxPendingLen += rem;
+              }
+            }
+          } else {
+            bridgeWriteToUsb(bridgeIoBuf, got, rxNow);
           }
-          if (idx < got && (bool)USBSerial) {
-            size_t written = USBSerial.write(bridgeIoBuf + idx, got - idx);
-            bridgeUartToUsbBytes += written;
-            if (written > 0) bridgeLastActivityMs = rxNow;
-          }
-        } else if ((bool)USBSerial) {
-          size_t written = USBSerial.write(bridgeIoBuf, got);
-          bridgeUartToUsbBytes += written;
-          if (written > 0) bridgeLastActivityMs = rxNow;
         }
       }
     }
 
     // 2) USB OTG CDC (目标机) -> CH343 UART0 (控制机)
-    int usbAvail = USBSerial.available();
+    int usbAvail = usbCdcRuntimeEnabled ? USBSerial.available() : 0;
     if (usbAvail > 0) {
       int txFree = Serial.availableForWrite();
       if (txFree > 0) {
@@ -1043,6 +1754,13 @@ void startSetupPortal() {
   CONSOLE_LOG_PRINTLN(WiFi.softAPIP());
 }
 
+void stopSetupPortal() {
+  setupPortalActive = false;
+  WiFi.softAPdisconnect(true);
+  WiFi.mode(WIFI_STA);
+  CONSOLE_LOG_PRINTLN("Setup portal stopped manually.");
+}
+
 void startConnectWifiAsync(const String& ssid, const String& pass, bool fallbackPortal, bool notifySerial, bool notifyBle) {
   if (!ssid.length()) {
     if (fallbackPortal) startSetupPortal();
@@ -1064,11 +1782,49 @@ void startConnectWifiAsync(const String& ssid, const String& pass, bool fallback
 
 void connectSavedWifiAsync() {
   loadWifiConfig();
+  wifiAutoFallbackTried = false;
   if (!savedWifiSsid.length()) {
     startSetupPortal();
     return;
   }
   startConnectWifiAsync(savedWifiSsid, savedWifiPass, true, false, false);
+}
+
+bool tryFallbackOtherSavedWifi() {
+  if (wifiAutoFallbackTried || savedWifiProfiles.size() <= 1) return false;
+  wifiAutoFallbackTried = true;
+  WiFi.disconnect(false);
+  delay(80);
+  WiFi.mode(WIFI_STA);
+  WiFi.scanDelete();
+  int n = WiFi.scanNetworks(false, false, false, 120);
+  if (n <= 0) {
+    WiFi.scanDelete();
+    return false;
+  }
+  int bestIdx = -1;
+  int32_t bestRssi = -999;
+  for (int i = 0; i < n; i++) {
+    String s = WiFi.SSID(i);
+    if (!s.length() || s == wifiPendingSsid) continue;
+    int32_t rssi = WiFi.RSSI(i);
+    for (size_t p = 0; p < savedWifiProfiles.size(); p++) {
+      if (savedWifiProfiles[p].ssid == s && rssi > bestRssi) {
+        bestRssi = rssi;
+        bestIdx = (int)p;
+      }
+    }
+  }
+  WiFi.scanDelete();
+  if (bestIdx >= 0) {
+    WifiProfile target = savedWifiProfiles[bestIdx];
+    CONSOLE_LOG_PRINT("Auto-fallback saved Wi-Fi: ");
+    CONSOLE_LOG_PRINTLN(target.ssid);
+    saveWifiConfig(target.ssid, target.pass);
+    startConnectWifiAsync(target.ssid, target.pass, true, false, false);
+    return true;
+  }
+  return false;
 }
 
 void processWifiConnection() {
@@ -1082,6 +1838,8 @@ void processWifiConnection() {
     CONSOLE_LOG_PRINTLN("Wi-Fi connected.");
     CONSOLE_LOG_PRINT("IP address: ");
     CONSOLE_LOG_PRINTLN(WiFi.localIP());
+    sgEnsureMdns(mdnsHost);
+    CONSOLE_LOG_PRINTF("mDNS ready: http://%s.local\n", mdnsHost.c_str());
 
     bool fromSave = wifiNotifySerialResult || wifiNotifyBleResult;
     wifiNotifySerialResult = false;
@@ -1094,6 +1852,7 @@ void processWifiConnection() {
     res["ssid"] = WiFi.SSID();
     res["savedSsid"] = savedWifiSsid;
     res["ip"] = WiFi.localIP().toString();
+    res["mdnsHost"] = mdnsHost;
     res["rssi"] = WiFi.RSSI();
     res["msg"] = "wifi_connected";
     // 无论开机自动连网还是手动配网，连上后均主动向串口与 BLE 广播 IP，便于网页自动回填
@@ -1105,6 +1864,10 @@ void processWifiConnection() {
   if (now - wifiConnectStartedAt >= WIFI_CONNECT_TIMEOUT_MS) {
     wifiConnecting = false;
     CONSOLE_LOG_PRINTLN("Wi-Fi connect timeout.");
+    bool manualNotify = (wifiNotifySerialResult || wifiNotifyBleResult);
+    if (!manualNotify && tryFallbackOtherSavedWifi()) {
+      return;
+    }
     if (wifiFallbackPortalOnFail) {
       startSetupPortal();
     }
@@ -1197,6 +1960,26 @@ String handleWifiScanCommand() {
   return serializeResponse(doc);
 }
 
+String buildWifiProfilesJson(const String& typeName, const String& msgText = "") {
+  JsonDocument doc;
+  doc["ok"] = true;
+  doc["type"] = typeName;
+  if (msgText.length()) doc["msg"] = msgText;
+  String activeSsid = (WiFi.status() == WL_CONNECTED) ? WiFi.SSID() : "";
+  doc["currentSsid"] = activeSsid;
+  doc["savedSsid"] = savedWifiSsid;
+  doc["maxProfiles"] = (unsigned)MAX_WIFI_PROFILES;
+  JsonArray arr = doc["profiles"].to<JsonArray>();
+  for (size_t i = 0; i < savedWifiProfiles.size(); i++) {
+    JsonObject item = arr.add<JsonObject>();
+    item["ssid"] = savedWifiProfiles[i].ssid;
+    item["hasPassword"] = savedWifiProfiles[i].pass.length() > 0;
+    item["connected"] = (activeSsid.length() > 0 && activeSsid == savedWifiProfiles[i].ssid);
+    item["primary"] = (i == 0);
+  }
+  return serializeResponse(doc);
+}
+
 String handleWifiStatusCommand() {
   JsonDocument doc;
   doc["ok"] = true;
@@ -1205,6 +1988,7 @@ String handleWifiStatusCommand() {
   doc["connecting"] = wifiConnecting;
   doc["ssid"] = WiFi.status() == WL_CONNECTED ? WiFi.SSID() : "";
   doc["savedSsid"] = savedWifiSsid;
+  doc["savedProfilesCount"] = (unsigned)savedWifiProfiles.size();
   doc["ip"] = WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : "";
   doc["rssi"] = WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0;
   doc["setupPortalActive"] = setupPortalActive;
@@ -1212,12 +1996,33 @@ String handleWifiStatusCommand() {
   return serializeResponse(doc);
 }
 
+String handleWifiListCommand() {
+  return buildWifiProfilesJson("wifi_list");
+}
+
 String handleWifiSaveCommand(JsonDocument& doc, bool fromSerial, bool fromBle) {
   String ssid = doc["ssid"] | "";
+  ssid.trim();
   String password = doc["password"] | "";
+  bool connectNow = doc["connect"].isNull() ? true : (bool)doc["connect"];
+  bool useSavedIfEmpty = doc["useSaved"] | false;
   if (!ssid.length()) return makeJsonError("wifi_ssid_empty");
+
+  if (!password.length() && useSavedIfEmpty) {
+    String existingPass;
+    if (findWifiProfilePass(ssid, existingPass)) {
+      password = existingPass;
+    }
+  }
+
   saveWifiConfig(ssid, password);
-  startConnectWifiAsync(ssid, password, true, fromSerial, fromBle);
+  if (!connectNow) {
+    return buildWifiProfilesJson("wifi_list", "wifi_profile_saved");
+  }
+
+  wifiAutoFallbackTried = true;
+  // 运行期间手动配网失败不再自动弹出配网热点（热点仅在下电重新上电无可用 Wi-Fi 时自动开启）
+  startConnectWifiAsync(ssid, password, false, fromSerial, fromBle);
 
   JsonDocument res;
   res["ok"] = true;
@@ -1225,9 +2030,64 @@ String handleWifiSaveCommand(JsonDocument& doc, bool fromSerial, bool fromBle) {
   res["connected"] = false;
   res["connecting"] = true;
   res["ssid"] = ssid;
+  res["savedProfilesCount"] = (unsigned)savedWifiProfiles.size();
+  res["setupPortalActive"] = setupPortalActive;
   res["ip"] = "";
   res["msg"] = "wifi_connecting";
   return serializeResponse(res);
+}
+
+String handleWifiConnectSavedCommand(JsonDocument& doc, bool fromSerial, bool fromBle) {
+  String ssid = doc["ssid"] | "";
+  ssid.trim();
+  if (!ssid.length()) return makeJsonError("wifi_ssid_empty");
+  String pass;
+  if (!findWifiProfilePass(ssid, pass)) {
+    return makeJsonError("wifi_profile_not_found");
+  }
+  saveWifiConfig(ssid, pass);
+  wifiAutoFallbackTried = true;
+  startConnectWifiAsync(ssid, pass, false, fromSerial, fromBle);
+
+  JsonDocument res;
+  res["ok"] = true;
+  res["type"] = "wifi_save";
+  res["connected"] = false;
+  res["connecting"] = true;
+  res["ssid"] = ssid;
+  res["savedProfilesCount"] = (unsigned)savedWifiProfiles.size();
+  res["setupPortalActive"] = setupPortalActive;
+  res["ip"] = "";
+  res["msg"] = "wifi_connecting";
+  return serializeResponse(res);
+}
+
+String handleWifiApStopCommand() {
+  stopSetupPortal();
+  JsonDocument doc;
+  doc["ok"] = true;
+  doc["type"] = "wifi_status";
+  doc["connected"] = WiFi.status() == WL_CONNECTED;
+  doc["connecting"] = wifiConnecting;
+  doc["ssid"] = WiFi.status() == WL_CONNECTED ? WiFi.SSID() : "";
+  doc["savedSsid"] = savedWifiSsid;
+  doc["savedProfilesCount"] = (unsigned)savedWifiProfiles.size();
+  doc["ip"] = WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : "";
+  doc["rssi"] = WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0;
+  doc["setupPortalActive"] = false;
+  doc["setupApSsid"] = "";
+  doc["msg"] = "ap_stopped";
+  return serializeResponse(doc);
+}
+
+String handleWifiDeleteCommand(JsonDocument& doc) {
+  String ssid = doc["ssid"] | "";
+  ssid.trim();
+  if (!ssid.length()) return makeJsonError("wifi_ssid_empty");
+  if (!removeWifiProfile(ssid)) {
+    return makeJsonError("wifi_profile_not_found");
+  }
+  return buildWifiProfilesJson("wifi_list", "wifi_profile_deleted");
 }
 
 String handleWifiClearCommand() {
@@ -1236,10 +2096,11 @@ String handleWifiClearCommand() {
   wifiNotifySerialResult = false;
   wifiNotifyBleResult = false;
   WiFi.disconnect(true);
-  startSetupPortal();
+  // 清空 Wi-Fi 配置后不擅自弹出配网热点；断电重新上电时按需自动开启
   JsonDocument doc;
   doc["ok"] = true;
   doc["type"] = "wifi_clear";
+  doc["setupPortalActive"] = setupPortalActive;
   doc["msg"] = "wifi_config_cleared";
   return serializeResponse(doc);
 }
@@ -1328,13 +2189,34 @@ bool executeHidKeyCombo(const String& combo, int holdMs = 45) {
 
   if (count == 0) return false;
   for (int i = 0; i < count; i++) {
-    Keyboard.press(codes[i]);
+    hidOutKeyPress(codes[i]);
     delay(6);
   }
   delay(clampInt(holdMs, 10, 500));
-  Keyboard.releaseAll();
+  hidOutKeyReleaseAll();
   lastKeepAliveAt = millis();
   return true;
+}
+
+uint16_t lookupMediaUsageCode(const String& rawName) {
+  String u = rawName;
+  u.trim();
+  u.toUpperCase();
+  if (u == "VOL_UP" || u == "VOLUME_UP" || u == "VOL+") return CONSUMER_CONTROL_VOLUME_INCREMENT;
+  if (u == "VOL_DOWN" || u == "VOLUME_DOWN" || u == "VOL-") return CONSUMER_CONTROL_VOLUME_DECREMENT;
+  if (u == "MUTE" || u == "VOL_MUTE") return CONSUMER_CONTROL_MUTE;
+  if (u == "PLAY" || u == "PAUSE" || u == "PLAY_PAUSE") return CONSUMER_CONTROL_PLAY_PAUSE;
+  if (u == "NEXT" || u == "SCAN_NEXT") return CONSUMER_CONTROL_SCAN_NEXT;
+  if (u == "PREV" || u == "PREVIOUS" || u == "SCAN_PREVIOUS") return CONSUMER_CONTROL_SCAN_PREVIOUS;
+  if (u == "STOP") return CONSUMER_CONTROL_STOP;
+  if (u == "BRIGHT_UP" || u == "BRIGHTNESS_UP") return CONSUMER_CONTROL_BRIGHTNESS_INCREMENT;
+  if (u == "BRIGHT_DOWN" || u == "BRIGHTNESS_DOWN") return CONSUMER_CONTROL_BRIGHTNESS_DECREMENT;
+  if (u == "SLEEP") return CONSUMER_CONTROL_SLEEP;
+  if (u == "POWER") return CONSUMER_CONTROL_POWER;
+  if (u == "HOME") return CONSUMER_CONTROL_HOME;
+  if (u == "BACK") return CONSUMER_CONTROL_BACK;
+  if (u == "SEARCH") return CONSUMER_CONTROL_SEARCH;
+  return (uint16_t)strtoul(u.c_str(), nullptr, 0);
 }
 
 uint8_t parseMouseButton(const String& btn) {
@@ -1355,7 +2237,7 @@ void moveMouseRelative(int dx, int dy, int wheel = 0) {
     int8_t sx = (int8_t)clampInt(remX, -127, 127);
     int8_t sy = (int8_t)clampInt(remY, -127, 127);
     int8_t sw = (int8_t)clampInt(remW, -127, 127);
-    Mouse.move(sx, sy, sw);
+    hidOutMouseMove(sx, sy, sw);
     remX -= sx;
     remY -= sy;
     remW -= sw;
@@ -1417,7 +2299,7 @@ void finishTypingTask(bool stopped) {
   bool notifyS = typingNotifySerial;
   bool notifyB = typingNotifyBle;
 
-  Keyboard.releaseAll();
+  hidOutKeyReleaseAll();
   if (typingBufPtr) {
     free(typingBufPtr);
     typingBufPtr = nullptr;
@@ -1466,6 +2348,10 @@ void processTypingTask() {
 
   if (typingState == TYPING_COUNTDOWN) {
     CONSOLE_LOG_PRINTLN("Typing start...");
+    if (autoFixCapsLock && hidUseUsb() && (hidLedMask & LED_CAPSLOCK)) {
+      CONSOLE_LOG_PRINTLN("CapsLock ON detected before typing -> auto toggling OFF.");
+      Keyboard.write(KEY_CAPS_LOCK);
+    }
     typingState = TYPING_PRE_DELAY;
     typingNextActionAt = now + 300;
     return;
@@ -1500,16 +2386,16 @@ void processTypingTask() {
   unsigned long waitMs = (unsigned long)charDelayMs;
 
   if (c == '\n') {
-    Keyboard.write(KEY_RETURN);
+    hidOutKeyWrite(KEY_RETURN);
     typingAtLineStart = true;
     typingCharsInChunk = 0;
     waitMs = (unsigned long)lineDelayMs;
   } else if (c == '\t') {
-    Keyboard.write(KEY_TAB);
+    hidOutKeyWrite(KEY_TAB);
     typingCharsInChunk++;
     waitMs = (unsigned long)riskCharDelayMs;
   } else {
-    Keyboard.write((uint8_t)c);
+    hidOutKeyWrite((uint8_t)c);
     typingCharsInChunk++;
     if (isRiskChar(c)) waitMs = (unsigned long)riskCharDelayMs;
     else if (c == ' ') waitMs = (charDelayMs > 0) ? (unsigned long)(charDelayMs + 30) : 0UL;
@@ -1562,8 +2448,8 @@ void finishMacroTask(bool stopped) {
   bool notifyS = macroNotifySerial;
   bool notifyB = macroNotifyBle;
 
-  Keyboard.releaseAll();
-  Mouse.release(MOUSE_ALL);
+  hidOutKeyReleaseAll();
+  hidOutMouseRelease(MOUSE_ALL);
   if (macroBufPtr) {
     free(macroBufPtr);
     macroBufPtr = nullptr;
@@ -1575,6 +2461,7 @@ void finishMacroTask(bool stopped) {
   macroPendingString = "";
   macroPendingStringIdx = 0;
   macroPendingAppendEnter = false;
+  macroWaitLedActive = false;
   macroNotifySerial = false;
   macroNotifyBle = false;
   macroState = MACRO_IDLE;
@@ -1610,26 +2497,43 @@ void stopMacroTask(bool notifySerial, bool notifyBle, size_t* outDone, size_t* o
 void processMacroTask() {
   if (macroState == MACRO_IDLE) return;
   unsigned long now = millis();
+  if (macroWaitLedActive) {
+    uint8_t curBit = (hidLedMask & macroWaitLedMask) ? 1 : 0;
+    bool matched = false;
+    if (macroWaitLedExpect == 0 && curBit == 0) matched = true;
+    else if (macroWaitLedExpect == 1 && curBit == 1) matched = true;
+    else if (macroWaitLedExpect == 2 && curBit != macroWaitLedInitBit) matched = true;
+    if (matched || (long)(now - macroWaitLedDeadlineMs) >= 0) {
+      macroWaitLedActive = false;
+      macroNextAt = now + 20;
+    }
+    return;
+  }
   if ((long)(now - macroNextAt) < 0) return;
 
   if (macroState == MACRO_COUNTDOWN) {
+    unsigned long nextWait = 0;
+    if (autoFixCapsLock && hidUseUsb() && (hidLedMask & LED_CAPSLOCK)) {
+      Keyboard.write(KEY_CAPS_LOCK);
+      nextWait = 200;
+    }
     macroState = MACRO_RUNNING;
-    macroNextAt = now;
+    macroNextAt = now + nextWait;
     return;
   }
 
   if (macroState == MACRO_TYPING_LINE) {
     if (macroPendingStringIdx < macroPendingString.length()) {
       char c = macroPendingString[macroPendingStringIdx++];
-      if (c == '\t') Keyboard.write(KEY_TAB);
-      else if (c != '\r') Keyboard.write((uint8_t)c);
+      if (c == '\t') hidOutKeyWrite(KEY_TAB);
+      else if (c != '\r') hidOutKeyWrite((uint8_t)c);
       unsigned long d = (charDelayMs > 0) ? (unsigned long)charDelayMs : 2UL;
       if (isRiskChar(c) && riskCharDelayMs > (int)d) d = (unsigned long)riskCharDelayMs;
       macroNextAt = millis() + d;
       return;
     }
     if (macroPendingAppendEnter) {
-      Keyboard.write(KEY_RETURN);
+      hidOutKeyWrite(KEY_RETURN);
       macroPendingAppendEnter = false;
       macroNextAt = millis() + (unsigned long)clampInt(lineDelayMs, 20, 1000);
       macroState = MACRO_RUNNING;
@@ -1688,6 +2592,46 @@ void processMacroTask() {
     macroNextAt = now;
     return;
   }
+  if (cmdUp == "WAIT_LED") {
+    // 格式: WAIT_LED <CAPS|NUM|SCROLL> <ON|OFF|TOGGLE> [timeout_ms]
+    arg.trim();
+    int p1 = arg.indexOf(' ');
+    String ledName = (p1 < 0) ? arg : arg.substring(0, p1);
+    String rest = (p1 < 0) ? "TOGGLE" : arg.substring(p1 + 1);
+    rest.trim();
+    int p2 = rest.indexOf(' ');
+    String condStr = (p2 < 0) ? rest : rest.substring(0, p2);
+    int timeoutMs = (p2 < 0) ? 15000 : clampInt(rest.substring(p2 + 1).toInt(), 200, 120000);
+    ledName.toUpperCase();
+    condStr.toUpperCase();
+    uint8_t mask = LED_SCROLLLOCK;
+    if (ledName.startsWith("CAP")) mask = LED_CAPSLOCK;
+    else if (ledName.startsWith("NUM")) mask = LED_NUMLOCK;
+    macroWaitLedMask = mask;
+    macroWaitLedInitBit = (hidLedMask & mask) ? 1 : 0;
+    macroWaitLedExpect = (condStr == "OFF" || condStr == "0") ? 0 : ((condStr == "ON" || condStr == "1") ? 1 : 2);
+    macroWaitLedDeadlineMs = now + (unsigned long)timeoutMs;
+    macroWaitLedActive = true;
+    return;
+  }
+  if (cmdUp == "MEDIA") {
+    uint16_t code = lookupMediaUsageCode(arg);
+    if (code) hidOutMediaTap(code);
+    macroNextAt = millis() + 40;
+    return;
+  }
+  if (cmdUp == "WOL") {
+    arg.trim();
+    sgSendWakeOnLan(arg.length() ? arg : wolDefaultMac);
+    macroNextAt = millis() + 60;
+    return;
+  }
+  if (cmdUp == "WEBHOOK") {
+    arg.trim();
+    sgTriggerWebhook(arg.length() ? arg : webhookUrl, webhookMethod, webhookBody);
+    macroNextAt = millis() + 60;
+    return;
+  }
   if (cmdUp == "KEY" || cmdUp == "COMBO" || cmdUp == "PRESS") {
     arg.trim();
     executeHidKeyCombo(arg, 45);
@@ -1695,8 +2639,8 @@ void processMacroTask() {
     return;
   }
   if (cmdUp == "RELEASE") {
-    Keyboard.releaseAll();
-    Mouse.release(MOUSE_ALL);
+    hidOutKeyReleaseAll();
+    hidOutMouseRelease(MOUSE_ALL);
     macroNextAt = millis() + 20;
     return;
   }
@@ -1708,12 +2652,12 @@ void processMacroTask() {
     sub.toUpperCase();
     rest.trim();
     if (sub == "CLICK") {
-      Mouse.click(parseMouseButton(rest.length() ? rest : "left"));
+      hidOutMouseClick(parseMouseButton(rest.length() ? rest : "left"));
     } else if (sub == "DBLCLICK") {
       uint8_t b = parseMouseButton(rest.length() ? rest : "left");
-      Mouse.click(b);
+      hidOutMouseClick(b);
       delay(60);
-      Mouse.click(b);
+      hidOutMouseClick(b);
     } else if (sub == "MOVE") {
       int sp3 = rest.indexOf(' ');
       if (sp3 > 0) {
@@ -1748,26 +2692,26 @@ bool isValidKeepAliveAction(const String& action) {
 }
 
 void keepAliveShiftOnce() {
-  Keyboard.press(KEY_LEFT_SHIFT);
+  hidOutKeyPress(KEY_LEFT_SHIFT);
   delay(50);
-  Keyboard.release(KEY_LEFT_SHIFT);
+  hidOutKeyRelease(KEY_LEFT_SHIFT);
 }
 
 void keepAliveMouseMoveOnce() {
-  Mouse.move(1, 0);
+  hidOutMouseMove(1, 0, 0);
   delay(40);
-  Mouse.move(-1, 0);
+  hidOutMouseMove(-1, 0, 0);
 }
 
 void keepAliveMouseClickOnce() {
-  Mouse.click(MOUSE_LEFT);
+  hidOutMouseClick(MOUSE_LEFT);
   delay(60);
 }
 
 void keepAliveF5Once() {
-  Keyboard.press(KEY_F5);
+  hidOutKeyPress(KEY_F5);
   delay(60);
-  Keyboard.release(KEY_F5);
+  hidOutKeyRelease(KEY_F5);
 }
 
 void keepAliveClickAndF5Once() {
@@ -1838,6 +2782,261 @@ bool writeMacrosJsonRaw(const String& raw) {
   return written == raw.length();
 }
 
+// ===================== Frame-based OTA & Atomic LittleFS Upload (USB / BLE / WS) =====================
+bool frameOtaActive = false;
+size_t frameOtaExpected = 0;
+size_t frameOtaWritten = 0;
+uint32_t frameOtaNextSeq = 0;
+unsigned long frameOtaLastMs = 0;
+
+bool frameFsActive = false;
+File frameFsFile;
+String frameFsTargetPath = "";
+const char* FRAME_FS_TMP_PATH = "/.__upload.tmp";
+size_t frameFsExpected = 0;
+size_t frameFsWritten = 0;
+uint32_t frameFsNextSeq = 0;
+unsigned long frameFsLastMs = 0;
+
+const unsigned long FRAME_XFER_TIMEOUT_MS = 30000;
+
+void abortFrameOta(const char* reason) {
+  if (frameOtaActive) {
+    Update.abort();
+    CONSOLE_LOG_PRINTF("Frame OTA aborted: %s\n", reason ? reason : "unknown");
+  }
+  frameOtaActive = false;
+  frameOtaExpected = 0;
+  frameOtaWritten = 0;
+  frameOtaNextSeq = 0;
+  otaInProgress = false;
+}
+
+void abortFrameFs(const char* reason) {
+  if (frameFsFile) frameFsFile.close();
+  if (frameFsActive) {
+    if (littleFsMounted && LittleFS.exists(FRAME_FS_TMP_PATH)) {
+      LittleFS.remove(FRAME_FS_TMP_PATH);
+    }
+    CONSOLE_LOG_PRINTF("Frame FS upload aborted: %s\n", reason ? reason : "unknown");
+  }
+  frameFsActive = false;
+  frameFsTargetPath = "";
+  frameFsExpected = 0;
+  frameFsWritten = 0;
+  frameFsNextSeq = 0;
+}
+
+void processFrameTransferTimeouts() {
+  unsigned long now = millis();
+  if (frameOtaActive && (now - frameOtaLastMs > FRAME_XFER_TIMEOUT_MS)) {
+    abortFrameOta("timeout_30s");
+  }
+  if (frameFsActive && (now - frameFsLastMs > FRAME_XFER_TIMEOUT_MS)) {
+    abortFrameFs("timeout_30s");
+  }
+}
+
+String handleFrameOtaCommand(const String& type, JsonDocument& doc) {
+  if (type == "ota_abort") {
+    abortFrameOta("client_abort");
+    return makeJsonOk("ota_aborted");
+  }
+  if (type == "ota_begin") {
+    size_t totalSize = (size_t)(doc["size"] | 0);
+    String md5 = doc["md5"] | "";
+    if (isTypingBusy()) stopTypingTask(false, false, nullptr, nullptr);
+    if (isMacroBusy()) stopMacroTask(false, false, nullptr, nullptr);
+    if (bridgeActive || bridgePendingStart) stopSerialBridge("frame_ota_start");
+    keepAliveLoopRemaining = 0;
+    if (frameOtaActive) abortFrameOta("restart");
+    size_t beginSize = totalSize > 0 ? totalSize : UPDATE_SIZE_UNKNOWN;
+    if (!Update.begin(beginSize, U_FLASH)) {
+      String err = Update.errorString();
+      otaInProgress = false;
+      return makeJsonError(String("ota_begin_failed:") + err);
+    }
+    if (md5.length() == 32) {
+      Update.setMD5(md5.c_str());
+    }
+    otaInProgress = true;
+    frameOtaActive = true;
+    frameOtaExpected = totalSize;
+    frameOtaWritten = 0;
+    frameOtaNextSeq = 0;
+    frameOtaLastMs = millis();
+    CONSOLE_LOG_PRINTF("Frame OTA begin: size=%u\n", (unsigned)totalSize);
+    JsonDocument res;
+    res["ok"] = true;
+    res["type"] = "ota_begin";
+    res["size"] = (unsigned)totalSize;
+    res["msg"] = "ota_ready";
+    return serializeResponse(res);
+  }
+  if (type == "ota_chunk") {
+    if (!frameOtaActive) return makeJsonError("ota_not_active");
+    uint32_t seq = (uint32_t)(doc["seq"] | 0xFFFFFFFFUL);
+    const char* b64 = doc["b64"] | (const char*)nullptr;
+    if (seq != frameOtaNextSeq || !b64) {
+      abortFrameOta("seq_mismatch");
+      return makeJsonError("ota_seq_mismatch");
+    }
+    size_t b64Len = strlen(b64);
+    size_t maxOut = (b64Len * 3) / 4 + 8;
+    uint8_t* rawBuf = (uint8_t*)allocBigBuffer(maxOut);
+    if (!rawBuf) {
+      abortFrameOta("oom");
+      return makeJsonError("ota_oom");
+    }
+    size_t outLen = 0;
+    int rc = mbedtls_base64_decode(rawBuf, maxOut, &outLen, reinterpret_cast<const unsigned char*>(b64), b64Len);
+    if (rc != 0) {
+      free(rawBuf);
+      abortFrameOta("b64_decode");
+      return makeJsonError("ota_b64_decode_failed");
+    }
+    size_t written = Update.write(rawBuf, outLen);
+    free(rawBuf);
+    if (written != outLen) {
+      String err = Update.errorString();
+      abortFrameOta("write_failed");
+      return makeJsonError(String("ota_write_failed:") + err);
+    }
+    frameOtaWritten += written;
+    frameOtaNextSeq++;
+    frameOtaLastMs = millis();
+    JsonDocument res;
+    res["ok"] = true;
+    res["type"] = "ota_chunk";
+    res["seq"] = seq;
+    res["written"] = (unsigned)frameOtaWritten;
+    return serializeResponse(res);
+  }
+  if (type == "ota_end") {
+    if (!frameOtaActive) return makeJsonError("ota_not_active");
+    if (frameOtaExpected > 0 && frameOtaWritten != frameOtaExpected) {
+      abortFrameOta("size_mismatch");
+      return makeJsonError("ota_size_mismatch");
+    }
+    size_t finalBytes = frameOtaWritten;
+    if (!Update.end(true)) {
+      String err = Update.errorString();
+      abortFrameOta("end_failed");
+      return makeJsonError(String("ota_end_failed:") + err);
+    }
+    frameOtaActive = false;
+    otaInProgress = false;
+    CONSOLE_LOG_PRINTF("Frame OTA success: %u bytes, rebooting...\n", (unsigned)finalBytes);
+    scheduleReboot(900);
+    JsonDocument res;
+    res["ok"] = true;
+    res["type"] = "ota_end";
+    res["bytes"] = (unsigned)finalBytes;
+    res["msg"] = "ota_ok_rebooting";
+    return serializeResponse(res);
+  }
+  return makeJsonError("unknown_ota_cmd");
+}
+
+String handleFrameFsCommand(const String& type, JsonDocument& doc) {
+  if (type == "fs_abort") {
+    abortFrameFs("client_abort");
+    return makeJsonOk("fs_aborted");
+  }
+  if (!littleFsMounted) return makeJsonError("littlefs_not_mounted");
+  if (type == "fs_begin") {
+    String name = doc["name"] | "";
+    size_t totalSize = (size_t)(doc["size"] | 0);
+    String target = sanitizeFsUploadName(name);
+    if (!target.length()) return makeJsonError("invalid_path");
+    if (frameFsActive) abortFrameFs("restart");
+    if (LittleFS.exists(FRAME_FS_TMP_PATH)) LittleFS.remove(FRAME_FS_TMP_PATH);
+    frameFsFile = LittleFS.open(FRAME_FS_TMP_PATH, "w");
+    if (!frameFsFile) return makeJsonError("fs_open_tmp_failed");
+    frameFsActive = true;
+    frameFsTargetPath = target;
+    frameFsExpected = totalSize;
+    frameFsWritten = 0;
+    frameFsNextSeq = 0;
+    frameFsLastMs = millis();
+    JsonDocument res;
+    res["ok"] = true;
+    res["type"] = "fs_begin";
+    res["path"] = target;
+    res["msg"] = "fs_ready";
+    return serializeResponse(res);
+  }
+  if (type == "fs_chunk") {
+    if (!frameFsActive || !frameFsFile) return makeJsonError("fs_not_active");
+    uint32_t seq = (uint32_t)(doc["seq"] | 0xFFFFFFFFUL);
+    const char* b64 = doc["b64"] | (const char*)nullptr;
+    if (seq != frameFsNextSeq || !b64) {
+      abortFrameFs("seq_mismatch");
+      return makeJsonError("fs_seq_mismatch");
+    }
+    size_t b64Len = strlen(b64);
+    size_t maxOut = (b64Len * 3) / 4 + 8;
+    uint8_t* rawBuf = (uint8_t*)allocBigBuffer(maxOut);
+    if (!rawBuf) {
+      abortFrameFs("oom");
+      return makeJsonError("fs_oom");
+    }
+    size_t outLen = 0;
+    int rc = mbedtls_base64_decode(rawBuf, maxOut, &outLen, reinterpret_cast<const unsigned char*>(b64), b64Len);
+    if (rc != 0) {
+      free(rawBuf);
+      abortFrameFs("b64_decode");
+      return makeJsonError("fs_b64_decode_failed");
+    }
+    size_t written = frameFsFile.write(rawBuf, outLen);
+    free(rawBuf);
+    if (written != outLen) {
+      abortFrameFs("write_failed");
+      return makeJsonError("fs_write_failed");
+    }
+    frameFsWritten += written;
+    frameFsNextSeq++;
+    frameFsLastMs = millis();
+    JsonDocument res;
+    res["ok"] = true;
+    res["type"] = "fs_chunk";
+    res["seq"] = seq;
+    res["written"] = (unsigned)frameFsWritten;
+    return serializeResponse(res);
+  }
+  if (type == "fs_end") {
+    if (!frameFsActive) return makeJsonError("fs_not_active");
+    if (frameFsFile) frameFsFile.close();
+    String target = frameFsTargetPath;
+    size_t finalSize = frameFsWritten;
+    if (frameFsExpected > 0 && frameFsWritten != frameFsExpected) {
+      abortFrameFs("size_mismatch");
+      return makeJsonError("fs_size_mismatch");
+    }
+    if (LittleFS.exists(target)) {
+      LittleFS.remove(target);
+    }
+    bool renamed = LittleFS.rename(FRAME_FS_TMP_PATH, target);
+    frameFsActive = false;
+    frameFsTargetPath = "";
+    frameFsExpected = 0;
+    frameFsWritten = 0;
+    frameFsNextSeq = 0;
+    if (!renamed) {
+      if (LittleFS.exists(FRAME_FS_TMP_PATH)) LittleFS.remove(FRAME_FS_TMP_PATH);
+      return makeJsonError("fs_rename_failed");
+    }
+    JsonDocument res;
+    res["ok"] = true;
+    res["type"] = "fs_end";
+    res["path"] = target;
+    res["size"] = (unsigned)finalSize;
+    res["msg"] = "fs_uploaded";
+    return serializeResponse(res);
+  }
+  return makeJsonError("unknown_fs_cmd");
+}
+
 String buildFsListJson() {
   JsonDocument res;
   res["ok"] = true;
@@ -1864,7 +3063,7 @@ String buildFsListJson() {
 }
 
 // ===================== JSON Command =====================
-String handleJsonCommand(JsonDocument& doc, bool allowTyping, bool fromSerial, bool fromBle) {
+String handleJsonCommand(JsonDocument& doc, bool fromSerial, bool fromBle) {
   String type = doc["type"] | "";
 
   if (type == "status") {
@@ -1914,12 +3113,46 @@ String handleJsonCommand(JsonDocument& doc, bool allowTyping, bool fromSerial, b
     res["littleFsUsedKB"] = littleFsMounted ? (LittleFS.usedBytes() / 1024UL) : 0;
     res["maxMessageBytes"] = SERIAL_MAX_MESSAGE_LEN;
     res["bridgeActive"] = bridgeActive;
+    res["bridgeMode"] = bridgeModeName(bridgeMode);
     res["bridgeBaud"] = bridgeBaud;
     res["bridgeAutoStart"] = bridgeAutoStart;
-    res["usbCdcConnected"] = (bool)USBSerial;
+    res["usbCdcConnected"] = usbCdcRuntimeEnabled ? (bool)USBSerial : false;
+    res["bleBridgeSubscribed"] = (bool)bleBridgeSubscribed;
     res["bridgeUartToUsbBytes"] = bridgeUartToUsbBytes;
     res["bridgeUsbToUartBytes"] = bridgeUsbToUartBytes;
     res["bridgeUptimeSec"] = bridgeActive ? ((millis() - bridgeStartedAtMs) / 1000UL) : 0;
+    // V12 Chameleon / BLE HID / LED / MSC / Eco status
+    res["usbProfile"] = usbProfile;
+    res["usbVid"] = usbVid;
+    res["usbPid"] = usbPid;
+    res["usbManufacturer"] = usbManufacturer;
+    res["usbProduct"] = usbProduct;
+    res["usbSerialNum"] = usbSerialNum;
+    res["usbMidiEnabled"] = usbMidiRuntimeEnabled;
+    res["bleMode"] = bleMode;
+    res["bleHidActive"] = sgBleHidActive;
+    res["hidTarget"] = hidTarget;
+    res["hidLedMask"] = (uint8_t)hidLedMask;
+    res["capsLock"] = (bool)(hidLedMask & LED_CAPSLOCK);
+    res["numLock"] = (bool)(hidLedMask & LED_NUMLOCK);
+    res["scrollLock"] = (bool)(hidLedMask & LED_SCROLLLOCK);
+    res["autoFixCapsLock"] = autoFixCapsLock;
+    res["hidLedChannelEnabled"] = hidLedChannelEnabled;
+    res["hidLedRxText"] = getHidLedRxTextCopy();
+    res["mdnsHost"] = mdnsHost;
+    res["wolDefaultMac"] = wolDefaultMac;
+    res["webhookUrl"] = webhookUrl;
+    res["webhookMethod"] = webhookMethod;
+    res["webhookBody"] = webhookBody;
+    res["buttonShortAction"] = buttonShortAction;
+    res["wsPort"] = 81;
+    res["wsClients"] = sgWsActiveCount();
+    res["mscUsbEnabled"] = sgMscUsbRegistered;
+    res["mscAllocated"] = (sgMscDiskBuf != nullptr && sgMscFormatted);
+    res["mscMounted"] = sgMscMounted;
+    res["mscWritable"] = sgMscWritable;
+    res["mscUsedKB"] = sgMscUsedBytes() / 1024UL;
+    res["mscTotalKB"] = (SG_MSC_TOTAL_CLUSTERS * SG_MSC_CLUSTER_BYTES) / 1024UL;
     return serializeResponse(res);
   }
 
@@ -1942,8 +3175,8 @@ String handleJsonCommand(JsonDocument& doc, bool allowTyping, bool fromSerial, b
     }
     if (!doc["rgbEnabled"].isNull()) rgbEnabled = doc["rgbEnabled"].as<bool>();
     if (!doc["rgbPin"].isNull()) {
-      int nextPin = clampInt(doc["rgbPin"].as<int>(), 0, 48);
-      if (nextPin != rgbPin) {
+      int nextPin = doc["rgbPin"].as<int>();
+      if (isSafeRgbPin(nextPin) && nextPin != rgbPin) {
         if (rgbPin > 0) rgbLedWrite((uint8_t)rgbPin, 0, 0, 0);
         rgbPin = nextPin;
         ledLastR = ledLastG = ledLastB = 255;
@@ -1956,13 +3189,61 @@ String handleJsonCommand(JsonDocument& doc, bool allowTyping, bool fromSerial, b
     if (!doc["bridgeBaud"].isNull()) {
       uint32_t nextBaud = clampBridgeBaud(doc["bridgeBaud"].as<uint32_t>());
       bridgeBaud = nextBaud;
-      if (bridgeActive) {
+      if (bridgeActive && bridgeMode == BRIDGE_MODE_UART) {
         Serial.flush();
         Serial.updateBaudRate(bridgeBaud);
       }
     }
     if (!doc["bridgeAutoStart"].isNull()) {
       bridgeAutoStart = doc["bridgeAutoStart"].as<bool>();
+    }
+    if (!doc["usbProfile"].isNull()) {
+      String p = doc["usbProfile"].as<String>();
+      p.toLowerCase();
+      if (p == "standard" || p == "midi" || p == "stealth") usbProfile = p;
+    }
+    if (!doc["usbVid"].isNull()) usbVid = (uint16_t)doc["usbVid"].as<uint32_t>();
+    if (!doc["usbPid"].isNull()) usbPid = (uint16_t)doc["usbPid"].as<uint32_t>();
+    if (!doc["usbManufacturer"].isNull()) usbManufacturer = doc["usbManufacturer"].as<String>();
+    if (!doc["usbProduct"].isNull()) usbProduct = doc["usbProduct"].as<String>();
+    if (!doc["usbSerialNum"].isNull()) usbSerialNum = doc["usbSerialNum"].as<String>();
+    if (!doc["bleMode"].isNull()) {
+      String bm = doc["bleMode"].as<String>();
+      bm.toLowerCase();
+      if (bm == "nus" || bm == "hid") bleMode = bm;
+    }
+    if (!doc["hidTarget"].isNull()) {
+      String ht = doc["hidTarget"].as<String>();
+      ht.toLowerCase();
+      if (ht == "usb" || ht == "ble" || ht == "both") hidTarget = ht;
+    }
+    if (!doc["autoFixCapsLock"].isNull()) autoFixCapsLock = doc["autoFixCapsLock"].as<bool>();
+    if (!doc["hidLedChannelEnabled"].isNull()) {
+      hidLedChannelEnabled = doc["hidLedChannelEnabled"].as<bool>();
+      if (hidLedChannelEnabled) {
+        portENTER_CRITICAL(&hidLedMux);
+        hidLedPrevNumLock = (hidLedMask & LED_NUMLOCK) ? 1 : 0;
+        hidLedRxBitAcc = 0;
+        hidLedRxBitCount = 0;
+        portEXIT_CRITICAL(&hidLedMux);
+      }
+    }
+    if (!doc["mdnsHost"].isNull()) {
+      String mh = doc["mdnsHost"].as<String>();
+      mh.trim();
+      if (mh.length()) {
+        mdnsHost = mh;
+        if (WiFi.status() == WL_CONNECTED) sgEnsureMdns(mdnsHost);
+      }
+    }
+    if (!doc["wolDefaultMac"].isNull()) wolDefaultMac = doc["wolDefaultMac"].as<String>();
+    if (!doc["webhookUrl"].isNull()) webhookUrl = doc["webhookUrl"].as<String>();
+    if (!doc["webhookMethod"].isNull()) webhookMethod = doc["webhookMethod"].as<String>();
+    if (!doc["webhookBody"].isNull()) webhookBody = doc["webhookBody"].as<String>();
+    if (!doc["buttonShortAction"].isNull()) {
+      String ba = doc["buttonShortAction"].as<String>();
+      ba.toLowerCase();
+      if (ba == "keepalive" || ba == "wol" || ba == "webhook") buttonShortAction = ba;
     }
     if (!doc["config"].isNull()) {
       applyTypingConfigFromJson(doc["config"].as<JsonObject>());
@@ -1985,6 +3266,22 @@ String handleJsonCommand(JsonDocument& doc, bool allowTyping, bool fromSerial, b
     res["rgbBrightness"] = rgbBrightness;
     res["bridgeBaud"] = bridgeBaud;
     res["bridgeAutoStart"] = bridgeAutoStart;
+    res["usbProfile"] = usbProfile;
+    res["usbVid"] = usbVid;
+    res["usbPid"] = usbPid;
+    res["usbManufacturer"] = usbManufacturer;
+    res["usbProduct"] = usbProduct;
+    res["usbSerialNum"] = usbSerialNum;
+    res["bleMode"] = bleMode;
+    res["hidTarget"] = hidTarget;
+    res["autoFixCapsLock"] = autoFixCapsLock;
+    res["hidLedChannelEnabled"] = hidLedChannelEnabled;
+    res["mdnsHost"] = mdnsHost;
+    res["wolDefaultMac"] = wolDefaultMac;
+    res["webhookUrl"] = webhookUrl;
+    res["webhookMethod"] = webhookMethod;
+    res["webhookBody"] = webhookBody;
+    res["buttonShortAction"] = buttonShortAction;
     return serializeResponse(res);
   }
 
@@ -1993,26 +3290,70 @@ String handleJsonCommand(JsonDocument& doc, bool allowTyping, bool fromSerial, b
   }
 
   if (type == "bridge_start") {
+    if (!usbCdcRuntimeEnabled) {
+      return makeJsonError("usb_cdc_disabled_in_stealth");
+    }
+    String modeStr = doc["mode"] | "uart";
+    modeStr.toLowerCase();
+    uint8_t reqMode = (modeStr == "ble") ? BRIDGE_MODE_BLE : BRIDGE_MODE_UART;
+
+    if (reqMode == BRIDGE_MODE_BLE) {
+      if (!bleEnabled || !bleInitialized) {
+        return makeJsonError("ble_disabled");
+      }
+      if (bleMode != "nus" || !bleBridgeTxChar || !bleBridgeRxChar) {
+        return makeJsonError("ble_bridge_unavailable_in_hid_mode");
+      }
+      if (!bleConnected) {
+        return makeJsonError("ble_not_connected");
+      }
+      if (bridgeActive && bridgeMode == BRIDGE_MODE_UART) {
+        stopSerialBridge("switch_to_ble");
+      }
+      if (bridgeActive && bridgeMode == BRIDGE_MODE_BLE) {
+        bleBridgeClearRx();
+        bleBridgeTxPendingLen = 0;
+        return buildBridgeStatusJson("ble_bridge_already_active");
+      }
+      // BLE 透传使用独立特征值 6e400004/05，无需等待串口切波特率，立即就绪
+      enterSerialBridgeNow(BRIDGE_MODE_BLE, !fromBle);
+      JsonDocument res;
+      res["ok"] = true;
+      res["type"] = "bridge_start";
+      res["msg"] = "ble_bridge_started";
+      res["bridgeActive"] = true;
+      res["bridgeMode"] = "ble";
+      res["bridgeBaud"] = bridgeBaud;
+      res["usbCdcConnected"] = usbCdcRuntimeEnabled ? (bool)USBSerial : false;
+      res["bleMtu"] = (uint16_t)bleNegotiatedMtu;
+      res["bleBridgeSubscribed"] = (bool)bleBridgeSubscribed;
+      return serializeResponse(res);
+    }
+
     if (!doc["baud"].isNull()) {
       bridgeBaud = clampBridgeBaud(doc["baud"].as<uint32_t>());
     }
     if (doc["save"] | false) {
       saveAppSettings();
     }
-    if (bridgeActive) {
+    if (bridgeActive && bridgeMode == BRIDGE_MODE_BLE) {
+      stopSerialBridge("switch_to_uart");
+    }
+    if (bridgeActive && bridgeMode == BRIDGE_MODE_UART) {
       Serial.flush();
       Serial.updateBaudRate(bridgeBaud);
       return buildBridgeStatusJson("bridge_already_active");
     }
     // 经串口触发时延后 45ms 再切换波特率，确保当前 JSON 回执在 115200 完整发出
-    scheduleSerialBridgeStart(fromSerial ? 45 : 15);
+    scheduleSerialBridgeStart(fromSerial ? 45 : 15, BRIDGE_MODE_UART);
     JsonDocument res;
     res["ok"] = true;
     res["type"] = "bridge_start";
     res["msg"] = "bridge_starting";
     res["bridgeActive"] = true;
+    res["bridgeMode"] = "uart";
     res["bridgeBaud"] = bridgeBaud;
-    res["usbCdcConnected"] = (bool)USBSerial;
+    res["usbCdcConnected"] = usbCdcRuntimeEnabled ? (bool)USBSerial : false;
     return serializeResponse(res);
   }
 
@@ -2025,6 +3366,7 @@ String handleJsonCommand(JsonDocument& doc, bool allowTyping, bool fromSerial, b
     res["type"] = "bridge_stop";
     res["msg"] = "bridge_stopped";
     res["bridgeActive"] = false;
+    res["bridgeMode"] = "none";
     res["bridgeBaud"] = bridgeBaud;
     res["bridgeUartToUsbBytes"] = u2c;
     res["bridgeUsbToUartBytes"] = c2u;
@@ -2033,7 +3375,11 @@ String handleJsonCommand(JsonDocument& doc, bool allowTyping, bool fromSerial, b
 
   if (type == "wifi_scan") return handleWifiScanCommand();
   if (type == "wifi_status") return handleWifiStatusCommand();
+  if (type == "wifi_list") return handleWifiListCommand();
   if (type == "wifi_save") return handleWifiSaveCommand(doc, fromSerial, fromBle);
+  if (type == "wifi_connect") return handleWifiConnectSavedCommand(doc, fromSerial, fromBle);
+  if (type == "wifi_delete") return handleWifiDeleteCommand(doc);
+  if (type == "wifi_ap_stop") return handleWifiApStopCommand();
   if (type == "wifi_clear") return handleWifiClearCommand();
 
   if (type == "reboot") {
@@ -2046,8 +3392,8 @@ String handleJsonCommand(JsonDocument& doc, bool allowTyping, bool fromSerial, b
     bool wasBusy = isAnyHidBusy();
     if (isTypingBusy()) stopTypingTask(false, false, &sent, &total);
     if (isMacroBusy()) stopMacroTask(false, false, &sent, &total);
-    Keyboard.releaseAll();
-    Mouse.release(MOUSE_ALL);
+    hidOutKeyReleaseAll();
+    hidOutMouseRelease(MOUSE_ALL);
     JsonDocument res;
     res["ok"] = true;
     res["type"] = "type_stop";
@@ -2059,14 +3405,15 @@ String handleJsonCommand(JsonDocument& doc, bool allowTyping, bool fromSerial, b
   }
 
   if (type == "type") {
-    if (!allowTyping) return makeJsonError("typing_not_allowed");
     if (isAnyHidBusy()) return makeJsonError("typing_busy");
     const char* textPtr = doc["text"] | (const char*)nullptr;
     size_t textLen = textPtr ? strlen(textPtr) : 0;
     if (!textPtr || textLen == 0) return makeJsonError("empty_text");
     JsonObject config = doc["config"].as<JsonObject>();
-    applyTypingConfigFromJson(config);
-    saveAppSettings();
+    if (!config.isNull()) {
+      applyTypingConfigFromJson(config);
+      saveAppSettings();
+    }
     if (!startTypingTask(textPtr, textLen, fromSerial, fromBle)) {
       return makeJsonError("typing_alloc_or_busy");
     }
@@ -2081,7 +3428,6 @@ String handleJsonCommand(JsonDocument& doc, bool allowTyping, bool fromSerial, b
 
   // ===== 即时组合键 / 单键 =====
   if (type == "hid_key") {
-    if (!allowTyping) return makeJsonError("typing_not_allowed");
     if (isAnyHidBusy()) return makeJsonError("typing_busy");
     String combo = doc["combo"] | "";
     if (!combo.length()) combo = doc["key"] | "";
@@ -2098,15 +3444,14 @@ String handleJsonCommand(JsonDocument& doc, bool allowTyping, bool fromSerial, b
 
   // ===== 实时键盘直通文本（短串无倒计时） =====
   if (type == "hid_text_raw") {
-    if (!allowTyping) return makeJsonError("typing_not_allowed");
     if (isAnyHidBusy()) return makeJsonError("typing_busy");
     String text = doc["text"] | "";
     if (!text.length() || text.length() > 64) return makeJsonError("invalid_raw_text");
     for (size_t i = 0; i < text.length(); i++) {
       char c = text[i];
-      if (c == '\n') Keyboard.write(KEY_RETURN);
-      else if (c == '\t') Keyboard.write(KEY_TAB);
-      else if (c != '\r') Keyboard.write((uint8_t)c);
+      if (c == '\n') hidOutKeyWrite(KEY_RETURN);
+      else if (c == '\t') hidOutKeyWrite(KEY_TAB);
+      else if (c != '\r') hidOutKeyWrite((uint8_t)c);
     }
     lastKeepAliveAt = millis();
     JsonDocument res;
@@ -2115,9 +3460,230 @@ String handleJsonCommand(JsonDocument& doc, bool allowTyping, bool fromSerial, b
     return serializeResponse(res);
   }
 
+  // ===== 实时按键按下/弹起事件（供软件 KVM 硬件级转发） =====
+  if (type == "hid_key_event") {
+    if (isAnyHidBusy()) return makeJsonError("typing_busy");
+    String action = doc["action"] | "tap";
+    action.toLowerCase();
+    if (action == "release_all") {
+      hidOutKeyReleaseAll();
+      hidOutMouseRelease(MOUSE_ALL);
+      return makeJsonOk("released_all");
+    }
+    uint8_t code = (uint8_t)(doc["code"] | 0);
+    if (code == 0) {
+      String keyName = doc["key"] | "";
+      code = lookupHidKeyCode(keyName);
+    }
+    if (code == 0) return makeJsonError("invalid_key");
+    if (action == "press" || action == "down") hidOutKeyPress(code);
+    else if (action == "release" || action == "up") hidOutKeyRelease(code);
+    else hidOutKeyWrite(code);
+    lastKeepAliveAt = millis();
+    JsonDocument res;
+    res["ok"] = true;
+    res["type"] = "hid_key_event";
+    return serializeResponse(res);
+  }
+
+  // ===== 多媒体遥控键（音量/静音/播放暂停/切歌/亮度） =====
+  if (type == "hid_media") {
+    uint16_t usage = (uint16_t)(doc["code"] | 0);
+    if (usage == 0) {
+      String keyName = doc["key"] | "";
+      usage = lookupMediaUsageCode(keyName);
+    }
+    if (usage == 0) return makeJsonError("invalid_media_key");
+    hidOutMediaTap(usage);
+    lastKeepAliveAt = millis();
+    JsonDocument res;
+    res["ok"] = true;
+    res["type"] = "hid_media";
+    res["code"] = usage;
+    return serializeResponse(res);
+  }
+
+  // ===== USB 游戏手柄（摇杆 / 十字键 / 按键） =====
+  if (type == "hid_gamepad") {
+    if (!GamepadPtr) return makeJsonError("gamepad_disabled_in_stealth");
+    String action = doc["action"] | "state";
+    action.toLowerCase();
+    if (action == "press") {
+      int btn = clampInt(doc["button"] | 0, 0, 31);
+      GamepadPtr->pressButton((uint8_t)btn);
+    } else if (action == "release") {
+      int btn = clampInt(doc["button"] | 0, 0, 31);
+      GamepadPtr->releaseButton((uint8_t)btn);
+    } else if (action == "reset") {
+      GamepadPtr->send(0, 0, 0, 0, 0, 0, 0, 0);
+    } else {
+      int8_t lx = (int8_t)clampInt(doc["lx"] | 0, -127, 127);
+      int8_t ly = (int8_t)clampInt(doc["ly"] | 0, -127, 127);
+      int8_t rx = (int8_t)clampInt(doc["rx"] | 0, -127, 127);
+      int8_t ry = (int8_t)clampInt(doc["ry"] | 0, -127, 127);
+      int8_t lt = (int8_t)clampInt(doc["lt"] | 0, -127, 127);
+      int8_t rt = (int8_t)clampInt(doc["rt"] | 0, -127, 127);
+      uint8_t hat = (uint8_t)clampInt(doc["hat"] | 0, 0, 8);
+      uint32_t buttons = doc["buttons"] | 0UL;
+      GamepadPtr->send(lx, ly, rx, ry, lt, rt, hat, buttons);
+    }
+    lastKeepAliveAt = millis();
+    JsonDocument res;
+    res["ok"] = true;
+    res["type"] = "hid_gamepad";
+    return serializeResponse(res);
+  }
+
+  // ===== USB MIDI 打击垫 / 控制器（需将 usbProfile 切为 midi 并重启） =====
+  if (type == "hid_midi") {
+    if (!MidiPtr || !usbMidiRuntimeEnabled) return makeJsonError("midi_profile_not_active");
+    String action = doc["action"] | "note_on";
+    action.toLowerCase();
+    uint8_t ch = (uint8_t)clampInt(doc["channel"] | 1, 1, 16);
+    if (action == "note_on") {
+      uint8_t note = (uint8_t)clampInt(doc["note"] | 60, 0, 127);
+      uint8_t vel = (uint8_t)clampInt(doc["velocity"] | 100, 0, 127);
+      MidiPtr->noteOn(note, vel, ch);
+      int durMs = clampInt(doc["durationMs"] | 0, 0, 2000);
+      if (durMs > 0) {
+        scheduleMidiNoteOff(note, ch, durMs);
+      } else {
+        cancelMidiNoteOff(note, ch);
+      }
+    } else if (action == "note_off") {
+      uint8_t note = (uint8_t)clampInt(doc["note"] | 60, 0, 127);
+      cancelMidiNoteOff(note, ch);
+      MidiPtr->noteOff(note, 0, ch);
+    } else if (action == "cc") {
+      uint8_t cc = (uint8_t)clampInt(doc["cc"] | 1, 0, 127);
+      uint8_t val = (uint8_t)clampInt(doc["value"] | 0, 0, 127);
+      MidiPtr->controlChange(cc, val, ch);
+    } else if (action == "program") {
+      uint8_t prog = (uint8_t)clampInt(doc["program"] | 0, 0, 127);
+      MidiPtr->programChange(prog, ch);
+    } else {
+      return makeJsonError("invalid_midi_action");
+    }
+    JsonDocument res;
+    res["ok"] = true;
+    res["type"] = "hid_midi";
+    return serializeResponse(res);
+  }
+
+  // ===== HID LED 反向信道查询 / 清空 =====
+  if (type == "hid_led_status" || type == "hid_led_clear") {
+    if (type == "hid_led_clear") {
+      portENTER_CRITICAL(&hidLedMux);
+      hidLedRxLen = 0;
+      hidLedRxBuf[0] = '\0';
+      hidLedRxBitAcc = 0;
+      hidLedRxBitCount = 0;
+      portEXIT_CRITICAL(&hidLedMux);
+    }
+    JsonDocument res;
+    res["ok"] = true;
+    res["type"] = "hid_led_status";
+    res["hidLedMask"] = (uint8_t)hidLedMask;
+    res["capsLock"] = (bool)(hidLedMask & LED_CAPSLOCK);
+    res["numLock"] = (bool)(hidLedMask & LED_NUMLOCK);
+    res["scrollLock"] = (bool)(hidLedMask & LED_SCROLLLOCK);
+    res["changeCount"] = (uint32_t)hidLedChangeCount;
+    res["autoFixCapsLock"] = autoFixCapsLock;
+    res["hidLedChannelEnabled"] = hidLedChannelEnabled;
+    res["hidLedRxText"] = getHidLedRxTextCopy();
+    return serializeResponse(res);
+  }
+
+  // ===== PSRAM 瞬时虚拟 U 盘（断电即焚 USBMSC） =====
+  if (type == "msc_status") {
+    return sgMscBuildStatusJson("msc_status");
+  }
+  if (type == "msc_mount") {
+    bool writable = doc["writable"] | false;
+    if (!sgMscMount(writable)) return makeJsonError("msc_mount_failed");
+    return sgMscBuildStatusJson("msc_mounted");
+  }
+  if (type == "msc_eject") {
+    sgMscEject();
+    return sgMscBuildStatusJson("msc_ejected");
+  }
+  if (type == "msc_wipe") {
+    sgMscWipe();
+    return sgMscBuildStatusJson("msc_wiped");
+  }
+  if (type == "msc_delete") {
+    String name = doc["name"] | "";
+    if (!name.length()) return makeJsonError("msc_name_empty");
+    if (!sgMscDeleteFile(name)) return makeJsonError("msc_file_not_found");
+    return sgMscBuildStatusJson("msc_deleted");
+  }
+  if (type == "msc_put") {
+    String name = doc["name"] | "";
+    const char* b64 = doc["b64"] | (const char*)nullptr;
+    if (!name.length() || !b64) return makeJsonError("msc_invalid_args");
+    size_t b64Len = strlen(b64);
+    size_t maxOut = (b64Len * 3) / 4 + 8;
+    uint8_t* rawBuf = (uint8_t*)allocBigBuffer(maxOut);
+    if (!rawBuf) return makeJsonError("msc_oom");
+    size_t outLen = 0;
+    int rc = mbedtls_base64_decode(rawBuf, maxOut, &outLen, reinterpret_cast<const unsigned char*>(b64), b64Len);
+    if (rc != 0) {
+      free(rawBuf);
+      return makeJsonError("msc_b64_decode_failed");
+    }
+    String savedName;
+    bool ok = sgMscPutFile(name, rawBuf, outLen, &savedName);
+    free(rawBuf);
+    if (!ok) return makeJsonError("msc_write_failed");
+    if (doc["mount"] | false) {
+      sgMscMount(doc["writable"] | false);
+    }
+    return sgMscBuildStatusJson("msc_file_written");
+  }
+
+  // ===== Wake-on-LAN / Webhook =====
+  if (type == "wol_send") {
+    String mac = doc["mac"] | wolDefaultMac;
+    String ip = doc["ip"] | "255.255.255.255";
+    uint16_t port = (uint16_t)clampInt(doc["port"] | 9, 1, 65535);
+    if (!mac.length()) return makeJsonError("wol_mac_empty");
+    if (doc["save"] | false) {
+      wolDefaultMac = mac;
+      saveAppSettings();
+    }
+    bool ok = sgSendWakeOnLan(mac, ip, port);
+    JsonDocument res;
+    res["ok"] = ok;
+    res["type"] = "wol_send";
+    res["mac"] = mac;
+    res["msg"] = ok ? "wol_packet_sent" : "wol_send_failed";
+    return serializeResponse(res);
+  }
+
+  if (type == "webhook_trigger") {
+    String url = doc["url"] | webhookUrl;
+    String method = doc["method"] | webhookMethod;
+    String body = doc["body"] | webhookBody;
+    if (!url.length()) return makeJsonError("webhook_url_empty");
+    if (doc["save"] | false) {
+      webhookUrl = url;
+      webhookMethod = method;
+      webhookBody = body;
+      saveAppSettings();
+    }
+    String resp;
+    int code = sgTriggerWebhook(url, method, body, &resp);
+    JsonDocument res;
+    res["ok"] = (code >= 200 && code < 400);
+    res["type"] = "webhook_trigger";
+    res["code"] = code;
+    res["response"] = resp;
+    res["msg"] = (code > 0) ? "webhook_done" : "webhook_failed";
+    return serializeResponse(res);
+  }
+
   // ===== 虚拟触控板 / 实时鼠标 =====
   if (type == "hid_mouse") {
-    if (!allowTyping) return makeJsonError("typing_not_allowed");
     if (isAnyHidBusy()) return makeJsonError("typing_busy");
     String action = doc["action"] | "move";
     String btnName = doc["button"] | "left";
@@ -2129,18 +3695,18 @@ String handleJsonCommand(JsonDocument& doc, bool allowTyping, bool fromSerial, b
     if (action == "move") {
       moveMouseRelative(dx, dy, wheel);
     } else if (action == "click") {
-      Mouse.click(btn);
+      hidOutMouseClick(btn);
       lastKeepAliveAt = millis();
     } else if (action == "dblclick") {
-      Mouse.click(btn);
+      hidOutMouseClick(btn);
       delay(55);
-      Mouse.click(btn);
+      hidOutMouseClick(btn);
       lastKeepAliveAt = millis();
     } else if (action == "press") {
-      Mouse.press(btn);
+      hidOutMousePress(btn);
       lastKeepAliveAt = millis();
     } else if (action == "release") {
-      Mouse.release(btn);
+      hidOutMouseRelease(btn);
       lastKeepAliveAt = millis();
     } else if (action == "scroll") {
       moveMouseRelative(0, 0, wheel);
@@ -2156,7 +3722,6 @@ String handleJsonCommand(JsonDocument& doc, bool allowTyping, bool fromSerial, b
 
   // ===== 简易 DuckyScript 宏执行 =====
   if (type == "macro_run") {
-    if (!allowTyping) return makeJsonError("typing_not_allowed");
     if (isAnyHidBusy()) return makeJsonError("typing_busy");
     const char* scriptPtr = doc["script"] | (const char*)nullptr;
     size_t scriptLen = scriptPtr ? strlen(scriptPtr) : 0;
@@ -2200,6 +3765,13 @@ String handleJsonCommand(JsonDocument& doc, bool allowTyping, bool fromSerial, b
     res["msg"] = "macros_saved";
     res["bytes"] = raw.length();
     return serializeResponse(res);
+  }
+
+  if (type == "ota_begin" || type == "ota_chunk" || type == "ota_end" || type == "ota_abort") {
+    return handleFrameOtaCommand(type, doc);
+  }
+  if (type == "fs_begin" || type == "fs_chunk" || type == "fs_end" || type == "fs_abort") {
+    return handleFrameFsCommand(type, doc);
   }
 
   // ===== LittleFS 文件列表 / 删除 =====
@@ -2270,7 +3842,7 @@ void processFramedJsonMessage(char* payload, size_t len, bool isBle) {
   }
 
   bool silent = doc["silent"] | false;
-  String result = handleJsonCommand(doc, true, !isBle, isBle);
+  String result = handleJsonCommand(doc, !isBle, isBle);
   free(payload);
   if (!silent) {
     sendChannelLine(isBle, result);
@@ -2574,6 +4146,165 @@ void handleFsListHttp() {
   sendHttpJson(buildFsListJson(), 200);
 }
 
+// ===================== PSRAM 瞬时 U 盘 HTTP 上传/下载接口 =====================
+void handleMscListHttp() {
+  if (!isHttpTokenAuthorized()) {
+    sendHttpJson(makeJsonError("unauthorized"), 401);
+    return;
+  }
+  sendHttpJson(sgMscBuildStatusJson("msc_list"), 200);
+}
+
+static const size_t SG_MSC_UPLOAD_INIT_CAP = 64 * 1024;
+static const size_t SG_MSC_UPLOAD_MAX_CAP = 3900 * 1024;
+
+void handleMscUploadData() {
+  HTTPUpload& upload = server.upload();
+  if (upload.status == UPLOAD_FILE_START) {
+    sgMscUploadOk = false;
+    sgMscUploadErr = "";
+    sgMscUploadLen = 0;
+    sgMscUploadCap = 0;
+    sgMscUploadName = server.hasArg("name") ? server.arg("name") : upload.filename;
+    if (!isHttpTokenAuthorized()) {
+      sgMscUploadErr = "unauthorized";
+      return;
+    }
+    if (sgMscUploadBuf) {
+      free(sgMscUploadBuf);
+      sgMscUploadBuf = nullptr;
+    }
+    // 按需从 64 KB 递增扩容至最高 ~3.8 MB，避免小文件也一次性占满 PSRAM
+    sgMscUploadCap = SG_MSC_UPLOAD_INIT_CAP;
+    sgMscUploadBuf = (uint8_t*)allocBigBuffer(sgMscUploadCap);
+    if (!sgMscUploadBuf) {
+      sgMscUploadCap = 0;
+      sgMscUploadErr = "psram_oom";
+      return;
+    }
+    sgMscUploadOk = true;
+  } else if (upload.status == UPLOAD_FILE_WRITE) {
+    if (sgMscUploadOk && sgMscUploadBuf) {
+      size_t needed = sgMscUploadLen + upload.currentSize;
+      if (needed > SG_MSC_UPLOAD_MAX_CAP) {
+        sgMscUploadOk = false;
+        sgMscUploadErr = "file_too_large";
+      } else {
+        if (needed > sgMscUploadCap) {
+          size_t newCap = sgMscUploadCap;
+          while (newCap < needed) {
+            newCap = (newCap >= SG_MSC_UPLOAD_MAX_CAP / 2) ? SG_MSC_UPLOAD_MAX_CAP : (newCap * 2);
+          }
+          uint8_t* grown = (uint8_t*)(psramFound() ? ps_realloc(sgMscUploadBuf, newCap) : realloc(sgMscUploadBuf, newCap));
+          if (!grown) grown = (uint8_t*)realloc(sgMscUploadBuf, newCap);
+          if (!grown) {
+            free(sgMscUploadBuf);
+            sgMscUploadBuf = nullptr;
+            sgMscUploadCap = 0;
+            sgMscUploadOk = false;
+            sgMscUploadErr = "psram_oom";
+            return;
+          }
+          sgMscUploadBuf = grown;
+          sgMscUploadCap = newCap;
+        }
+        memcpy(sgMscUploadBuf + sgMscUploadLen, upload.buf, upload.currentSize);
+        sgMscUploadLen += upload.currentSize;
+      }
+    }
+  } else if (upload.status == UPLOAD_FILE_END) {
+    if (sgMscUploadOk && sgMscUploadBuf) {
+      String saved;
+      if (!sgMscPutFile(sgMscUploadName, sgMscUploadBuf, sgMscUploadLen, &saved)) {
+        sgMscUploadOk = false;
+        sgMscUploadErr = "fat16_write_failed";
+      } else {
+        sgMscUploadName = saved;
+      }
+    }
+    if (sgMscUploadBuf) {
+      free(sgMscUploadBuf);
+      sgMscUploadBuf = nullptr;
+    }
+    sgMscUploadCap = 0;
+  } else if (upload.status == UPLOAD_FILE_ABORTED) {
+    sgMscUploadOk = false;
+    sgMscUploadErr = "upload_aborted";
+    if (sgMscUploadBuf) {
+      free(sgMscUploadBuf);
+      sgMscUploadBuf = nullptr;
+    }
+    sgMscUploadCap = 0;
+  }
+}
+
+void handleMscUploadDone() {
+  if (!isHttpTokenAuthorized()) {
+    sendHttpJson(makeJsonError("unauthorized"), 401);
+    return;
+  }
+  if (!sgMscUploadOk) {
+    sendHttpJson(makeJsonError(sgMscUploadErr.length() ? sgMscUploadErr : "msc_upload_failed"), 400);
+    return;
+  }
+  if (server.hasArg("mount") && server.arg("mount") == "1") {
+    sgMscMount(server.hasArg("writable") && server.arg("writable") == "1");
+  }
+  sendHttpJson(sgMscBuildStatusJson("msc_uploaded"), 200);
+}
+
+void handleMscDownloadHttp() {
+  if (!isHttpTokenAuthorized()) {
+    sendHttpJson(makeJsonError("unauthorized"), 401);
+    return;
+  }
+  String name = server.arg("name");
+  if (!name.length()) {
+    sendHttpJson(makeJsonError("msc_name_empty"), 400);
+    return;
+  }
+  SgMscFileMeta meta;
+  if (!sgMscFindFileMeta(name, &meta)) {
+    sendHttpJson(makeJsonError("msc_file_not_found"), 404);
+    return;
+  }
+  addCorsHeaders();
+  server.sendHeader("Content-Disposition", "attachment; filename=\"" + meta.name83 + "\"");
+  server.setContentLength(meta.size);
+  server.send(200, "application/octet-stream", "");
+  // 逐簇流式发送（512 B 栈缓冲），彻底杜绝 4 MB 双份 PSRAM OOM
+  uint8_t chunkBuf[SG_MSC_CLUSTER_BYTES];
+  uint32_t remaining = meta.size;
+  uint16_t cur = meta.firstCluster;
+  uint32_t guard = 0;
+  while (remaining > 0 && cur >= 2 && cur < SG_MSC_TOTAL_CLUSTERS + 2 && guard++ < SG_MSC_TOTAL_CLUSTERS) {
+    uint16_t next = 0;
+    size_t want = remaining > SG_MSC_CLUSTER_BYTES ? SG_MSC_CLUSTER_BYTES : (size_t)remaining;
+    size_t got = sgMscReadClusterChunk(cur, want, chunkBuf, &next);
+    if (got == 0) break;
+    server.sendContent_P(reinterpret_cast<const char*>(chunkBuf), got);
+    remaining -= (uint32_t)got;
+    cur = next;
+  }
+}
+
+// ===================== WebSocket (Port 81) 消息回调 =====================
+String handleWsJsonMessage(const String& payload, bool& authorized) {
+  JsonDocument doc(&psramAllocator);
+  DeserializationError err = deserializeJson(doc, payload.c_str(), payload.length());
+  if (err) return makeJsonError("json_parse_failed");
+  if (!authorized) {
+    String tok = doc["token"] | "";
+    if (tok != WEB_PASSWORD) {
+      return makeJsonError("unauthorized");
+    }
+    authorized = true;
+  }
+  bool silent = doc["silent"] | false;
+  String result = handleJsonCommand(doc, false, false);
+  return silent ? String("") : result;
+}
+
 // ===================== HTTP Routes =====================
 void sendLoginPage() {
   server.send(200, "text/html; charset=utf-8", LOGIN_HTML);
@@ -2629,7 +4360,7 @@ void handleApiMessage() {
     sendHttpJson(makeJsonError("unauthorized"));
     return;
   }
-  String result = handleJsonCommand(doc, true, false, false);
+  String result = handleJsonCommand(doc, false, false);
   sendHttpJson(result);
 }
 
@@ -2646,7 +4377,7 @@ void handlePortalScan() {
   for (JsonObject item : arr) {
     String ssid = item["ssid"] | "";
     int rssi = item["rssi"] | 0;
-    html += "<p>" + ssid + " ｜ RSSI " + String(rssi) + "</p>";
+    html += "<p>" + htmlEscape(ssid) + " ｜ RSSI " + String(rssi) + "</p>";
   }
   html += "<p><a href='/'>返回</a></p></body></html>";
   server.send(200, "text/html; charset=utf-8", html);
@@ -2667,7 +4398,7 @@ void handlePortalSave() {
   doc["ssid"] = ssid;
   doc["password"] = password;
   String result = handleWifiSaveCommand(doc, false, false);
-  server.send(200, "text/html; charset=utf-8", "<meta charset='utf-8'><p>已提交 Wi-Fi 连接请求，约 5~15 秒内完成连接。</p><pre>" + result + "</pre><p><a href='/'>返回</a></p>");
+  server.send(200, "text/html; charset=utf-8", "<meta charset='utf-8'><p>已提交 Wi-Fi 连接请求，约 5~15 秒内完成连接。</p><pre>" + htmlEscape(result) + "</pre><p><a href='/'>返回</a></p>");
 }
 
 void handlePortalClear() {
@@ -2687,6 +4418,10 @@ void handleNotFound() {
   }
   if (uri == "/index.html") {
     handleRoot();
+    return;
+  }
+  if (!isHttpTokenAuthorized()) {
+    server.send(401, "text/plain; charset=utf-8", "Unauthorized");
     return;
   }
   if (littleFsMounted && uri.length() > 1 && LittleFS.exists(uri)) {
@@ -2711,16 +4446,42 @@ void setup() {
 
   pinMode(RESET_BUTTON_PIN, INPUT_PULLUP);
 
-  // 原生 USB OTG 复合设备：USB CDC (目标机 /dev/ttyACM0) + HID 键盘 + HID 鼠标（零新增网卡）
-  USBSerial.setRxBufferSize(4096);
-  USBSerial.setTxTimeoutMs(20);
-  USBSerial.enableReboot(false);
-  USBSerial.begin();
+  // 先读取 NVS 配置，以便在 USB.begin() 前应用 USB 变色龙身份伪装与接口配置
+  loadAppSettings();
+
+  if (usbVid != 0) USB.VID(usbVid);
+  if (usbPid != 0) USB.PID(usbPid);
+  if (usbManufacturer.length()) USB.manufacturerName(usbManufacturer.c_str());
+  if (usbProduct.length()) USB.productName(usbProduct.c_str());
+  if (usbSerialNum.length()) USB.serialNumber(usbSerialNum.c_str());
+
+  // 原生 USB OTG 复合设备（按 usbProfile 动态组合：standard / midi / stealth）
+  usbCdcRuntimeEnabled = (usbProfile != "stealth");
+  if (usbCdcRuntimeEnabled) {
+    USBSerial.setRxBufferSize(4096);
+    USBSerial.setTxTimeoutMs(20);
+    USBSerial.enableReboot(false);
+    USBSerial.begin();
+  }
+  Keyboard.onEvent(ARDUINO_USB_HID_KEYBOARD_LED_EVENT, onUsbKeyboardLedEvent);
   Keyboard.begin();
   Mouse.begin();
+  ConsumerControl.begin();
+  if (usbProfile != "stealth") {
+    GamepadPtr = new USBHIDGamepad();
+    GamepadPtr->begin();
+  }
+  if (usbProfile == "midi") {
+    MidiPtr = new USBMIDI("SG-DUCK MIDI");
+    MidiPtr->begin();
+    usbMidiRuntimeEnabled = true;
+  } else if (usbProfile == "standard") {
+    sgMscInitUsb();
+  }
   USB.begin();
+  Serial.printf("USB started: profile=%s, VID=0x%04X, PID=0x%04X, bleMode=%s\n",
+                usbProfile.c_str(), (unsigned)usbVid, (unsigned)usbPid, bleMode.c_str());
 
-  loadAppSettings();
   applyRgbColor(0, 60, 220);
 
   littleFsMounted = LittleFS.begin(true);
@@ -2745,16 +4506,23 @@ void setup() {
   server.on("/api/fs/list", HTTP_GET, handleFsListHttp);
   server.on("/api/fs/upload", HTTP_OPTIONS, sendHttpOptions);
   server.on("/api/fs/upload", HTTP_POST, handleFsUploadDone, handleFsUploadData);
+  server.on("/api/msc/list", HTTP_OPTIONS, sendHttpOptions);
+  server.on("/api/msc/list", HTTP_GET, handleMscListHttp);
+  server.on("/api/msc/upload", HTTP_OPTIONS, sendHttpOptions);
+  server.on("/api/msc/upload", HTTP_POST, handleMscUploadDone, handleMscUploadData);
+  server.on("/api/msc/download", HTTP_OPTIONS, sendHttpOptions);
+  server.on("/api/msc/download", HTTP_GET, handleMscDownloadHttp);
   server.on("/portal_scan", HTTP_GET, handlePortalScan);
   server.on("/portal_save", HTTP_POST, handlePortalSave);
-  server.on("/portal_clear", HTTP_GET, handlePortalClear);
+  server.on("/portal_clear", HTTP_POST, handlePortalClear);
   server.onNotFound(handleNotFound);
 
   server.begin();
+  sgWsBegin();
   lastKeepAliveAt = millis();
-  Serial.println("Web server started (ready).");
+  Serial.println("Web server (80) + WebSocket (81) started (ready).");
 
-  if (bridgeAutoStart) {
+  if (bridgeAutoStart && usbCdcRuntimeEnabled) {
     Serial.printf("Bridge auto-start scheduled (%lu bps).\n", (unsigned long)bridgeBaud);
     scheduleSerialBridgeStart(800);
   }
@@ -2765,14 +4533,17 @@ void loop() {
   processSerialBridge();
   processWifiConnection();
   server.handleClient();
-  if (!bridgeActive && !bridgePendingStart) {
+  sgWsProcess(WEB_PASSWORD, handleWsJsonMessage);
+  if (!isUartBridgeClaimed()) {
     handleSerialInput();
   }
   handleBleInput();
   processTypingTask();
   processMacroTask();
+  processPendingMidiNotes();
   processKeepAlive();
   processStatusLed();
+  processFrameTransferTimeouts();
 
   if (rebootScheduled && (long)(millis() - rebootAtMs) >= 0) {
     rebootScheduled = false;
