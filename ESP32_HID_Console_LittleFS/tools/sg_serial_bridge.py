@@ -24,8 +24,10 @@ SG-DUCK 无网卡双机串口/蓝牙桥接工具 (控制机 Windows/Linux <-> �
   - 蓝牙模式（仅控制机）：Python 3.8+ 与 bleak（pip install bleak，Windows 原生 WinRT 免驱动）
 """
 
+import _thread
 import argparse
 import asyncio
+import ctypes
 import getpass
 import hashlib
 import ipaddress
@@ -59,9 +61,19 @@ except ImportError:
 
 try:
     from bleak import BleakClient, BleakScanner
+    try:
+        from bleak.exc import BleakError
+    except ImportError:
+        BleakError = Exception
+    try:
+        from bleak.exc import BleakGATTProtocolError
+    except ImportError:
+        BleakGATTProtocolError = None
 except ImportError:
     BleakClient = None
     BleakScanner = None
+    BleakError = None
+    BleakGATTProtocolError = None
 
 
 # ===================== 常量定义 =====================
@@ -110,9 +122,9 @@ MAX_FRAME_PAYLOAD = 768
 WINDOW_SIZE = 4
 RETRANSMIT_TIMEOUT_SEC = 0.25
 
-# BLE 5.0 无线链路调优参数（兼容有线对端 768 B，避免 BLE 正常 RTT 触发误重传）
+# BLE 5.0 无线链路调优参数（兼容有线对端 768 B；6*460=2.76KB < 3KB，远小于 ESP32 32KB BLE 环形缓冲）
 BLE_MAX_FRAME_PAYLOAD = 460
-BLE_WINDOW_SIZE = 4
+BLE_WINDOW_SIZE = 6
 BLE_RETRANSMIT_TIMEOUT_SEC = 0.65
 
 LINK_HEADER_FMT = ">BBHHH"
@@ -220,8 +232,12 @@ class BleByteStream(ByteStream):
         self.peer_name = self.device_hint
         self.peer_address = ""
         self.mtu = 23
+        self._char_max_write = 0
         self.max_write_chunk = 20
         self._write_count = 0
+        self._data_write_count = 0
+        self._last_write_ts = 0.0
+        self._ble_write_lock: Optional[asyncio.Lock] = None
         self._bridge_started = False
         self._closed = False
         self._disconnected = threading.Event()
@@ -351,7 +367,6 @@ class BleByteStream(ByteStream):
             # 尝试获取协商后的 MTU（Windows WinRT 通常为 247~517）
             mtu = getattr(client, "mtu_size", 23) or 23
             self.mtu = int(mtu)
-            self.max_write_chunk = max(20, min(self.mtu - 3, 244))
 
             services = client.services
             bridge_rx = services.get_characteristic(BLE_BRIDGE_RX_UUID) if services else None
@@ -361,6 +376,9 @@ class BleByteStream(ByteStream):
                     "已连上 SG-DUCK，但未发现 BLE 无线透传特征值 (6e400004/05)。"
                     "请先将开发板固件升级至 v11.1+（含 BLE-CDC 透传支持）。"
                 )
+            char_max = getattr(bridge_rx, "max_write_without_response_size", None)
+            self._char_max_write = int(char_max) if isinstance(char_max, int) and char_max >= 20 else 0
+            self._update_max_write_chunk()
 
             await client.start_notify(BLE_CHAR_TX_UUID, self._on_ctl_notify)
             await client.start_notify(BLE_BRIDGE_TX_UUID, self._on_bridge_notify)
@@ -377,10 +395,10 @@ class BleByteStream(ByteStream):
                 fw_mtu = res.get("bleMtu")
                 if isinstance(fw_mtu, int) and fw_mtu >= 23:
                     self.mtu = min(self.mtu, fw_mtu) if self.mtu > 23 else fw_mtu
-                    self.max_write_chunk = max(20, min(self.mtu - 3, 244))
+                    self._update_max_write_chunk()
                 print(
                     f"[ble] BLE <-> OTG CDC 无线透传已启动 "
-                    f"(usbCdcConnected={res.get('usbCdcConnected')}, MTU={self.mtu})",
+                    f"(usbCdcConnected={res.get('usbCdcConnected')}, MTU={self.mtu}, chunk={self.max_write_chunk} B)",
                     file=sys.stderr,
                 )
         except Exception:
@@ -441,20 +459,80 @@ class BleByteStream(ByteStream):
     def console_request(self, payload: dict, timeout: float = 5.0) -> dict:
         return self._run_coro(self._console_request_async(payload, timeout=timeout), timeout=timeout + 2.0)
 
+    def _update_max_write_chunk(self) -> None:
+        # ESP32 NimBLE 固件默认特征最大属性长度为 BLE_ATT_ATTR_MAX_LEN = 512 B，
+        # BLE_MAX_FRAME_PAYLOAD=460 编码后最大线帧约 475 B；上限 490 B 可令单帧 1 次 GATT Write 完成，
+        # 减少 50% WinRT GATT 写队列压力与 Error 17 概率（兼容 BlueZ < 5.62 char_max==20 quirk）
+        limit = self.mtu - 3
+        if self._char_max_write > 20:
+            limit = min(limit, self._char_max_write)
+        self.max_write_chunk = max(20, min(limit, 490))
+
+    def _is_retryable_write_error(self, err: Exception) -> bool:
+        if self._disconnected.is_set() or not self._client or not self._client.is_connected:
+            return False
+        msg = str(err).lower()
+        if any(k in msg for k in ("not connected", "disconnected", "device is closed", "unreachable")):
+            return False
+        if BleakGATTProtocolError is not None and isinstance(err, BleakGATTProtocolError):
+            return True
+        if BleakError is not None and isinstance(err, BleakError):
+            return True
+        if "insufficient resource" in msg or "gatt protocol error" in msg:
+            return True
+        return False
+
     async def _write_bridge_async(self, data: bytes) -> int:
         if not self._client or not self._client.is_connected or self._disconnected.is_set():
-            raise RuntimeError("BLE 连接已断开")
-        chunk_sz = self.max_write_chunk
-        total = len(data)
-        off = 0
-        while off < total:
-            part = data[off : off + chunk_sz]
-            off += len(part)
-            self._write_count += 1
-            # 每 12 个分片做一次带确认写，对 Windows WinRT BLE 栈做自然信用同步，防止队列溢出丢包
-            use_resp = (self._write_count % 12 == 0)
-            await self._client.write_gatt_char(BLE_BRIDGE_RX_UUID, part, response=use_resp)
-        return total
+            raise EOFError("BLE 连接已断开")
+        if self._ble_write_lock is None:
+            self._ble_write_lock = asyncio.Lock()
+        async with self._ble_write_lock:
+            chunk_sz = self.max_write_chunk
+            total = len(data)
+            off = 0
+            retry_delays = (0.025, 0.060, 0.120, 0.240)
+            while off < total:
+                if not self._client or not self._client.is_connected or self._disconnected.is_set():
+                    raise EOFError("BLE 连接已断开")
+                part = data[off : off + chunk_sz]
+                off += len(part)
+                self._write_count += 1
+                # 仅对批量数据分片周期性带确认写（WinRT 信用同步），不阻塞小 ACK/控制帧
+                if len(part) > 32:
+                    self._data_write_count += 1
+                    use_resp = (self._data_write_count % 12 == 0)
+                else:
+                    use_resp = False
+
+                # 连续 WriteWithoutResponse 保留 2ms 节拍，防止灌满 WinRT 本地 GATT 队列触发 Error 17
+                if not use_resp and self._last_write_ts > 0.0:
+                    gap = time.monotonic() - self._last_write_ts
+                    if gap < 0.002:
+                        await asyncio.sleep(0.002 - gap)
+
+                attempt = 0
+                while True:
+                    if not self._client or not self._client.is_connected or self._disconnected.is_set():
+                        raise EOFError("BLE 连接已断开")
+                    try:
+                        await self._client.write_gatt_char(BLE_BRIDGE_RX_UUID, part, response=use_resp)
+                        self._last_write_ts = time.monotonic()
+                        break
+                    except Exception as e:
+                        if not self._is_retryable_write_error(e) or attempt >= len(retry_delays):
+                            if self._disconnected.is_set() or not self._client or not self._client.is_connected:
+                                raise EOFError(f"BLE 连接已断开: {e}") from e
+                            raise
+                        delay = retry_delays[attempt]
+                        attempt += 1
+                        if self.verbose:
+                            print(
+                                f"[ble] GATT 写入瞬态拥塞 ({e})，{int(delay * 1000)}ms 后第 {attempt}/{len(retry_delays)} 次重试...",
+                                file=sys.stderr,
+                            )
+                        await asyncio.sleep(delay)
+            return total
 
     def read(self, size: int) -> bytes:
         if not self._rx_buf:
@@ -821,6 +899,8 @@ class ReliableSerialLink:
             "crc_errors": 0,
             "tx_bytes": 0,
             "rx_bytes": 0,
+            "acks_sent": 0,
+            "tx_write_errors": 0,
         }
 
         self._rx_thread = threading.Thread(target=self._rx_loop, daemon=True)
@@ -857,14 +937,36 @@ class ReliableSerialLink:
         encoded = cobs_encode(raw + struct.pack(CRC_FMT, crc))
         return encoded + b"\x00"
 
+    @staticmethod
+    def _fatal_io_excs():
+        return (EOFError, OSError) + ((serial.SerialException,) if serial is not None else ())
+
     def _raw_write(self, wire: bytes) -> None:
         with self._write_lock:
             self.stream.write(wire)
             self.stats["tx_bytes"] += len(wire)
 
+    def _safe_rx_write(self, wire: bytes) -> bool:
+        try:
+            self._raw_write(wire)
+            return True
+        except self._fatal_io_excs() as e:
+            if not self._stop.is_set():
+                print(f"[link] 底层链路写入断开: {e}", file=sys.stderr)
+                self._mark_disconnected(e)
+            return False
+        except Exception as e:
+            # 瞬态写异常（如 WinRT BLE Error 17 Insufficient Resource）绝不能杀死 _rx_loop，
+            # 保持接收线程存活以靠后续合并 ACK / 对端超时重传自动恢复
+            self.stats["tx_write_errors"] += 1
+            if not self._stop.is_set() and self.verbose:
+                print(f"[link] 瞬态写回执异常（已忽略，保持链路存活）: {e}", file=sys.stderr)
+            return False
+
     def _send_ack(self, seq_next: int, sid: int) -> None:
         wire = self._pack_frame(FT_ACK, 0, 0, seq_next, sid, b"")
-        self._raw_write(wire)
+        if self._safe_rx_write(wire):
+            self.stats["acks_sent"] += 1
 
     def handshake(self, timeout: float = 5.0) -> bool:
         self._reset_event.clear()
@@ -933,7 +1035,17 @@ class ReliableSerialLink:
             wire = self._pack_frame(FT_DATA, flags, seq, ack, sid, chunk)
             self._tx_window[seq] = (wire, time.monotonic())
             self.stats["tx_frames"] += 1
-        self._raw_write(wire)
+        try:
+            self._raw_write(wire)
+        except self._fatal_io_excs() as e:
+            if not self._stop.is_set():
+                self._mark_disconnected(e)
+            raise
+        except Exception as e:
+            # 帧已登记在 _tx_window，瞬态写失败交给 _retx_loop 自动重传，不中断上层流
+            self.stats["tx_write_errors"] += 1
+            if not self._stop.is_set() and self.verbose:
+                print(f"[link] 瞬态发帧写入异常（将由重传队列自愈）: {e}", file=sys.stderr)
 
     def _retx_loop(self) -> None:
         while not self._stop.is_set():
@@ -971,12 +1083,24 @@ class ReliableSerialLink:
             except Exception:
                 pass
 
+    def _flush_delivers(self, pending_delivers: List[bytes]) -> None:
+        if not pending_delivers:
+            return
+        batch = list(pending_delivers)
+        pending_delivers.clear()
+        for msg in batch:
+            try:
+                self.on_message(msg)
+            except Exception as e:
+                if self.verbose:
+                    print(f"[link] 上层消息回调异常: {e}", file=sys.stderr)
+
     def _rx_loop(self) -> None:
         reasm = bytearray()
-        fatal_excs = (EOFError, OSError) + ((serial.SerialException,) if serial is not None else ())
+        fatal_excs = self._fatal_io_excs()
         while not self._stop.is_set():
             try:
-                data = self.stream.read(1024)
+                data = self.stream.read(4096)
             except fatal_excs as e:
                 if not self._stop.is_set():
                     print(f"[link] 底层链路已断开: {e}", file=sys.stderr)
@@ -991,17 +1115,39 @@ class ReliableSerialLink:
                 continue
             self.stats["rx_bytes"] += len(data)
             self._rx_buf.extend(data)
+            # 批量排空当前缓冲内所有完整帧后，仅发送 1 次累计 FT_ACK（减少 ~75% BLE GATT 写竞争）
+            pending_ack: Optional[Tuple[int, int]] = None
+            pending_delivers: List[bytes] = []
             while True:
                 sep = self._rx_buf.find(b"\x00")
                 if sep < 0:
-                    if len(self._rx_buf) > 8192:
+                    if len(self._rx_buf) > 16384:
                         self._rx_buf.clear()
                     break
                 raw_frame = bytes(self._rx_buf[:sep])
                 del self._rx_buf[: sep + 1]
                 if not raw_frame:
                     continue
-                self._handle_wire_frame(raw_frame, reasm)
+                try:
+                    action, deliver = self._handle_wire_frame(
+                        raw_frame,
+                        reasm,
+                        defer_ack=True,
+                        pre_reset_cb=lambda: self._flush_delivers(pending_delivers),
+                    )
+                except Exception as e:
+                    if not self._stop.is_set() and self.verbose:
+                        print(f"[link] 帧处理异常（已忽略）: {e}", file=sys.stderr)
+                    continue
+                if action == "reset":
+                    pending_ack = None
+                elif isinstance(action, tuple):
+                    pending_ack = action
+                if deliver is not None:
+                    pending_delivers.append(deliver)
+            if pending_ack is not None and not self._stop.is_set():
+                self._send_ack(pending_ack[0], pending_ack[1])
+            self._flush_delivers(pending_delivers)
 
     def _process_ack(self, ack: int) -> None:
         with self._window_cond:
@@ -1016,23 +1162,31 @@ class ReliableSerialLink:
                 self.tx_unacked_seq = ack
                 self._window_cond.notify_all()
 
-    def _handle_wire_frame(self, encoded: bytes, reasm: bytearray) -> None:
+    def _handle_wire_frame(
+        self,
+        encoded: bytes,
+        reasm: bytearray,
+        defer_ack: bool = False,
+        pre_reset_cb=None,
+    ):
         decoded = cobs_decode(encoded)
         if not decoded or len(decoded) < LINK_HEADER_SIZE + CRC_SIZE:
             self.stats["crc_errors"] += 1
-            return
+            return None, None
         body_and_hdr = decoded[:-CRC_SIZE]
         (recv_crc,) = struct.unpack(CRC_FMT, decoded[-CRC_SIZE:])
         calc_crc = zlib.crc32(body_and_hdr) & 0xFFFFFFFF
         if recv_crc != calc_crc:
             self.stats["crc_errors"] += 1
-            return
+            return None, None
 
         ftype, flags, seq, ack, sid = struct.unpack(LINK_HEADER_FMT, body_and_hdr[:LINK_HEADER_SIZE])
         payload = body_and_hdr[LINK_HEADER_SIZE:]
         self.stats["rx_frames"] += 1
 
         if ftype == FT_RESET:
+            if pre_reset_cb is not None:
+                pre_reset_cb()
             with self._window_cond:
                 self.peer_session_id = sid
                 self.rx_expected_seq = 0
@@ -1048,20 +1202,20 @@ class ReliableSerialLink:
                 except Exception as e:
                     if self.verbose:
                         print(f"[link] on_reset 回调异常: {e}", file=sys.stderr)
-            self._raw_write(self._pack_frame(FT_RESET_ACK, 0, 0, 0, my_sid, b""))
-            return
+            self._safe_rx_write(self._pack_frame(FT_RESET_ACK, 0, 0, 0, my_sid, b""))
+            return "reset", None
 
         if ftype == FT_RESET_ACK:
             with self._lock:
                 self.peer_session_id = sid
             self._reset_event.set()
-            return
+            return None, None
 
         if ftype == FT_PING:
             with self._lock:
                 my_sid = self.session_id
-            self._raw_write(self._pack_frame(FT_PONG, 0, seq, 0, my_sid, payload))
-            return
+            self._safe_rx_write(self._pack_frame(FT_PONG, 0, seq, 0, my_sid, payload))
+            return None, None
 
         if ftype == FT_PONG:
             with self._lock:
@@ -1070,11 +1224,11 @@ class ReliableSerialLink:
                     ev, _ = item
                     self._pong_events[seq] = (ev, time.monotonic())
                     ev.set()
-            return
+            return None, None
 
         if ftype == FT_ACK:
             self._process_ack(ack)
-            return
+            return None, None
 
         if ftype == FT_DATA:
             self._process_ack(ack)
@@ -1102,12 +1256,17 @@ class ReliableSerialLink:
                 ack_to_send = self.rx_expected_seq
                 my_sid = self.session_id
 
-            if peer_reset and self.on_reset is not None:
-                try:
-                    self.on_reset()
-                except Exception as e:
-                    if self.verbose:
-                        print(f"[link] on_reset 回调异常: {e}", file=sys.stderr)
+            if peer_reset:
+                if pre_reset_cb is not None:
+                    pre_reset_cb()
+                if self.on_reset is not None:
+                    try:
+                        self.on_reset()
+                    except Exception as e:
+                        if self.verbose:
+                            print(f"[link] on_reset 回调异常: {e}", file=sys.stderr)
+            if defer_ack:
+                return (ack_to_send, my_sid), deliver
             self._send_ack(ack_to_send, my_sid)
             if deliver is not None:
                 try:
@@ -1115,6 +1274,9 @@ class ReliableSerialLink:
                 except Exception as e:
                     if self.verbose:
                         print(f"[link] 上层消息回调异常: {e}", file=sys.stderr)
+            return None, None
+
+        return None, None
 
 
 # ===================== 多路复用 TCP 隧道（支持并发 SSH / SCP / 双向多端口 / SOCKS5） =====================
@@ -2629,6 +2791,159 @@ def run_selftest() -> None:
     finally:
         busy_s.close()
 
+    # 11) 测试 _rx_loop 内 _send_ack 遇到瞬态写异常（如 WinRT Error 17）时不崩死且能自愈
+    class _TransientWriteFailStream(_LossyPipeStream):
+        def __init__(self, rx_q: queue.Queue, tx_q: queue.Queue, fail_writes: int = 2):
+            super().__init__(rx_q, tx_q, drop_rate=0.0)
+            self.fail_writes = fail_writes
+            self.write_calls = 0
+
+        def write(self, data: bytes) -> int:
+            self.write_calls += 1
+            if self.write_calls <= self.fail_writes:
+                raise RuntimeError("GATT Protocol Error: Insufficient Resource (17)")
+            return super().write(data)
+
+    q_tr_a: queue.Queue = queue.Queue()
+    q_tr_b: queue.Queue = queue.Queue()
+    s_tr_tx = _LossyPipeStream(q_tr_b, q_tr_a, drop_rate=0.0)
+    s_tr_rx = _TransientWriteFailStream(q_tr_a, q_tr_b, fail_writes=2)
+    rx_msgs: List[bytes] = []
+    rx_done = threading.Event()
+
+    def _on_tr_msg(m: bytes) -> None:
+        rx_msgs.append(m)
+        if len(rx_msgs) >= 4:
+            rx_done.set()
+
+    tr_rx_link = ReliableSerialLink(s_tr_rx, _on_tr_msg, retransmit_timeout=0.12)
+    tr_tx_link = ReliableSerialLink(s_tr_tx, lambda _: None, retransmit_timeout=0.12)
+    tr_rx_link.start()
+    tr_tx_link.start()
+    try:
+        for i in range(4):
+            tr_tx_link.send_reliable(f"msg-{i}".encode("ascii"), timeout=3.0)
+        assert rx_done.wait(timeout=3.0), f"transient ack recovery failed: got {rx_msgs}"
+        assert tr_tx_link.flush(timeout=3.0), "sender window did not drain after transient ACK errors"
+        assert tr_rx_link._rx_thread.is_alive(), "_rx_loop thread died on transient write error!"
+        assert not tr_rx_link.disconnected.is_set(), "link falsely marked disconnected on transient write error"
+        assert tr_rx_link.stats["tx_write_errors"] >= 2, f"expected >=2 transient write errors, got {tr_rx_link.stats}"
+        assert rx_msgs == [b"msg-0", b"msg-1", b"msg-2", b"msg-3"], f"unexpected msgs: {rx_msgs}"
+        print(
+            f"[PASS] _rx_loop 瞬态写异常不崩溃 + 重传自愈测试通过 "
+            f"(容忍写失败={tr_rx_link.stats['tx_write_errors']} 次, 重传={tr_tx_link.stats['retransmits']} 次)"
+        )
+    finally:
+        tr_tx_link.stop()
+        tr_rx_link.stop()
+
+    # 12) 测试批量帧合并累计 ACK（4 帧同批到达仅回发 1 个累计 FT_ACK）
+    class _BatchStream(ByteStream):
+        def __init__(self, batches: List[bytes]):
+            self._batches = list(batches)
+            self.written: List[bytes] = []
+            self.write_ev = threading.Event()
+
+        def read(self, size: int) -> bytes:
+            if self._batches:
+                return self._batches.pop(0)
+            time.sleep(0.02)
+            return b""
+
+        def write(self, data: bytes) -> int:
+            self.written.append(data)
+            self.write_ev.set()
+            return len(data)
+
+    helper_link = ReliableSerialLink(_BatchStream([]), lambda _: None)
+    four_frames = b"".join(
+        helper_link._pack_frame(FT_DATA, 2, seq, 0, 1234, f"batch-{seq}".encode("ascii"))
+        for seq in range(4)
+    )
+    b_stream = _BatchStream([four_frames])
+    batch_msgs: List[bytes] = []
+    batch_done = threading.Event()
+
+    def _on_batch_msg(m: bytes) -> None:
+        batch_msgs.append(m)
+        if len(batch_msgs) == 4:
+            batch_done.set()
+
+    b_link = ReliableSerialLink(b_stream, _on_batch_msg)
+    b_link.start()
+    try:
+        assert batch_done.wait(timeout=2.0), f"coalesced batch not delivered: {batch_msgs}"
+        assert b_stream.write_ev.wait(timeout=1.0), "coalesced ACK not sent"
+        time.sleep(0.05)
+        assert batch_msgs == [b"batch-0", b"batch-1", b"batch-2", b"batch-3"]
+        assert b_link.rx_expected_seq == 4
+        assert b_link.stats["acks_sent"] == 1 and len(b_stream.written) == 1, (
+            f"expected 1 coalesced ACK for 4 frames, got acks_sent={b_link.stats['acks_sent']}, writes={len(b_stream.written)}"
+        )
+        ack_dec = cobs_decode(b_stream.written[0].rstrip(b"\x00"))
+        assert ack_dec is not None
+        ftype, _fl, _sq, ack_val, _sid = struct.unpack(LINK_HEADER_FMT, ack_dec[:LINK_HEADER_SIZE])
+        assert ftype == FT_ACK and ack_val == 4, f"unexpected coalesced ACK header: ftype={ftype}, ack={ack_val}"
+        print("[PASS] 批量帧合并累计 ACK 测试通过（4 帧同批仅发 1 次 FT_ACK(ack=4)，减少 75% GATT 写）")
+    finally:
+        b_link.stop()
+
+    # 13) 测试 BleByteStream._write_bridge_async 退避重试 (Error 17) 与 MTU 分片计算
+    class _FakeBleClient:
+        def __init__(self, fail_times: int = 2, disconnect_on_fail: bool = False):
+            self.is_connected = True
+            self.fail_times = fail_times
+            self.disconnect_on_fail = disconnect_on_fail
+            self.calls: List[Tuple[str, bytes, bool]] = []
+
+        async def write_gatt_char(self, uuid: str, data: bytes, response: bool = False) -> None:
+            self.calls.append((uuid, bytes(data), response))
+            if len(self.calls) <= self.fail_times:
+                if self.disconnect_on_fail:
+                    self.is_connected = False
+                if BleakGATTProtocolError is not None:
+                    raise BleakGATTProtocolError(17)
+                raise RuntimeError("GATT Protocol Error: Insufficient Resource")
+
+    ble_mock = object.__new__(BleByteStream)
+    ble_mock._disconnected = threading.Event()
+    ble_mock._ble_write_lock = None
+    ble_mock._write_count = 0
+    ble_mock._data_write_count = 0
+    ble_mock._last_write_ts = 0.0
+    ble_mock.verbose = False
+    ble_mock.mtu = 517
+    ble_mock._char_max_write = 514
+    ble_mock._update_max_write_chunk()
+    assert ble_mock.max_write_chunk == 490, f"MTU=517 should yield chunk=490, got {ble_mock.max_write_chunk}"
+    ble_mock.mtu = 247
+    ble_mock._char_max_write = 244
+    ble_mock._update_max_write_chunk()
+    assert ble_mock.max_write_chunk == 244, f"MTU=247 should yield chunk=244, got {ble_mock.max_write_chunk}"
+    ble_mock.mtu = 517
+    ble_mock._char_max_write = 20  # BlueZ < 5.62 quirk should not clamp negotiated MTU=517
+    ble_mock._update_max_write_chunk()
+    assert ble_mock.max_write_chunk == 490, f"BlueZ quirk should not clamp MTU=517, got {ble_mock.max_write_chunk}"
+
+    fake_cli = _FakeBleClient(fail_times=2)
+    ble_mock._client = fake_cli
+    n_written = asyncio.run(ble_mock._write_bridge_async(b"A" * 475))
+    assert n_written == 475 and len(fake_cli.calls) == 3, f"expected 2 retries + 1 success, got calls={len(fake_cli.calls)}"
+    assert len(fake_cli.calls[0][1]) == 475, "475 B BLE frame should fit in a single 490 B GATT write"
+
+    fake_cli_disc = _FakeBleClient(fail_times=5, disconnect_on_fail=True)
+    ble_mock._client = fake_cli_disc
+    ble_mock._ble_write_lock = None
+    got_eof = False
+    try:
+        asyncio.run(ble_mock._write_bridge_async(b"B" * 16))
+    except EOFError:
+        got_eof = True
+    assert got_eof and len(fake_cli_disc.calls) == 1, (
+        f"disconnect during BLE write should abort immediately with EOFError: eof={got_eof}, calls={len(fake_cli_disc.calls)}"
+    )
+    print("[PASS] BleByteStream Error 17 退避重试、单帧 490B 分片与断链即停测试通过")
+
 
 # ===================== 参数解析与入口 =====================
 def parse_listen_spec(spec: str) -> Tuple[str, int, str]:
@@ -2810,6 +3125,60 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _install_win_close_handler():
+    """Windows 下注册 SIGBREAK 与 SetConsoleCtrlHandler，点击窗口 X 关闭时尽量走完清理流程。"""
+    cleanup_done = threading.Event()
+    if os.name != "nt":
+        return cleanup_done, lambda: None
+
+    prev_sigbreak = None
+    sigbreak = getattr(signal, "SIGBREAK", None)
+    if sigbreak is not None:
+        try:
+            def _on_sigbreak(_signum, _frame):
+                raise KeyboardInterrupt("SIGBREAK")
+
+            prev_sigbreak = signal.signal(sigbreak, _on_sigbreak)
+        except Exception:
+            prev_sigbreak = None
+
+    ctrl_cb_ref = None
+    try:
+        kernel32 = ctypes.windll.kernel32
+        HANDLER_TYPE = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_uint)
+
+        def _ctrl_handler(ctrl_type: int) -> bool:
+            # 仅拦截窗口关闭/注销/关机事件（2/5/6）；Ctrl+C(0) 与 Ctrl+Break(1) 交由 Python 信号机制处理
+            if ctrl_type in (2, 5, 6):
+                try:
+                    _thread.interrupt_main()
+                except Exception:
+                    pass
+                cleanup_done.wait(timeout=3.0)
+            return False
+
+        ctrl_cb_ref = HANDLER_TYPE(_ctrl_handler)
+        if not kernel32.SetConsoleCtrlHandler(ctrl_cb_ref, True):
+            ctrl_cb_ref = None
+    except Exception:
+        ctrl_cb_ref = None
+
+    def _uninstall() -> None:
+        cleanup_done.set()
+        if ctrl_cb_ref is not None:
+            try:
+                ctypes.windll.kernel32.SetConsoleCtrlHandler(ctrl_cb_ref, False)
+            except Exception:
+                pass
+        if sigbreak is not None and prev_sigbreak is not None:
+            try:
+                signal.signal(sigbreak, prev_sigbreak)
+            except Exception:
+                pass
+
+    return cleanup_done, _uninstall
+
+
 def main() -> None:
     args = build_arg_parser().parse_args()
 
@@ -2817,6 +3186,7 @@ def main() -> None:
         run_selftest()
         return
 
+    _cleanup_done, _uninstall_ctrl = _install_win_close_handler()
     if args.cmd == "ctl":
         if args.ble:
             token = resolve_ble_token(args.token)
@@ -2841,25 +3211,33 @@ def main() -> None:
                 print(json.dumps(res, ensure_ascii=False, indent=2))
             finally:
                 ble_ctl.close()
+                _uninstall_ctrl()
             return
 
-        if not args.port:
-            raise SystemExit("ctl 请指定 --port <串口> 或 --ble")
-        if args.action == "status":
-            res = sg_console_request(args.port, {"type": "status"})
-            print(json.dumps(res, ensure_ascii=False, indent=2))
-        elif args.action == "start":
-            req_mode = args.mode or "uart"
-            res = sg_console_request(args.port, {"type": "bridge_start", "mode": req_mode, "baud": args.baud, "save": args.save})
-            print(json.dumps(res, ensure_ascii=False, indent=2))
-        elif args.action == "stop":
-            sg_send_exit_magic(args.port, args.baud)
-            time.sleep(0.15)
-            res = sg_console_request(args.port, {"type": "bridge_status"})
-            print(json.dumps(res, ensure_ascii=False, indent=2))
+        try:
+            if not args.port:
+                raise SystemExit("ctl 请指定 --port <串口> 或 --ble")
+            if args.action == "status":
+                res = sg_console_request(args.port, {"type": "status"})
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            elif args.action == "start":
+                req_mode = args.mode or "uart"
+                res = sg_console_request(args.port, {"type": "bridge_start", "mode": req_mode, "baud": args.baud, "save": args.save})
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            elif args.action == "stop":
+                sg_send_exit_magic(args.port, args.baud)
+                time.sleep(0.15)
+                res = sg_console_request(args.port, {"type": "bridge_status"})
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+        finally:
+            _uninstall_ctrl()
         return
 
-    stream = open_transport_stream(args)
+    try:
+        stream = open_transport_stream(args)
+    except BaseException:
+        _uninstall_ctrl()
+        raise
     ep_desc = f"{stream.port} (BLE MTU={stream.mtu})" if args.ble else f"{args.port} @ {args.baud} bps (role={stream.role})"
     try:
         if args.cmd == "ping":
@@ -2970,6 +3348,7 @@ def main() -> None:
         stream.close()
         if not args.ble:
             maybe_exit_auto_bridge(args.port, args.baud, args.role, getattr(args, "auto_bridge", False))
+        _uninstall_ctrl()
 
 
 if __name__ == "__main__":
