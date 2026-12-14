@@ -19,6 +19,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: build-apk-release
+  cancel-in-progress: false
+
 defaults:
   run:
     working-directory: sg_duck_app
@@ -79,26 +83,40 @@ jobs:
       - name: Static analysis check
         run: flutter analyze --no-fatal-infos
 
+      - name: Run unit tests
+        run: flutter test
+
       - name: Build Release APK
         run: flutter build apk --release --build-number=${{ github.run_number }}
 
       - name: Prepare dual-track Release APKs (versioned archive + latest)
+        env:
+          INPUT_TAG: ${{ github.event.inputs.release_tag }}
+          BUILD_NUM: ${{ github.run_number }}
         run: |
           mkdir -p dist
           APP_VER=$(grep -E '^version:' pubspec.yaml | head -n 1 | awk '{print $2}' | cut -d'+' -f1)
           APP_VER="${APP_VER:-1.0.0}"
-          BUILD_NUM="${{ github.run_number }}"
 
-          INPUT_TAG="${{ github.event.inputs.release_tag }}"
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             ARCHIVE_TAG="${GITHUB_REF_NAME}"
           elif [ -n "${INPUT_TAG}" ] && [ "${INPUT_TAG}" != "app-latest" ]; then
+            if [[ "${INPUT_TAG}" == *$'\n'* ]] || ! [[ "${INPUT_TAG}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+              echo "::error::Invalid release_tag '${INPUT_TAG}': must match ^[A-Za-z0-9._-]+$"
+              exit 1
+            fi
             ARCHIVE_TAG="${INPUT_TAG}"
           else
             ARCHIVE_TAG="app-v${APP_VER}-b${BUILD_NUM}"
           fi
 
-          ARCHIVE_APK="SG-DUCK-${ARCHIVE_TAG}.apk"
+          SAFE_TAG="${ARCHIVE_TAG//\//-}"
+          if [[ "${ARCHIVE_TAG}" == *$'\n'* ]] || ! [[ "${SAFE_TAG}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Invalid archive tag '${ARCHIVE_TAG}'"
+            exit 1
+          fi
+
+          ARCHIVE_APK="SG-DUCK-${SAFE_TAG}.apk"
           LATEST_APK="SG-DUCK-latest.apk"
 
           cp build/app/outputs/flutter-apk/app-release.apk "dist/${ARCHIVE_APK}"
@@ -118,8 +136,9 @@ jobs:
           ARCHIVE_PATH="sg_duck_app/dist/${ARCHIVE_APK}"
           LATEST_PATH="sg_duck_app/dist/${LATEST_APK}"
           NOTES_FILE="/tmp/release_notes.md"
+          LATEST_NOTES_FILE="/tmp/release_notes_latest.md"
 
-          python3 - "${ARCHIVE_PATH}" "${NOTES_FILE}" <<'PY'
+          python3 - "${ARCHIVE_PATH}" "${NOTES_FILE}" "${LATEST_NOTES_FILE}" <<'PY'
           import datetime
           import hashlib
           import os
@@ -130,11 +149,13 @@ jobs:
 
           apk_path = Path(sys.argv[1])
           notes_file = Path(sys.argv[2])
+          latest_notes_file = Path(sys.argv[3])
 
           app_ver = os.environ["APP_VER"]
           build_num = os.environ["BUILD_NUM"]
           archive_tag = os.environ["ARCHIVE_TAG"]
           archive_apk = os.environ["ARCHIVE_APK"]
+          latest_apk = os.environ["LATEST_APK"]
           sha_full = os.environ.get("GITHUB_SHA", "")
           sha_short = sha_full[:7]
 
@@ -142,18 +163,54 @@ jobs:
           apk_mb = len(apk_bytes) / (1024 * 1024)
           apk_sha256 = hashlib.sha256(apk_bytes).hexdigest()
 
-          # 查找上一个历史留档 Tag（排除 app-latest 与当前标签）
-          tags_raw = subprocess.check_output(
-              ["git", "tag", "--sort=-creatordate"], text=True
-          ).splitlines()
-          prev_tag = ""
+          # 查找上一个历史留档 Tag（仅限 HEAD~1 祖先，跳过指向 HEAD 的标签；v* 发布优先对比上一个 v*）
+          head_sha = subprocess.check_output(
+              ["git", "rev-parse", "HEAD^{commit}"], text=True
+          ).strip()
+          has_parent = (
+              subprocess.run(
+                  ["git", "rev-parse", "--verify", "HEAD~1"],
+                  stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL,
+              ).returncode
+              == 0
+          )
+          tags_raw = []
+          if has_parent:
+              tags_raw = subprocess.check_output(
+                  ["git", "tag", "--merged", "HEAD~1", "--sort=-creatordate"], text=True
+              ).splitlines()
+
+          def resolve_commit(tag_name: str) -> str:
+              try:
+                  return subprocess.check_output(
+                      ["git", "rev-parse", f"{tag_name}^{{commit}}"],
+                      text=True,
+                      stderr=subprocess.DEVNULL,
+                  ).strip()
+              except subprocess.CalledProcessError:
+                  return ""
+
+          candidates = []
           for t in tags_raw:
               t = t.strip()
               if not t or t in ("app-latest", archive_tag):
                   continue
-              if t.startswith("app-v") or t.startswith("v"):
-                  prev_tag = t
-                  break
+              if not (t.startswith("app-v") or t.startswith("v")):
+                  continue
+              if resolve_commit(t) == head_sha:
+                  continue
+              candidates.append(t)
+
+          is_release_v = archive_tag.startswith("v") and not archive_tag.startswith("app-v")
+          prev_tag = ""
+          if is_release_v:
+              for t in candidates:
+                  if t.startswith("v") and not t.startswith("app-v"):
+                      prev_tag = t
+                      break
+          if not prev_tag and candidates:
+              prev_tag = candidates[0]
 
           log_range = f"{prev_tag}..HEAD" if prev_tag else "-n 15"
           cmd = ["git", "log", "--no-merges", "--pretty=format:%h|%s"]
@@ -226,15 +283,19 @@ jobs:
               "- 首次连接请在「连接」页填写固件 `secrets.h` 中配置的 `WEB_PASSWORD`。",
           ])
 
-          notes_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+          archive_notes = "\n".join(lines) + "\n"
+          notes_file.write_text(archive_notes, encoding="utf-8")
+          latest_notes_file.write_text(archive_notes.replace(archive_apk, latest_apk), encoding="utf-8")
           PY
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          # 轨道 1：逐版本永久留档 Release（不覆盖历史版本）
-          git tag -f "${ARCHIVE_TAG}"
-          git push -f origin "${ARCHIVE_TAG}"
+          # 轨道 1：逐版本永久留档 Release（不覆盖历史版本；由用户 Tag 触发时不覆写原注释/签名 Tag）
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
+            git tag -f "${ARCHIVE_TAG}"
+            git push -f origin "${ARCHIVE_TAG}"
+          fi
           if gh release view "${ARCHIVE_TAG}" >/dev/null 2>&1; then
             gh release upload "${ARCHIVE_TAG}" "${ARCHIVE_PATH}" --clobber
             gh release edit "${ARCHIVE_TAG}" --title "SG-DUCK Android ${ARCHIVE_TAG}" --notes-file "${NOTES_FILE}" --latest
@@ -247,7 +308,7 @@ jobs:
           git push -f origin "app-latest"
           if gh release view "app-latest" >/dev/null 2>&1; then
             gh release upload "app-latest" "${LATEST_PATH}" --clobber
-            gh release edit "app-latest" --title "SG-DUCK Android APK (Latest → ${ARCHIVE_TAG})" --notes-file "${NOTES_FILE}" --latest=false
+            gh release edit "app-latest" --title "SG-DUCK Android APK (Latest → ${ARCHIVE_TAG})" --notes-file "${LATEST_NOTES_FILE}" --latest=false
           else
-            gh release create "app-latest" "${LATEST_PATH}" --title "SG-DUCK Android APK (Latest → ${ARCHIVE_TAG})" --notes-file "${NOTES_FILE}" --latest=false
+            gh release create "app-latest" "${LATEST_PATH}" --title "SG-DUCK Android APK (Latest → ${ARCHIVE_TAG})" --notes-file "${LATEST_NOTES_FILE}" --latest=false
           fi
