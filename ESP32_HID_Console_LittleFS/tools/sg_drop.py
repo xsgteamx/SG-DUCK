@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import json
+import secrets
 import mimetypes
 import os
 import re
@@ -38,8 +40,19 @@ VERSION = "1.0.0"
 DEFAULT_CHUNK_SIZE = 128 * 1024  # 128 KB：兼顾 921600 串口(~1.5s/片) 与 BLE(~6s/片)
 PEER_ONLINE_TTL = 8.0
 MAX_ITEMS = 120
+MAX_UPLOAD_SIZE = 2 * 1024 * 1024 * 1024  # 单文件上限 2 GiB
+MAX_CONCURRENT_UPLOADS = 16
 STALE_UPLOAD_TTL = 3600.0
 _PRUNE_INTERVAL = 300.0
+
+
+def _chmod_private(path: Path, is_dir: bool = False) -> None:
+    if os.name == "nt":
+        return
+    try:
+        os.chmod(path, 0o700 if is_dir else 0o600)
+    except OSError:
+        pass
 
 _ALLOWED_HOST_RE = re.compile(r"^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$", re.IGNORECASE)
 _ALLOWED_ORIGIN_RE = re.compile(r"^http://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$", re.IGNORECASE)
@@ -91,6 +104,8 @@ class DropStore:
         self.inbox_dir.mkdir(parents=True, exist_ok=True)
         self.outbox_dir.mkdir(parents=True, exist_ok=True)
         self.tmp_dir.mkdir(parents=True, exist_ok=True)
+        _chmod_private(self.outbox_dir, is_dir=True)
+        _chmod_private(self.tmp_dir, is_dir=True)
 
         self.local_name = local_name
         self.remote_name = remote_name
@@ -178,8 +193,15 @@ class DropStore:
         tmp = self.state_file.with_suffix(".json.tmp")
         payload = {"rev": self._rev, "items": self._items[:MAX_ITEMS]}
         try:
-            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            data = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, data)
+            finally:
+                os.close(fd)
+            _chmod_private(tmp, is_dir=False)
             os.replace(tmp, self.state_file)
+            _chmod_private(self.state_file, is_dir=False)
         except OSError:
             pass
 
@@ -290,15 +312,19 @@ class DropStore:
             return self._public_item(item, role)
 
     def init_upload(self, role: str, filename: str, size: int) -> Dict[str, Any]:
-        if size < 0:
-            raise ValueError("无效文件大小")
+        if size < 0 or size > MAX_UPLOAD_SIZE:
+            raise ValueError(f"无效或超限文件大小: {size}")
         self.prune_stale_uploads()
         clean_name = sanitize_filename(filename)
-        upload_id = uuid.uuid4().hex[:16]
+        upload_id = secrets.token_hex(16)
         tmp_path = self.tmp_dir / f"{upload_id}.part"
-        tmp_path.write_bytes(b"")
         now = time.time()
         with self._lock:
+            if len(self._uploads) >= MAX_CONCURRENT_UPLOADS:
+                raise ValueError("并发上传会话已达上限，请稍后再试")
+            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            os.close(fd)
+            _chmod_private(tmp_path, is_dir=False)
             self._uploads[upload_id] = {
                 "id": upload_id,
                 "role": role,
@@ -312,11 +338,13 @@ class DropStore:
             }
         return {"uploadId": upload_id, "chunkSize": DEFAULT_CHUNK_SIZE, "filename": clean_name}
 
-    def append_chunk(self, upload_id: str, offset: int, data: bytes) -> Dict[str, Any]:
+    def append_chunk(self, upload_id: str, offset: int, data: bytes, role: Optional[str] = None) -> Dict[str, Any]:
         with self._lock:
             up = self._uploads.get(upload_id)
             if not up:
                 raise KeyError("上传会话不存在或已过期")
+            if role is not None and up["role"] != role:
+                raise PermissionError("跨角色上传会话访问被拒绝")
             if offset < 0 or offset + len(data) > up["size"]:
                 raise ValueError(
                     f"分片越界: offset={offset}, len={len(data)}, size={up['size']}"
@@ -335,11 +363,14 @@ class DropStore:
                 raise ValueError(f"分片偏移不匹配: got={offset}, expected={expected}")
             return {"received": up["received"], "size": up["size"]}
 
-    def finish_upload(self, upload_id: str, client_sha256: str = "") -> Dict[str, Any]:
+    def finish_upload(self, upload_id: str, client_sha256: str = "", role: Optional[str] = None) -> Dict[str, Any]:
         with self._lock:
-            up = self._uploads.pop(upload_id, None)
+            up = self._uploads.get(upload_id)
             if not up:
                 raise KeyError("上传会话不存在")
+            if role is not None and up["role"] != role:
+                raise PermissionError("跨角色上传会话访问被拒绝")
+            self._uploads.pop(upload_id, None)
             tmp_path: Path = up["tmp_path"]
             if up["received"] != up["size"]:
                 tmp_path.unlink(missing_ok=True)
@@ -351,7 +382,7 @@ class DropStore:
 
             role = up["role"]
             peer = self.peer_role(role)
-            # 远端(Windows)发给本机(L25) -> 直接落盘到 L25 inbox；本机发给远端 -> 存入 outbox 待对端保存
+            # 远端(控制机)发给本机(目标机) -> 直接落盘到目标机 inbox；本机发给远端 -> 存入 outbox 待对端保存
             if role == "remote":
                 target_dir = self.inbox_dir
                 saved_hint = f"已自动保存至 {self.local_name}: {self.inbox_dir}"
@@ -385,9 +416,14 @@ class DropStore:
             self._save_state_locked()
             return self._public_item(item, role)
 
-    def cancel_upload(self, upload_id: str) -> None:
+    def cancel_upload(self, upload_id: str, role: Optional[str] = None) -> None:
         with self._lock:
-            up = self._uploads.pop(upload_id, None)
+            up = self._uploads.get(upload_id)
+            if not up:
+                return
+            if role is not None and up["role"] != role:
+                raise PermissionError("跨角色取消上传被拒绝")
+            self._uploads.pop(upload_id, None)
         if up:
             try:
                 up["tmp_path"].unlink(missing_ok=True)
@@ -411,10 +447,12 @@ class DropStore:
                         self._save_state_locked()
                     return
 
-    def delete_item(self, item_id: str, delete_disk: bool = False) -> bool:
+    def delete_item(self, item_id: str, delete_disk: bool = False, caller_role: Optional[str] = None, restrict_remote: bool = False) -> bool:
         with self._lock:
             for idx, it in enumerate(self._items):
                 if it["id"] == item_id:
+                    if restrict_remote and caller_role == "remote" and it.get("fromRole") != "remote":
+                        raise PermissionError("远端无权删除本机创建的记录")
                     self._items.pop(idx)
                     if it["kind"] == "file":
                         p = Path(it.get("path", ""))
@@ -705,8 +743,8 @@ textarea:focus{border-color:var(--teal);box-shadow:0 0 0 3px rgba(0,137,123,.12)
           <div class="item-meta">${escapeHtml(it.sizeText)}${hashShort}</div>
           ${it.savedHint ? `<div class="item-meta">${escapeHtml(it.savedHint)}</div>` : ""}
           <div class="item-actions">
-            <a class="btn btn-primary btn-sm" href="/api/download/${it.id}" download="${escapeHtml(it.filename)}">${saveBtnLabel}</a>
-            <button class="btn btn-ghost btn-sm" data-del="${it.id}">移除记录</button>
+            <a class="btn btn-primary btn-sm" href="/api/download/${encodeURIComponent(it.id)}" download="${escapeHtml(it.filename)}">${saveBtnLabel}</a>
+            <button class="btn btn-ghost btn-sm" data-del="${escapeHtml(it.id)}">移除记录</button>
           </div>
         </div>`;
     }).join("");
@@ -761,7 +799,7 @@ textarea:focus{border-color:var(--teal);box-shadow:0 0 0 3px rgba(0,137,123,.12)
     $("peerAvatar").textContent = data.peer.name.slice(0, 3);
     if (data.me.role === "local") {
       $("inboxHint").textContent = `收件自动存至：${data.inboxDir}`;
-      // L25 本机收到的文件后端已经直接存到 inbox，不需要浏览器重复自动下载
+      // 目标机本机收到的文件后端已经直接存到 inbox，不需要浏览器重复自动下载
       $("autoSaveChk").parentElement.style.display = "none";
     } else {
       $("inboxHint").textContent = `发出的文件将直接保存到 ${data.peer.name} 收件箱`;
@@ -1006,7 +1044,23 @@ HTML_BYTES = HTML_PAGE.encode("utf-8")
 HTML_ETAG = '"' + hashlib.md5(HTML_BYTES).hexdigest()[:16] + '"'
 
 
-def make_handler(store: DropStore, role: str):
+def _extract_cookie(header: str, name: str) -> str:
+    prefix = f"{name}="
+    for part in (header or "").split(";"):
+        part = part.strip()
+        if part.startswith(prefix):
+            return part[len(prefix):]
+    return ""
+
+
+def make_handler(
+    store: DropStore,
+    role: str,
+    auth_token: str = "",
+    no_remote_delete: bool = False,
+):
+    session_cookie_val = secrets.token_hex(16) if auth_token else ""
+
     class DropHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         timeout = 65
@@ -1027,7 +1081,23 @@ def make_handler(store: DropStore, role: str):
         def _send_err(self, status: int, msg: str) -> None:
             self._send_json({"ok": False, "error": msg}, status=status)
 
-        def _check_security(self, require_json: bool = False) -> bool:
+        def _is_token_authorized(self) -> bool:
+            if not auth_token:
+                return True
+            hdr = (self.headers.get("X-SG-Drop-Token") or "").strip()
+            if hdr and hmac.compare_digest(hdr, auth_token):
+                return True
+            authz = (self.headers.get("Authorization") or "").strip()
+            if authz.lower().startswith("bearer "):
+                cand = authz[7:].strip()
+                if cand and hmac.compare_digest(cand, auth_token):
+                    return True
+            ck = _extract_cookie(self.headers.get("Cookie") or "", "SG_DROP_SESSION")
+            if ck and session_cookie_val and hmac.compare_digest(ck, session_cookie_val):
+                return True
+            return False
+
+        def _check_security(self, require_json: bool = False, require_auth: bool = True) -> bool:
             host = (self.headers.get("Host") or "").strip()
             if not _ALLOWED_HOST_RE.match(host):
                 self._send_err(HTTPStatus.FORBIDDEN, "Forbidden Host")
@@ -1035,6 +1105,9 @@ def make_handler(store: DropStore, role: str):
             origin = self.headers.get("Origin")
             if origin is not None and not _ALLOWED_ORIGIN_RE.match(origin.strip()):
                 self._send_err(HTTPStatus.FORBIDDEN, "Forbidden Origin")
+                return False
+            if require_auth and not self._is_token_authorized():
+                self._send_err(HTTPStatus.UNAUTHORIZED, "Unauthorized: valid X-SG-Drop-Token or session required")
                 return False
             if require_json:
                 ctype = (self.headers.get("Content-Type") or "").strip().lower()
@@ -1078,7 +1151,9 @@ def make_handler(store: DropStore, role: str):
             self._send_err(HTTPStatus.NOT_FOUND, "Not Found")
 
         def do_GET(self) -> None:
-            if not self._check_security():
+            parsed_pre = urllib.parse.urlsplit(self.path)
+            is_public_ui = parsed_pre.path in ("/", "/index.html", "/health")
+            if not self._check_security(require_auth=not is_public_ui):
                 return
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
@@ -1213,11 +1288,28 @@ def make_handler(store: DropStore, role: str):
             path = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
 
-            require_json = path in ("/api/text", "/api/upload/init", "/api/upload/finish")
-            if not self._check_security(require_json=require_json):
+            require_json = path in ("/api/auth", "/api/text", "/api/upload/init", "/api/upload/finish")
+            if not self._check_security(require_json=require_json, require_auth=(path != "/api/auth")):
                 return
 
             try:
+                if path == "/api/auth":
+                    body = json.loads(self._read_body(max_bytes=4096).decode("utf-8"))
+                    tok = str(body.get("token", "") or "")
+                    if not auth_token or hmac.compare_digest(tok, auth_token):
+                        raw = json.dumps({"ok": True}).encode("utf-8")
+                        self.send_response(HTTPStatus.OK)
+                        self.send_header("Content-Type", "application/json; charset=utf-8")
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.send_header("Cache-Control", "no-store")
+                        if session_cookie_val:
+                            self.send_header("Set-Cookie", f"SG_DROP_SESSION={session_cookie_val}; Path=/; HttpOnly; SameSite=Strict")
+                        self.end_headers()
+                        self.wfile.write(raw)
+                        return
+                    self._send_err(HTTPStatus.UNAUTHORIZED, "Invalid token")
+                    return
+
                 if path == "/api/text":
                     body = json.loads(self._read_body().decode("utf-8"))
                     item = store.add_text(role, str(body.get("text", "")))
@@ -1238,7 +1330,7 @@ def make_handler(store: DropStore, role: str):
                     upload_id = qs.get("id", [""])[0]
                     offset = int(qs.get("offset", ["0"])[0])
                     data = self._read_body(max_bytes=4 * 1024 * 1024)
-                    res = store.append_chunk(upload_id, offset, data)
+                    res = store.append_chunk(upload_id, offset, data, role=role)
                     self._send_json({"ok": True, **res})
                     return
 
@@ -1247,17 +1339,20 @@ def make_handler(store: DropStore, role: str):
                     item = store.finish_upload(
                         str(body.get("uploadId", "")),
                         str(body.get("sha256", "")),
+                        role=role,
                     )
                     self._send_json({"ok": True, "item": item})
                     return
 
                 if path == "/api/upload/cancel":
                     upload_id = qs.get("id", [""])[0]
-                    store.cancel_upload(upload_id)
+                    store.cancel_upload(upload_id, role=role)
                     self._send_json({"ok": True})
                     return
 
                 self._send_err(HTTPStatus.NOT_FOUND, "Not Found")
+            except PermissionError as exc:
+                self._send_err(HTTPStatus.FORBIDDEN, str(exc))
             except EOFError as exc:
                 self.close_connection = True
                 try:
@@ -1282,14 +1377,26 @@ def make_handler(store: DropStore, role: str):
                 return
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
-            if path == "/api/items":
-                store.clear_items()
-                self._send_json({"ok": True})
-                return
-            if path.startswith("/api/items/"):
-                item_id = path.split("/api/items/", 1)[1].strip("/")
-                ok = store.delete_item(item_id, delete_disk=False)
-                self._send_json({"ok": ok})
+            try:
+                if path == "/api/items":
+                    if no_remote_delete and role == "remote":
+                        self._send_err(HTTPStatus.FORBIDDEN, "远端无权清空本机记录")
+                        return
+                    store.clear_items()
+                    self._send_json({"ok": True})
+                    return
+                if path.startswith("/api/items/"):
+                    item_id = path.split("/api/items/", 1)[1].strip("/")
+                    ok = store.delete_item(
+                        item_id,
+                        delete_disk=False,
+                        caller_role=role,
+                        restrict_remote=no_remote_delete,
+                    )
+                    self._send_json({"ok": ok})
+                    return
+            except PermissionError as exc:
+                self._send_err(HTTPStatus.FORBIDDEN, str(exc))
                 return
             self._send_err(HTTPStatus.NOT_FOUND, "Not Found")
 
@@ -1520,6 +1627,77 @@ def run_selftest() -> None:
             store.cancel_upload(fresh_up["uploadId"])
             assert not fresh_part.exists()
             print("[PASS] 过期上传会话与残留 .part 文件清理测试通过")
+
+            # 6) 跨角色上传会话劫持拦截（remote 不得 append/finish/cancel local 的 upload_id）
+            loc_up = store.init_upload("local", "owned_by_local.bin", 16)
+            loc_uid = loc_up["uploadId"]
+            conn = HTTPConnection("127.0.0.1", remote_port, timeout=5)
+            conn.request(
+                "POST",
+                f"/api/upload/chunk?id={loc_uid}&offset=0",
+                body=b"0123456789abcdef",
+                headers={"Host": f"127.0.0.1:{remote_port}", "Content-Type": "application/octet-stream"},
+            )
+            r = conn.getresponse()
+            r.read()
+            assert r.status == 403, f"expected 403 on cross-role chunk, got {r.status}"
+            conn.close()
+            conn = HTTPConnection("127.0.0.1", remote_port, timeout=5)
+            conn.request(
+                "POST",
+                f"/api/upload/cancel?id={loc_uid}",
+                headers={"Host": f"127.0.0.1:{remote_port}"},
+            )
+            r = conn.getresponse()
+            r.read()
+            assert r.status == 403, f"expected 403 on cross-role cancel, got {r.status}"
+            conn.close()
+            store.cancel_upload(loc_uid, role="local")
+            print("[PASS] 跨角色上传会话隔离测试通过（403 拦截）")
+
+            # 7) 可选 --auth-token 与 --no-remote-delete 保护测试
+            srv_sec = ReusableThreadingHTTPServer(
+                ("127.0.0.1", 0),
+                make_handler(store, "remote", auth_token="DropTestTok_8888", no_remote_delete=True),
+            )
+            sec_port = srv_sec.server_address[1]
+            t_sec = threading.Thread(target=srv_sec.serve_forever, daemon=True)
+            t_sec.start()
+            try:
+                conn = HTTPConnection("127.0.0.1", sec_port, timeout=5)
+                conn.request("GET", "/api/info", headers={"Host": f"127.0.0.1:{sec_port}"})
+                r = conn.getresponse()
+                r.read()
+                assert r.status == 401, f"expected 401 without token, got {r.status}"
+                conn.close()
+
+                conn = HTTPConnection("127.0.0.1", sec_port, timeout=5)
+                conn.request(
+                    "GET",
+                    "/api/info",
+                    headers={"Host": f"127.0.0.1:{sec_port}", "X-SG-Drop-Token": "DropTestTok_8888"},
+                )
+                r = conn.getresponse()
+                r.read()
+                assert r.status == 200, f"expected 200 with token, got {r.status}"
+                conn.close()
+
+                conn = HTTPConnection("127.0.0.1", sec_port, timeout=5)
+                conn.request(
+                    "DELETE",
+                    "/api/items",
+                    headers={"Host": f"127.0.0.1:{sec_port}", "X-SG-Drop-Token": "DropTestTok_8888"},
+                )
+                r = conn.getresponse()
+                r.read()
+                assert r.status == 403, f"expected 403 on remote clear with no_remote_delete, got {r.status}"
+                conn.close()
+                if os.name != "nt" and store.state_file.exists():
+                    assert (store.state_file.stat().st_mode & 0o777) == 0o600
+            finally:
+                srv_sec.shutdown()
+                srv_sec.server_close()
+            print("[PASS] 可选鉴权 --auth-token 与 --no-remote-delete 保护测试通过")
         finally:
             srv_local.shutdown()
             srv_remote.shutdown()
@@ -1540,6 +1718,16 @@ def main() -> None:
         default=str(Path(__file__).resolve().parent / "inbox"),
         help="收件箱保存目录（默认同目录 inbox/）",
     )
+    parser.add_argument(
+        "--auth-token",
+        default=os.environ.get("SG_DROP_TOKEN", ""),
+        help="可选访问口令（多用户主机建议启用；默认空以兼容零配置 BLE App 互传）",
+    )
+    parser.add_argument(
+        "--no-remote-delete",
+        action="store_true",
+        help="禁止远端端口清空列表或删除本机创建的记录",
+    )
     parser.add_argument("--selftest", action="store_true", help="运行免硬件自检并退出")
     args = parser.parse_args()
 
@@ -1553,8 +1741,14 @@ def main() -> None:
         remote_name=args.remote_name,
     )
 
-    srv_local = ReusableThreadingHTTPServer((args.bind, args.local_port), make_handler(store, "local"))
-    srv_remote = ReusableThreadingHTTPServer((args.bind, args.remote_port), make_handler(store, "remote"))
+    srv_local = ReusableThreadingHTTPServer(
+        (args.bind, args.local_port),
+        make_handler(store, "local", auth_token=args.auth_token, no_remote_delete=args.no_remote_delete),
+    )
+    srv_remote = ReusableThreadingHTTPServer(
+        (args.bind, args.remote_port),
+        make_handler(store, "remote", auth_token=args.auth_token, no_remote_delete=args.no_remote_delete),
+    )
 
     t_local = threading.Thread(target=srv_local.serve_forever, name="sg-drop-local", daemon=True)
     t_remote = threading.Thread(target=srv_remote.serve_forever, name="sg-drop-remote", daemon=True)

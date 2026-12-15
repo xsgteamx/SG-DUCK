@@ -1,41 +1,71 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# SG-DUCK Linux 目标机一键快速初始化脚本
-# 用法（在线）:
-#   curl -fsSL https://raw.githubusercontent.com/xsgteamx/SG-DUCK/main/ESP32_HID_Console_LittleFS/tools/init-linux.sh | bash
-# 用法（从板载 LittleFS 离线）:
+# SG-DUCK Linux 目标机安全初始化脚本（默认固定提交版本、默认不执行 sudo）
+# 推荐用法（先下载预览，再执行）:
+#   curl -fsSL https://raw.githubusercontent.com/xsgteamx/SG-DUCK/7761a9223427245958f4e9087f247af37709ab32/ESP32_HID_Console_LittleFS/tools/init-linux.sh -o init-linux.sh
+#   less init-linux.sh
+#   bash init-linux.sh --ref 7761a9223427245958f4e9087f247af37709ab32
+# 离线 / 板载 LittleFS 用法（口令经 X-Auth-Token 请求头传递，不写入 URL）:
 #   SG_RAW_BASE="http://192.168.4.1" SG_TOKEN="<密码>" bash init-linux.sh
 # 可选参数:
-#   --dir <路径>        指定持久化目录（默认 <桌面>/workspace/sg-duck）
-#   --from-local <目录> 从本地目录复制脚本（纯离线 U 盘拷贝后使用）
-#   --no-sudo           跳过 udev 规则与 dialout 组配置
-#   --no-autostart      跳过 systemd --user 开机自启配置
-#   --no-selftest       跳过初始化后 selftest
+#   --ref <tag|sha>       指定 GitHub 固定标签或 Commit SHA（默认固定安全基线）
+#   --checksums <path>    使用本地 SHA256SUMS 文件校验每个脚本的 SHA-256
+#   --dry-run             仅预览将下载/写入的路径与命令，不修改系统
+#   --dir <路径>          指定持久化目录（默认 <桌面>/workspace/sg-duck）
+#   --from-local <目录>   从本地目录复制脚本（纯离线 U 盘拷贝后使用）
+#   --with-sudo           显式启用 sudo 配置 udev 规则与 dialout 组（默认关闭，遵循最小权限）
+#   --no-sudo             跳过 sudo（当前已为默认行为，保留兼容）
+#   --no-autostart        跳过 systemd --user 开机自启配置
+#   --no-selftest         跳过初始化后 selftest
 
-REPO_RAW_DEFAULT="https://raw.githubusercontent.com/xsgteamx/SG-DUCK/main/ESP32_HID_Console_LittleFS/tools"
-RAW_BASE="${SG_RAW_BASE:-$REPO_RAW_DEFAULT}"
+PINNED_REF_DEFAULT="7761a9223427245958f4e9087f247af37709ab32"
+GIT_REF="${SG_REF:-$PINNED_REF_DEFAULT}"
+RAW_BASE_OVERRIDE="${SG_RAW_BASE:-}"
 AUTH_TOKEN="${SG_TOKEN:-}"
+CHECKSUMS_FILE=""
 LOCAL_SRC=""
 CUSTOM_DIR=""
-DO_SUDO=1
+DO_SUDO=0
 DO_AUTOSTART=1
 DO_SELFTEST=1
+DRY_RUN=0
+
+need_arg() {
+  if [[ "$1" -lt 2 ]]; then
+    echo "[ERR] 参数 $2 缺少取值" >&2
+    exit 2
+  fi
+}
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --dir) CUSTOM_DIR="$2"; shift 2 ;;
-    --from-local) LOCAL_SRC="$2"; shift 2 ;;
+    --ref) need_arg "$#" "$1"; GIT_REF="$2"; shift 2 ;;
+    --checksums) need_arg "$#" "$1"; CHECKSUMS_FILE="$2"; shift 2 ;;
+    --dir) need_arg "$#" "$1"; CUSTOM_DIR="$2"; shift 2 ;;
+    --from-local) need_arg "$#" "$1"; LOCAL_SRC="$2"; shift 2 ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    --with-sudo) DO_SUDO=1; shift ;;
     --no-sudo) DO_SUDO=0; shift ;;
     --no-autostart) DO_AUTOSTART=0; shift ;;
     --no-selftest) DO_SELFTEST=0; shift ;;
     -h|--help)
-      sed -n '3,14p' "$0"
+      sed -n '3,21p' "$0"
       exit 0
       ;;
     *) echo "[WARN] 忽略未知参数: $1"; shift ;;
   esac
 done
+
+if [[ -n "$RAW_BASE_OVERRIDE" ]]; then
+  RAW_BASE="$RAW_BASE_OVERRIDE"
+else
+  RAW_BASE="https://raw.githubusercontent.com/xsgteamx/SG-DUCK/${GIT_REF}/ESP32_HID_Console_LittleFS/tools"
+fi
+
+if [[ "$GIT_REF" == "main" || "$GIT_REF" == "master" ]]; then
+  echo "[WARN] 当前指向可变分支 '${GIT_REF}'，强烈建议改用固定 Commit SHA 或 Release Tag（--ref <sha>）并配合 --checksums 校验！" >&2
+fi
 
 detect_desktop_dir() {
   if command -v xdg-user-dir >/dev/null 2>&1; then
@@ -61,14 +91,13 @@ else
 fi
 
 echo "============================================================"
-echo " SG-DUCK Linux 目标机一键初始化"
+echo " SG-DUCK Linux 目标机安全初始化"
 echo " 持久化目录 : ${BASE_DIR}"
 echo " 桌面目录   : ${DESKTOP_DIR:-(无桌面环境)}"
 echo " 脚本来源   : ${LOCAL_SRC:-$RAW_BASE}"
+echo " 权限模式   : sudo=$([[ "$DO_SUDO" -eq 1 ]] && echo '显式开启(--with-sudo)' || echo '关闭(最小权限默认)')"
+echo " 预览模式   : $([[ "$DRY_RUN" -eq 1 ]] && echo 'DRY-RUN（不落盘不执行）' || echo '正常安装')"
 echo "============================================================"
-
-mkdir -p "${BASE_DIR}/inbox" "${HOME}/.local/bin"
-PYTHON_BIN="$(command -v python3 || echo /usr/bin/python3)"
 
 FILES=(
   "sg_serial_bridge.py"
@@ -78,6 +107,54 @@ FILES=(
   "sg-duck-console.sh"
   "init-linux.sh"
 )
+
+if [[ "$DRY_RUN" -eq 1 ]]; then
+  echo "[DRY-RUN] 将创建目录: ${BASE_DIR}/inbox 与 ${HOME}/.local/bin"
+  for f in "${FILES[@]}"; do
+    if [[ -n "$LOCAL_SRC" ]]; then
+      echo "[DRY-RUN] 复制: ${LOCAL_SRC}/${f} -> ${BASE_DIR}/${f}"
+    else
+      echo "[DRY-RUN] 下载: ${RAW_BASE%/}/${f} -> ${BASE_DIR}/${f} (鉴权走 X-Auth-Token Header)"
+    fi
+  done
+  if [[ -n "$CHECKSUMS_FILE" ]]; then
+    echo "[DRY-RUN] SHA-256 校验清单: ${CHECKSUMS_FILE}"
+  fi
+  echo "[DRY-RUN] 写入配置文件(0600): ${XDG_CONFIG_HOME:-$HOME/.config}/sg-duck-bridge.conf"
+  echo "[DRY-RUN] systemd --user 自启: ${DO_AUTOSTART} | sudo udev: ${DO_SUDO} | selftest: ${DO_SELFTEST}"
+  echo "[DRY-RUN] 预览结束，未做任何更改。"
+  exit 0
+fi
+
+mkdir -p "${BASE_DIR}/inbox" "${HOME}/.local/bin"
+PYTHON_BIN="$(command -v python3 || echo /usr/bin/python3)"
+
+verify_checksum_if_needed() {
+  local name="$1"
+  local file_path="$2"
+  [[ -z "$CHECKSUMS_FILE" ]] && return 0
+  if [[ ! -f "$CHECKSUMS_FILE" ]]; then
+    echo "[ERR] 指定的校验清单不存在: ${CHECKSUMS_FILE}" >&2
+    return 1
+  fi
+  local expected actual
+  expected="$(awk -v f="$name" '$2 == f || $2 == ("*" f) || $2 ~ ("/" f "$") {print tolower($1); exit}' "$CHECKSUMS_FILE")"
+  if [[ -z "$expected" ]]; then
+    echo "[ERR] 校验清单中缺少 ${name} 的 SHA-256 条目" >&2
+    return 1
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum "$file_path" | awk '{print tolower($1)}')"
+  else
+    actual="$("${PYTHON_BIN}" -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$file_path")"
+  fi
+  if [[ "$actual" != "$expected" ]]; then
+    echo "[ERR] SHA-256 校验失败: ${name} (got=${actual}, want=${expected})" >&2
+    rm -f "$file_path"
+    return 1
+  fi
+  echo "[OK] SHA-256 校验通过: ${name}"
+}
 
 fetch_file() {
   local name="$1"
@@ -90,7 +167,8 @@ fetch_file() {
       else
         echo "[OK] 已在目标目录: ${name}"
       fi
-      return 0
+      verify_checksum_if_needed "$name" "$dst"
+      return $?
     else
       echo "[SKIP] 本地未找到: ${LOCAL_SRC}/${name}"
       return 1
@@ -98,16 +176,28 @@ fetch_file() {
   fi
 
   local url="${RAW_BASE%/}/${name}"
-  if [[ -n "$AUTH_TOKEN" ]]; then
-    url="${url}?token=${AUTH_TOKEN}"
-  fi
+  local tmp_dst="${dst}.tmp.$$"
+  # 口令仅通过 HTTP X-Auth-Token Header 发送，不再拼接进 URL query string
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL "$url" -o "$dst"
+    if [[ -n "$AUTH_TOKEN" ]]; then
+      printf 'header = "X-Auth-Token: %s"\n' "$AUTH_TOKEN" | curl -fsSL -K - "$url" -o "$tmp_dst"
+    else
+      curl -fsSL "$url" -o "$tmp_dst"
+    fi
   elif command -v wget >/dev/null 2>&1; then
-    wget -qO "$dst" "$url"
+    if [[ -n "$AUTH_TOKEN" ]]; then
+      SG_TOKEN="$AUTH_TOKEN" "${PYTHON_BIN}" -c 'import os,sys,urllib.request; req=urllib.request.Request(sys.argv[1], headers={"X-Auth-Token": os.environ.get("SG_TOKEN","")}); open(sys.argv[2],"wb").write(urllib.request.urlopen(req, timeout=30).read())' "$url" "$tmp_dst"
+    else
+      wget -qO "$tmp_dst" "$url"
+    fi
   else
-    python3 -c "import urllib.request, sys; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])" "$url" "$dst"
+    SG_TOKEN="$AUTH_TOKEN" "${PYTHON_BIN}" -c 'import os,sys,urllib.request; tok=os.environ.get("SG_TOKEN",""); hdrs={"X-Auth-Token": tok} if tok else {}; req=urllib.request.Request(sys.argv[1], headers=hdrs); open(sys.argv[2],"wb").write(urllib.request.urlopen(req, timeout=30).read())' "$url" "$tmp_dst"
   fi
+  if ! verify_checksum_if_needed "$name" "$tmp_dst"; then
+    rm -f "$tmp_dst"
+    return 1
+  fi
+  mv -f "$tmp_dst" "$dst"
   echo "[OK] 已下载: ${name}"
 }
 
@@ -115,7 +205,7 @@ echo "--- [1/5] 获取核心脚本 ---"
 for f in "${FILES[@]}"; do
   if ! fetch_file "$f"; then
     if [[ "$f" == "sg_serial_bridge.py" || "$f" == "sg-duck-console.sh" ]]; then
-      echo "[ERR] 关键文件 ${f} 获取失败，请检查网络或使用 --from-local 指定离线目录。"
+      echo "[ERR] 关键文件 ${f} 获取或校验失败，请检查网络/校验清单或使用 --from-local 指定离线目录。"
       exit 1
     fi
   fi
@@ -165,28 +255,30 @@ DESKTOP
   echo "[OK] 已创建互传网页图标: ${DROP_DESKTOP}"
 fi
 
-echo "--- [3/5] 配置串口权限与 udev 规则（兼容 USB 变色龙任意 VID/PID）---"
+echo "--- [3/5] 串口权限与 udev 规则（默认最小权限跳过 sudo）---"
+CUR_USER="$(id -un)"
 if [[ "$DO_SUDO" -eq 1 ]]; then
   if command -v sudo >/dev/null 2>&1; then
-    CUR_USER="$(id -un)"
     if sudo -n true 2>/dev/null || [[ -t 0 ]]; then
       sudo usermod -aG dialout "$CUR_USER" || true
       echo 'KERNEL=="ttyACM*", GROUP="dialout", MODE="0660", TAG+="uaccess"' | sudo tee /etc/udev/rules.d/99-sg-duck.rules >/dev/null
       sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=tty || true
       echo "[OK] 已放行 dialout 组与 /etc/udev/rules.d/99-sg-duck.rules (0660 + uaccess)"
     else
-      echo "[提示] 非交互终端无法输入 sudo 密码，请手动执行一次："
-      echo "       sudo usermod -aG dialout ${CUR_USER} && echo 'KERNEL==\"ttyACM*\", GROUP=\"dialout\", MODE=\"0660\", TAG+=\"uaccess\"' | sudo tee /etc/udev/rules.d/99-sg-duck.rules && sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=tty"
+      echo "[提示] 非交互终端无法输入 sudo 密码，请手动审核后执行："
+      echo "       sudo usermod -aG dialout ${CUR_USER} && echo 'KERNEL=="ttyACM*", GROUP="dialout", MODE="0660", TAG+="uaccess"' | sudo tee /etc/udev/rules.d/99-sg-duck.rules && sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=tty"
     fi
   fi
+else
+  echo "[INFO] 遵循最小权限原则，默认不执行 sudo；如 /dev/ttyACM* 无读写权限，可重跑加 --with-sudo 或手动执行："
+  echo "       sudo usermod -aG dialout ${CUR_USER} && echo 'KERNEL=="ttyACM*", GROUP="dialout", MODE="0660", TAG+="uaccess"' | sudo tee /etc/udev/rules.d/99-sg-duck.rules && sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=tty"
 fi
 
 echo "--- [4/5] 写入 SG-Drop 隧道放行配置并配置 systemd --user 开机自启 ---"
-# 无论是否启用 systemd --user，均确保 bridge 配置放行 drop=127.0.0.1:8089
 CONF_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/sg-duck-bridge.conf"
 mkdir -p "$(dirname "$CONF_FILE")"
 "${PYTHON_BIN}" - "$CONF_FILE" <<'PY'
-import sys
+import os, sys
 from pathlib import Path
 conf = Path(sys.argv[1])
 target = "drop=127.0.0.1:8089"
@@ -205,6 +297,10 @@ for ln in lines:
 if not found:
     out.append(f"EXTRA_ALLOW={target}")
 conf.write_text("\n".join(out) + "\n", encoding="utf-8")
+try:
+    os.chmod(conf, 0o600)
+except OSError:
+    pass
 PY
 
 if [[ "$DO_AUTOSTART" -eq 1 ]]; then
@@ -255,9 +351,9 @@ UNIT
     systemctl --user restart sg-duck-bridge.service
     echo "[OK] sg-duck-bridge.service 已刷新配置并重启 (${BASE_DIR})"
 
-    LINGER="$(loginctl show-user "$(id -un)" -p Linger 2>/dev/null | cut -d= -f2 || true)"
+    LINGER="$(loginctl show-user "$CUR_USER" -p Linger 2>/dev/null | cut -d= -f2 || true)"
     if [[ "$LINGER" != "yes" ]]; then
-      echo "[提示] 若需开机未登录桌面即启动，可执行：loginctl enable-linger $(id -un)"
+      echo "[提示] 若需开机未登录桌面即启动，可执行：loginctl enable-linger ${CUR_USER}"
     fi
   else
     echo "[SKIP] 当前环境不可用 systemd --user，已跳过开机自启配置。"

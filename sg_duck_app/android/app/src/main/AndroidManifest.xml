@@ -27,10 +27,18 @@
         android:name="android.hardware.bluetooth_le"
         android:required="false" />
 
+    <!--
+      说明：Android network_security_config 不支持 RFC1918 局域网 CIDR 通配符，
+      且当前 ESP32 固件本地 HTTP 端点尚未启用 TLS，因此暂保留 usesCleartextTraffic="true"。
+      待固件支持 HTTPS/WSS 后应立即改为 false 并配置可信证书/引脚。
+    -->
     <application
         android:label="SG-DUCK"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher"
+        android:allowBackup="false"
+        android:fullBackupContent="@xml/backup_rules"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:usesCleartextTraffic="true">
         <activity
             android:name=".MainActivity"

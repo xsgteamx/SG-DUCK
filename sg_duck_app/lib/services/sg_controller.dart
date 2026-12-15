@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../models/sg_box_codec.dart';
 import '../models/sg_models.dart';
 import 'ble_transport.dart';
+import 'secure_token_store.dart';
 import 'sg_drop_ble_client.dart';
 import 'wifi_transport.dart';
 
@@ -97,9 +98,12 @@ class SgController extends ChangeNotifier {
 
   late final BleTransport bleTx;
   late final WifiTransport wifiTx;
+  final SecureTokenStore _secureStore;
   SharedPreferences? _prefs;
+  Future<void> _pendingTokenWrite = Future<void>.value();
 
-  SgController() {
+  SgController({SecureTokenStore? tokenStore})
+      : _secureStore = tokenStore ?? const PlatformSecureTokenStore() {
     bleTx = BleTransport(
       onMessage: _onDeviceMessage,
       onStateChange: _onBleStateChanged,
@@ -143,22 +147,67 @@ class SgController extends ChangeNotifier {
   bool get canSendNow =>
       mode == ControlMode.ble ? bleTx.connected : wifiTx.hasEndpoint;
 
+  Future<void> flushSecureStorage() => _pendingTokenWrite;
+
+  void _queueSecurePersist(String key, String value) {
+    final trimmed = value.trim();
+    _pendingTokenWrite = _pendingTokenWrite.then((_) async {
+      if (trimmed.isEmpty) {
+        await _secureStore.delete(key);
+      } else {
+        await _secureStore.write(key, trimmed);
+      }
+      final p = _prefs;
+      if (p != null && p.containsKey(key)) {
+        await p.remove(key);
+      }
+    }).catchError((_) {});
+  }
+
+  void _queueAuthTokenPersist(String value) => _queueSecurePersist('authToken', value);
+
+  Future<String> _loadOrMigrateSecret(String key, String label) async {
+    final secureVal = (await _secureStore.read(key) ?? '').trim();
+    final legacyVal = (_prefs?.getString(key) ?? '').trim();
+    if (secureVal.isNotEmpty) {
+      if (legacyVal.isNotEmpty) {
+        await _prefs?.remove(key);
+      }
+      return secureVal;
+    }
+    if (legacyVal.isNotEmpty) {
+      final migrated = await _secureStore.write(key, legacyVal);
+      if (migrated) {
+        await _prefs?.remove(key);
+        addLog('已将历史$label迁移至系统加密安全存储并清除明文缓存');
+      }
+      return legacyVal;
+    }
+    if (_prefs?.containsKey(key) == true) {
+      await _prefs?.remove(key);
+    }
+    return '';
+  }
+
   Future<void> init() async {
     _prefs = await SharedPreferences.getInstance();
-    authToken = _prefs?.getString('authToken') ?? '';
+    authToken = await _loadOrMigrateSecret('authToken', '连接口令');
+    encPassword = await _loadOrMigrateSecret('encPassword', 'SGBOX 加密密码');
+    if (_prefs?.containsKey('draftText') == true) {
+      await _prefs?.remove('draftText');
+    }
     wifiIp = _prefs?.getString('wifiIp') ?? '';
     final savedMode = _prefs?.getString('mode') ?? 'ble';
     mode = savedMode == 'wifi' ? ControlMode.wifi : ControlMode.ble;
     final savedTheme = _prefs?.getString('theme') ?? 'dark';
     themeMode = savedTheme == 'light' ? ThemeMode.light : ThemeMode.dark;
-    draftText = _prefs?.getString('draftText') ?? '';
+    draftText = '';
     sendContentMode = _prefs?.getString('sendContentMode') ?? 'text';
     if (!['text', 'sgbox', 'base64'].contains(sendContentMode)) {
       sendContentMode = 'text';
     }
     chineseMode = _prefs?.getString('chineseMode') ?? 'unicode';
     sgboxProtectMode = _prefs?.getString('sgboxProtectMode') ?? 'plain';
-    encPassword = _prefs?.getString('encPassword') ?? '';
     speedPresetKey = _prefs?.getString('speedPresetKey') ?? 'extreme';
     b64DecodeTarget = _prefs?.getString('b64DecodeTarget') ?? 'ps';
     b64TargetFile = _prefs?.getString('b64TargetFile') ?? 'sg_file.bin';
@@ -199,15 +248,15 @@ class SgController extends ChangeNotifier {
   Future<void> _savePrefs() async {
     final p = _prefs;
     if (p == null) return;
-    await p.setString('authToken', authToken);
+    if (p.containsKey('authToken')) await p.remove('authToken');
+    if (p.containsKey('encPassword')) await p.remove('encPassword');
+    if (p.containsKey('draftText')) await p.remove('draftText');
     await p.setString('wifiIp', wifiIp);
     await p.setString('mode', mode == ControlMode.wifi ? 'wifi' : 'ble');
     await p.setString('theme', themeMode == ThemeMode.light ? 'light' : 'dark');
-    await p.setString('draftText', draftText);
     await p.setString('sendContentMode', sendContentMode);
     await p.setString('chineseMode', chineseMode);
     await p.setString('sgboxProtectMode', sgboxProtectMode);
-    await p.setString('encPassword', encPassword);
     await p.setString('speedPresetKey', speedPresetKey);
     await p.setString('b64DecodeTarget', b64DecodeTarget);
     await p.setString('b64TargetFile', b64TargetFile);
@@ -249,7 +298,7 @@ class SgController extends ChangeNotifier {
 
   void setAuthToken(String v) {
     authToken = v.trim();
-    _savePrefs();
+    _queueAuthTokenPersist(authToken);
     notifyListeners();
   }
 
@@ -349,7 +398,14 @@ class SgController extends ChangeNotifier {
     _savePrefs();
     notifyListeners();
     try {
-      await wifiTx.send({'type': 'status'});
+      final res = await wifiTx.send({'type': 'status'});
+      if (res['ok'] == false) {
+        wifiReachable = false;
+        final reason = res['msg']?.toString() ?? '设备拒绝或口令错误';
+        addLog('Wi-Fi HTTP 鉴权/连接失败: $reason');
+        notifyListeners();
+        throw StateError(reason);
+      }
       wifiReachable = true;
       addLog('Wi-Fi HTTP 连接成功: ${wifiTx.getBaseUrl()}');
       loadMacros().catchError((_) {});
@@ -369,7 +425,7 @@ class SgController extends ChangeNotifier {
       return bleTx.send(obj);
     }
     final res = await wifiTx.send(obj);
-    wifiReachable = true;
+    wifiReachable = res['ok'] != false;
     return res;
   }
 
@@ -399,7 +455,6 @@ class SgController extends ChangeNotifier {
       b64SourceName = null;
       b64IsGzipped = false;
     }
-    _savePrefs();
     notifyListeners();
   }
 
@@ -424,7 +479,7 @@ class SgController extends ChangeNotifier {
 
   void setEncPassword(String v) {
     encPassword = v;
-    _savePrefs();
+    _queueSecurePersist('encPassword', encPassword);
     notifyListeners();
   }
 
@@ -439,12 +494,15 @@ class SgController extends ChangeNotifier {
   }
 
   Future<String> pullEncPassFromDevice() async {
-    final res = await sendMessage({'type': 'status'});
+    final res = await sendMessage({'type': 'settings', 'pullEncPass': true});
+    if (res['ok'] == false) {
+      throw StateError(res['msg']?.toString() ?? '拉取失败');
+    }
     final ep = (res['encPass'] ?? '').toString();
     if (ep.isNotEmpty) {
       encPassword = ep;
-      _savePrefs();
-      addLog('已从 SG-DUCK NVS 拉取加密密码');
+      _queueSecurePersist('encPassword', encPassword);
+      addLog('已从 SG-DUCK NVS 拉取加密密码并存入安全存储');
       notifyListeners();
     }
     return ep;
@@ -528,12 +586,13 @@ class SgController extends ChangeNotifier {
         ? (sgboxProtectMode == 'aes' ? 'SGBOX + AES-256-GCM 加密' : 'SGBOX 明文封包')
         : (b64DecodeTarget == 'transfer_txt'
             ? 'TXT 原始字节 + SHA-256'
-            : (res.gzipped
-                ? 'gzip → ${SgCodec.formatBytes(res.bytes.length)} (省 ${((1 - res.bytes.length / raw.length) * 100).round()}%)'
-                : '未压缩'));
+            : (b64DecodeTarget == 'raw'
+                ? '纯 Base64（已自动关闭 gzip）'
+                : (res.gzipped
+                    ? 'gzip → ${SgCodec.formatBytes(res.bytes.length)} (省 ${((1 - res.bytes.length / raw.length) * 100).round()}%)'
+                    : '未压缩')));
     b64InfoText =
         '已载入 $b64SourceName (${SgCodec.formatBytes(raw.length)} · $note) · 预计 ${SgCodec.formatDuration(est)}';
-    _savePrefs();
     notifyListeners();
   }
 

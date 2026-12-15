@@ -14,3 +14,12 @@ build/
 .vscode/
 *.tmp
 *.bak
+
+# Extra secret guards
+**/secrets.h
+*.key
+*.pem
+*.jks
+*.keystore
+.env.*
+.sg_drop_*

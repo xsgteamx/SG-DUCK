@@ -47,15 +47,15 @@
     </div>
   </header>
 
-  <nav class="nav-bar">
-    <div class="nav-inner">
-      <button class="nav-tab active" data-page="workspace" onclick="showPage('workspace')">输入工作台</button>
-      <button class="nav-tab" data-page="drop" onclick="showPage('drop')">SG-Drop 互传 <span class="tab-dot hidden" id="dropTabDot"></span></button>
-      <button class="nav-tab" data-page="decrypt" onclick="showPage('decrypt')">解密</button>
-      <button class="nav-tab" data-page="macros" onclick="showPage('macros')">宏 & 快捷键</button>
-      <button class="nav-tab" data-page="live" onclick="showPage('live')">触控板 & 实时键盘</button>
-      <button class="nav-tab" data-page="network" onclick="showPage('network')">连接 & Wi-Fi</button>
-      <button class="nav-tab" data-page="system" onclick="showPage('system')">设备 & OTA</button>
+  <nav class="nav-bar" aria-label="主导航">
+    <div class="nav-inner" role="tablist">
+      <button class="nav-tab active" role="tab" aria-selected="true" data-page="workspace" onclick="showPage('workspace')">输入工作台</button>
+      <button class="nav-tab" role="tab" aria-selected="false" data-page="drop" onclick="showPage('drop')">SG-Drop 互传 <span class="tab-dot hidden" id="dropTabDot"></span></button>
+      <button class="nav-tab" role="tab" aria-selected="false" data-page="decrypt" onclick="showPage('decrypt')">解密</button>
+      <button class="nav-tab" role="tab" aria-selected="false" data-page="macros" onclick="showPage('macros')">宏 & 快捷键</button>
+      <button class="nav-tab" role="tab" aria-selected="false" data-page="live" onclick="showPage('live')">触控板 & 实时键盘</button>
+      <button class="nav-tab" role="tab" aria-selected="false" data-page="network" onclick="showPage('network')">连接 & Wi-Fi</button>
+      <button class="nav-tab" role="tab" aria-selected="false" data-page="system" onclick="showPage('system')">设备 & OTA</button>
     </div>
   </nav>
   </div>
@@ -66,7 +66,7 @@
       <div class="workbench">
         <div>
           <div class="card">
-            <div class="alert hidden" id="sendAlert">
+            <div class="alert hidden" id="sendAlert" role="status" aria-live="polite">
               <div class="row-between">
                 <div class="alert-title" id="sendAlertTitle">准备就绪</div>
                 <span class="muted" id="sendAlertMeta"></span>
@@ -82,7 +82,7 @@
                 <label>发送模式</label>
                 <select id="sendContentMode">
                   <option value="text" selected>普通文本（直接敲字）</option>
-                  <option value="sgbox">SGBOX（L25 解密页接收）</option>
+                  <option value="sgbox">SGBOX（目标机解密页接收）</option>
                   <option value="base64">Base64 / 脚本还原</option>
                 </select>
               </div>
@@ -141,9 +141,9 @@
                   <input id="encPasswordInput" name="sgbox_enc_pass" type="password" placeholder="输入 AES-256-GCM 加密密码" autocomplete="new-password" data-lpignore="true" readonly onfocus="this.removeAttribute('readonly')">
                   <button class="btn btn-ghost btn-xs" type="button" onclick="togglePassVis('encPasswordInput', this)">显示</button>
                 </div>
-                <label class="switch-row" style="font-size:12px">
-                  <input id="encRememberLocal" type="checkbox" checked>
-                  <span>存浏览器</span>
+                <label class="switch-row" style="font-size:12px" title="为防浏览器同源泄露，加密密码仅保存在当前内存，不再写入 localStorage">
+                  <input id="encRememberLocal" type="checkbox" disabled>
+                  <span>仅内存会话（不落盘）</span>
                 </label>
                 <button class="btn btn-secondary btn-xs" type="button" id="encSaveBoardBtn" onclick="saveEncPassToDevice()">存到 SG-DUCK</button>
                 <button class="btn btn-ghost btn-xs" type="button" id="encPullBoardBtn" onclick="pullEncPassFromDevice()">读板子</button>
@@ -154,7 +154,7 @@
               <div class="row-between" style="margin-top:9px">
                 <label class="switch-row">
                   <input id="b64AutoGzip" type="checkbox" checked>
-                  <span>发送前自动 gzip 压缩（文本提速 3~5 倍；TXT / 纯 Base64 自动关闭）</span>
+                  <span>发送前自动 gzip 压缩（文本提速 3~5 倍；TXT / 纯 Base64 模式自动关闭）</span>
                 </label>
                 <span class="muted" id="b64FileInfo">可直接输入/粘贴文本，或把文件拖到下方编辑器</span>
               </div>
@@ -168,7 +168,7 @@
             </div>
 
             <div class="row-between" style="margin-top:8px">
-              <div class="muted" id="draftStatus">自动暂存已开启</div>
+              <div class="muted" id="draftStatus" role="status" aria-live="polite">仅自动保存界面偏好；正文需手动点「暂存」；密码/IP 仅存内存</div>
               <div class="row-between" style="gap:8px">
                 <span class="muted" id="counter">1 行 · 0 字符</span>
                 <button class="btn btn-secondary btn-xs" id="toBase64Btn" onclick="convertEditorTextToBase64()">一键转 Base64</button>
@@ -636,9 +636,10 @@
           </div>
           <p class="card-sub">通过 Web Bluetooth 直连 SG_Duck（NUS GATT 协议），免插串口线、不断外网。</p>
           <div class="field" style="margin-bottom:8px">
-            <label>BLE / API 鉴权密码 Token（与固件 secrets.h 一致）</label>
-            <input id="authToken" type="password" value="" placeholder="请输入设备访问密码">
+            <label for="authToken">BLE / API 鉴权密码 Token（与固件 secrets.h 一致）</label>
+            <input id="authToken" type="password" value="" autocomplete="off" placeholder="请输入设备访问密码（仅存当前会话内存）">
           </div>
+          <div class="muted" style="margin-bottom:8px">安全说明：密码、IP 与 SSID 不会写入 localStorage，避免 GitHub Pages 同源站点读取。</div>
           <div class="actions">
             <button class="btn btn-ble btn-sm" id="bleConnectBtn" onclick="bleConnect()">扫描并连接 BLE</button>
             <button class="btn btn-danger btn-sm" id="bleDisconnectBtn" onclick="bleDisconnect()" disabled>断开 BLE</button>
@@ -650,7 +651,7 @@
             <h2>Wi-Fi 局域网模式</h2>
             <span class="badge" id="wifiModeBadge">HTTP</span>
           </div>
-          <p class="card-sub">填写开发板局域网 IP 后可经 HTTP 控板、Web OTA 升级或直开设备内置页。</p>
+          <p class="card-sub">填写开发板局域网 IP 并验证后可经明文 HTTP/WS 控板（仅建议用于受信任内网/热点；HTTPS 页面受混合内容限制请优先用 USB/BLE 或直开内置页）。</p>
           <div class="field" style="margin-bottom:8px">
             <label>开发板 IP</label>
             <input id="wifiDeviceIp" placeholder="例如 192.168.1.123">
@@ -671,7 +672,7 @@
           </div>
         </div>
         <p class="card-sub">支持经 USB / BLE / Wi-Fi 任意在线通道配网；配网热点仅在下电重新上电且无可用 Wi-Fi 时开启，运行中可随时手动关闭。</p>
-        <div class="alert hidden" id="wifiAlert">
+        <div class="alert hidden" id="wifiAlert" role="status" aria-live="polite">
           <div class="alert-title" id="wifiAlertTitle"></div>
           <div id="wifiAlertText"></div>
         </div>
@@ -750,9 +751,9 @@
             <span class="muted">目标机持久化目录：<code>&lt;桌面&gt;/workspace/sg-duck/</code></span>
           </div>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
-            <input id="bridgeInitCmd" readonly value="curl -fsSL https://raw.githubusercontent.com/xsgteamx/SG-DUCK/main/ESP32_HID_Console_LittleFS/tools/init-linux.sh | bash" style="flex:1;min-width:260px;font-family:var(--font-mono);font-size:12px;padding:7px 10px;border:1px solid var(--border);border-radius:8px;background:var(--bg-elev);color:var(--text)">
-            <button class="btn btn-secondary btn-xs" onclick="copyBridgeInitCmd()">复制一键命令</button>
-            <button class="btn btn-primary btn-xs" id="bridgeHidTypeBtn" onclick="typeBridgeInitCmd()" title="直接通过 USB/BLE HID 键盘将初始化命令敲入目标机终端">HID 敲入目标机</button>
+            <input id="bridgeInitCmd" readonly value="curl -fsSL https://raw.githubusercontent.com/xsgteamx/SG-DUCK/7761a9223427245958f4e9087f247af37709ab32/ESP32_HID_Console_LittleFS/tools/init-linux.sh -o init-linux.sh && less init-linux.sh && bash init-linux.sh --ref 7761a9223427245958f4e9087f247af37709ab32" style="flex:1;min-width:260px;font-family:var(--font-mono);font-size:12px;padding:7px 10px;border:1px solid var(--border);border-radius:8px;background:var(--bg-elev);color:var(--text)">
+            <button class="btn btn-secondary btn-xs" onclick="copyBridgeInitCmd()">复制安全初始化命令</button>
+            <button class="btn btn-primary btn-xs" id="bridgeHidTypeBtn" onclick="typeBridgeInitCmd()" title="通过 USB/BLE HID 键盘将下载与预览命令敲入目标机终端">HID 敲入目标机</button>
           </div>
           <div class="shortcut-bar">
             <button class="btn btn-secondary btn-xs" onclick="downloadBridgeTool('init-linux.sh')">⬇ init-linux.sh</button>
@@ -762,7 +763,7 @@
             <button class="btn btn-secondary btn-xs" onclick="downloadBridgeTool('sg_duck_mcp.py')">⬇ sg_duck_mcp.py</button>
           </div>
           <div class="muted" style="margin-top:6px">
-            全部脚本统一托管于 GitHub，<code>init-linux.sh</code> 会自动拉取并持久化保存至目标机 <code>&lt;桌面&gt;/workspace/sg-duck/</code>（无桌面为 <code>~/workspace/sg-duck/</code>），同步创建桌面图标与 <code>systemd --user</code> 开机自启。
+            已锁定固定提交版本并改为「先下载 → <code>less</code> 预览确认 → 再执行」；<code>init-linux.sh</code> 默认不调用 <code>sudo</code>（需配置 udev 串口权限时可显式加 <code>--with-sudo</code>，也可先用 <code>--dry-run</code> 预览或加 <code>--checksums</code> 校验 SHA-256）。
           </div>
         </div>
       </div>

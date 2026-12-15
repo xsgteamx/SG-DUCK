@@ -365,3 +365,8 @@ body.l25-focus .container { max-width: 1080px; padding-top: 12px; }
   .topbar-inner { padding: 8px 12px; }
   .editor-box { height: 34vh; min-height: 200px; }
 }
+@media (max-width: 480px) {
+  .brand-meta { flex-wrap: wrap; gap: 4px; }
+  .topbar-actions { width: 100%; justify-content: flex-start; }
+  .list-item { flex-direction: column; align-items: flex-start; }
+}

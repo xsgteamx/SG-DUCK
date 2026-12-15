@@ -10,6 +10,7 @@ class WifiTransport implements SgBridgeTransport {
   final void Function(String msg) onLog;
   final String Function() getEndpoint;
   final String Function() getToken;
+  bool _loggedCleartextNotice = false;
 
   WebSocket? _bridgeWs;
   StreamController<List<int>>? _bridgeCtrl;
@@ -39,9 +40,10 @@ class WifiTransport implements SgBridgeTransport {
 
   String getBridgeWsUrl({String? overrideToken}) {
     final uri = Uri.parse(getBaseUrl());
-    final tok = (overrideToken != null && overrideToken.isNotEmpty)
-        ? overrideToken
-        : getToken().trim();
+    final tok = (overrideToken ?? '').trim();
+    if (tok.isEmpty) {
+      throw StateError('缺少一次性 WS 桥接令牌（已禁止将长期连接密码拼入 URL）');
+    }
     return 'ws://${uri.host}:81/bridge?token=${Uri.encodeQueryComponent(tok)}';
   }
 
@@ -51,9 +53,14 @@ class WifiTransport implements SgBridgeTransport {
       throw StateError('请先填写开发板 Wi-Fi IP（例如 192.168.1.123 或 192.168.4.1）');
     }
     final cleaned = raw.endsWith('/') ? raw.substring(0, raw.length - 1) : raw;
-    return cleaned.startsWith('http://') || cleaned.startsWith('https://')
+    final url = cleaned.startsWith('http://') || cleaned.startsWith('https://')
         ? cleaned
         : 'http://$cleaned';
+    if (url.startsWith('http://') && !_loggedCleartextNotice) {
+      _loggedCleartextNotice = true;
+      onLog('提示：局域网 Wi-Fi HTTP 为明文传输，请仅在可信隔离局域网使用');
+    }
+    return url;
   }
 
   @override
@@ -78,17 +85,29 @@ class WifiTransport implements SgBridgeTransport {
         )
         .timeout(Duration(seconds: timeoutSec));
 
-    final decoded = jsonDecode(utf8.decode(res.bodyBytes));
+    dynamic decoded;
+    try {
+      decoded = jsonDecode(utf8.decode(res.bodyBytes));
+    } catch (_) {
+      throw FormatException('设备返回非 JSON 响应 (HTTP ${res.statusCode})');
+    }
     if (decoded is! Map<String, dynamic>) {
       throw FormatException('设备返回非 JSON 响应 (HTTP ${res.statusCode})');
     }
-    if (decoded['wsToken'] is String && (decoded['wsToken'] as String).isNotEmpty) {
-      _lastWsToken = decoded['wsToken'] as String;
+    final result = Map<String, dynamic>.from(decoded);
+    if ((res.statusCode < 200 || res.statusCode >= 300) && result['ok'] != false) {
+      result['ok'] = false;
+      result['msg'] ??= 'HTTP ${res.statusCode}';
+    }
+    if (result['ok'] != false &&
+        result['wsToken'] is String &&
+        (result['wsToken'] as String).isNotEmpty) {
+      _lastWsToken = result['wsToken'] as String;
     }
     if (obj['silent'] != true) {
-      onMessage(decoded);
+      onMessage(result);
     }
-    return decoded;
+    return result;
   }
 
   @override
@@ -96,7 +115,9 @@ class WifiTransport implements SgBridgeTransport {
     void Function(Uint8List data) onData,
   ) async {
     await unsubscribeBridge();
-    final url = getBridgeWsUrl(overrideToken: _lastWsToken);
+    final oneTimeToken = _lastWsToken.trim();
+    _lastWsToken = '';
+    final url = getBridgeWsUrl(overrideToken: oneTimeToken);
     final ws = await WebSocket.connect(url).timeout(const Duration(seconds: 6));
     _bridgeWs = ws;
     final ctrl = StreamController<List<int>>();
@@ -162,11 +183,10 @@ class WifiTransport implements SgBridgeTransport {
     void Function(double progress)? onProgress,
   }) async {
     final base = getBaseUrl();
-    final qp = <String, String>{
-      ...?query,
-      'token': getToken(),
-    };
-    final uri = Uri.parse('$base$endpointPath').replace(queryParameters: qp);
+    final qp = query == null ? const <String, String>{} : Map<String, String>.from(query);
+    final uri = Uri.parse('$base$endpointPath').replace(
+      queryParameters: qp.isEmpty ? null : qp,
+    );
 
     final req = http.MultipartRequest('POST', uri);
     req.headers['X-Auth-Token'] = getToken();
@@ -196,9 +216,19 @@ class WifiTransport implements SgBridgeTransport {
 
     final streamed = await req.send().timeout(const Duration(seconds: 180));
     final body = await streamed.stream.bytesToString();
-    final decoded = jsonDecode(body);
-    if (decoded is Map<String, dynamic>) {
-      return decoded;
+    try {
+      final decoded = jsonDecode(body);
+      if (decoded is Map<String, dynamic>) {
+        final result = Map<String, dynamic>.from(decoded);
+        if ((streamed.statusCode < 200 || streamed.statusCode >= 300) &&
+            result['ok'] != false) {
+          result['ok'] = false;
+          result['msg'] ??= 'HTTP ${streamed.statusCode}';
+        }
+        return result;
+      }
+    } catch (_) {
+      // 非 JSON 响应回退下方统一错误格式
     }
     return {'ok': false, 'msg': 'HTTP ${streamed.statusCode}'};
   }
@@ -208,11 +238,10 @@ class WifiTransport implements SgBridgeTransport {
     Map<String, String>? query,
   }) async {
     final base = getBaseUrl();
-    final qp = <String, String>{
-      ...?query,
-      'token': getToken(),
-    };
-    final uri = Uri.parse('$base$endpointPath').replace(queryParameters: qp);
+    final qp = query == null ? const <String, String>{} : Map<String, String>.from(query);
+    final uri = Uri.parse('$base$endpointPath').replace(
+      queryParameters: qp.isEmpty ? null : qp,
+    );
     final res = await http.get(
       uri,
       headers: {'X-Auth-Token': getToken()},

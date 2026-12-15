@@ -104,6 +104,33 @@ static SgWsClient sgWsClients[SG_WS_MAX_CLIENTS];
 
 typedef String (*SgWsMessageHandler)(const String& payload, bool& authorized);
 typedef void (*SgWsBinaryHandler)(const uint8_t* data, size_t len);
+typedef void (*SgWsDisconnectHandler)();
+typedef void (*SgWsBridgeTokenConsumedHandler)();
+
+// 默认禁用控制通道 /ws 的 URL ?token= 鉴权（避免长期口令进入 URL/日志）；控制通道统一走首条 JSON 帧鉴权。
+// 二进制透传通道 /bridge 仅接受由 bridge_start 签发的一次性 30 秒随机令牌，绝不接受长期 WEB_PASSWORD。
+#ifndef SG_WS_ALLOW_QUERY_TOKEN
+#define SG_WS_ALLOW_QUERY_TOKEN 0
+#endif
+// 未在该时间内完成首条帧鉴权的 WebSocket 连接会被主动断开
+#ifndef SG_WS_AUTH_TIMEOUT_MS
+#define SG_WS_AUTH_TIMEOUT_MS 5000UL
+#endif
+
+static bool sgWsConstTimeEquals(const String& a, const char* b) {
+  if (!b) return false;
+  size_t la = a.length();
+  size_t lb = strlen(b);
+  if (la == 0 || lb == 0) return false;
+  size_t n = (la > lb) ? la : lb;
+  uint8_t diff = (la != lb) ? 1 : 0;
+  for (size_t i = 0; i < n; i++) {
+    uint8_t ca = (i < la) ? (uint8_t)a[i] : 0;
+    uint8_t cb = (i < lb) ? (uint8_t)b[i] : 0;
+    diff |= (uint8_t)(ca ^ cb);
+  }
+  return diff == 0;
+}
 
 static void sgWsBegin() {
   if (sgWsStarted) return;
@@ -261,8 +288,10 @@ static bool sgWsCheckQueryToken(const String& reqLine, const char* expectedToken
     if (part.startsWith("token=")) {
       String raw = part.substring(6);
       String dec = sgWsUrlDecode(raw);
-      if (expectedToken && expectedToken[0] && (raw == expectedToken || dec == expectedToken)) return true;
-      if (altToken && altToken[0] && (raw == altToken || dec == altToken)) return true;
+      if (expectedToken && expectedToken[0] &&
+          (sgWsConstTimeEquals(raw, expectedToken) || sgWsConstTimeEquals(dec, expectedToken))) return true;
+      if (altToken && altToken[0] &&
+          (sgWsConstTimeEquals(raw, altToken) || sgWsConstTimeEquals(dec, altToken))) return true;
     }
     if (amp < 0) break;
     start = amp + 1;
@@ -270,7 +299,12 @@ static bool sgWsCheckQueryToken(const String& reqLine, const char* expectedToken
   return false;
 }
 
-static void sgWsProcess(const char* expectedToken, SgWsMessageHandler onMessage, SgWsBinaryHandler onBinary = nullptr, const char* altToken = nullptr) {
+static void sgWsProcess(const char* expectedToken,
+                        SgWsMessageHandler onMessage,
+                        SgWsBinaryHandler onBinary = nullptr,
+                        const char* oneTimeBridgeToken = nullptr,
+                        SgWsDisconnectHandler onDisconnect = nullptr,
+                        SgWsBridgeTokenConsumedHandler onBridgeTokenConsumed = nullptr) {
   if (!sgWsStarted) return;
 
   // 接入新连接
@@ -305,6 +339,9 @@ static void sgWsProcess(const char* expectedToken, SgWsMessageHandler onMessage,
         }
       }
       slot = (unauthIdx >= 0) ? unauthIdx : ((oldestNonBridge >= 0) ? oldestNonBridge : oldestIdx);
+      if (onDisconnect && sgWsClients[slot].handshakeDone && sgWsClients[slot].authorized && !sgWsClients[slot].isBridge) {
+        onDisconnect();
+      }
       sgWsClients[slot].sock.stop();
     }
     sgWsClients[slot].sock = incoming;
@@ -317,8 +354,8 @@ static void sgWsProcess(const char* expectedToken, SgWsMessageHandler onMessage,
 
   for (int i = 0; i < SG_WS_MAX_CLIENTS; i++) {
     SgWsClient& c = sgWsClients[i];
-    if (!c.sock) continue;
     if (!c.sock.connected()) {
+      if (onDisconnect && c.handshakeDone && c.authorized) onDisconnect();
       c.sock.stop();
       c.handshakeDone = false;
       c.authorized = false;
@@ -342,18 +379,20 @@ static void sgWsProcess(const char* expectedToken, SgWsMessageHandler onMessage,
       // 校验 URL ?token= 精确参数边界与路径（/bridge 为二进制透传桥，必须携带有效 token）
       int lineEnd = c.hsBuf.indexOf("\r\n");
       String reqLine = (lineEnd > 0) ? c.hsBuf.substring(0, lineEnd) : "";
-      if (sgWsCheckQueryToken(reqLine, expectedToken, altToken)) {
-        c.authorized = true;
-      }
       c.isBridge = sgWsIsBridgePath(reqLine);
-      if (c.isBridge && !c.authorized) {
-        c.sock.print("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
-        c.sock.stop();
-        c.isBridge = false;
-        c.hsBuf = "";
-        continue;
-      }
       if (c.isBridge) {
+        // /bridge 仅允许已鉴权 bridge_start 签发的一次性短期随机令牌，拒绝长期 WEB_PASSWORD
+        if (oneTimeBridgeToken && oneTimeBridgeToken[0] &&
+            sgWsCheckQueryToken(reqLine, oneTimeBridgeToken, nullptr)) {
+          c.authorized = true;
+          if (onBridgeTokenConsumed) onBridgeTokenConsumed();
+        } else {
+          c.sock.print("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
+          c.sock.stop();
+          c.isBridge = false;
+          c.hsBuf = "";
+          continue;
+        }
         // 只保留最新一个 /bridge 会话，断开旧的残留连接
         for (int j = 0; j < SG_WS_MAX_CLIENTS; j++) {
           if (j != i && sgWsClients[j].isBridge) {
@@ -364,6 +403,14 @@ static void sgWsProcess(const char* expectedToken, SgWsMessageHandler onMessage,
             sgWsClients[j].hsBuf = "";
           }
         }
+      } else {
+#if SG_WS_ALLOW_QUERY_TOKEN
+        if (sgWsCheckQueryToken(reqLine, expectedToken, nullptr)) {
+          c.authorized = true;
+        }
+#else
+        (void)expectedToken;
+#endif
       }
 
       // 提取 Sec-WebSocket-Key（不区分大小写）
@@ -388,6 +435,11 @@ static void sgWsProcess(const char* expectedToken, SgWsMessageHandler onMessage,
       c.sock.print(resp);
       c.handshakeDone = true;
       c.hsBuf = "";
+      continue;
+    }
+
+    if (!c.authorized && (millis() - c.connectedAt) > SG_WS_AUTH_TIMEOUT_MS) {
+      c.sock.stop();
       continue;
     }
 

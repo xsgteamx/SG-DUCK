@@ -45,6 +45,10 @@ class JsonStreamFramer {
   }
 }
 
+function newRequestId() {
+  return "r" + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+}
+
 class ResponseQueue {
   constructor() { this.pending = []; }
   static normalizeExpectType(type) {
@@ -53,19 +57,26 @@ class ResponseQueue {
     if (t === "hid_led_clear") return "hid_led_status";
     return t;
   }
-  wait(timeoutMs, expectType) {
+  wait(timeoutMs, expectType, requestId) {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending = this.pending.filter((x) => x.resolve !== resolve);
         reject(new Error("等待设备响应超时 (" + Math.round(timeoutMs / 1000) + "s)"));
       }, timeoutMs);
-      this.pending.push({ resolve, reject, timer, expectType: ResponseQueue.normalizeExpectType(expectType) });
+      this.pending.push({ resolve, reject, timer, expectType: ResponseQueue.normalizeExpectType(expectType), requestId: requestId || "" });
     });
   }
   resolve(obj) {
     if (!obj || obj.msg === "ready" || obj.type === "type_done") return;
-    let idx = obj.type ? this.pending.findIndex((x) => x.expectType === obj.type) : -1;
-    if (idx < 0 && (obj.ok === false || !obj.type)) idx = 0;
+    let idx = -1;
+    if (obj.requestId) {
+      // 固件回显了 requestId：必须精确匹配；超时后迟到的旧响应不得串到新请求上
+      idx = this.pending.findIndex((x) => x.requestId && x.requestId === obj.requestId);
+      if (idx < 0) return;
+    } else {
+      idx = obj.type ? this.pending.findIndex((x) => x.expectType === obj.type) : -1;
+      if (idx < 0 && (obj.ok === false || !obj.type)) idx = 0;
+    }
     if (idx < 0 || idx >= this.pending.length) return;
     const item = this.pending.splice(idx, 1)[0];
     clearTimeout(item.timer);
@@ -286,8 +297,9 @@ class UsbTransport {
   async send(obj) {
     if (this.rawBridgeMode) throw new Error("USB 串口当前正用于 SG-Drop 透传，请先点击「断开互传」恢复控制台");
     if (!this.writer) throw new Error("请先连接 USB 串口");
-    const pkt = buildFramedPacket(obj);
-    const wait = obj.silent ? Promise.resolve({ ok: true }) : this.queue.wait(estimateFrameTimeout(obj, pkt.length, false), obj.type);
+    const payload = obj.silent ? obj : Object.assign({}, obj, { requestId: newRequestId() });
+    const pkt = buildFramedPacket(payload);
+    const wait = obj.silent ? Promise.resolve({ ok: true }) : this.queue.wait(estimateFrameTimeout(obj, pkt.length, false), obj.type, payload.requestId);
     if (pkt.length <= 4096) {
       await this.writer.write(pkt);
     } else {
@@ -487,8 +499,9 @@ class BleTransport {
   send(obj) {
     if (!this.connected) return Promise.reject(new Error("请先连接 BLE 5.0 设备"));
     const payload = Object.assign({}, obj, { token: this.getToken() });
+    if (!obj.silent) payload.requestId = newRequestId();
     const pkt = buildFramedPacket(payload);
-    const wait = obj.silent ? Promise.resolve({ ok: true }) : this.queue.wait(estimateFrameTimeout(obj, pkt.length, true), obj.type);
+    const wait = obj.silent ? Promise.resolve({ ok: true }) : this.queue.wait(estimateFrameTimeout(obj, pkt.length, true), obj.type, payload.requestId);
     const writeOp = this.writeChain.then(() => this._writeChunked(pkt));
     this.writeChain = writeOp.catch(() => {});
     return writeOp.then(
@@ -511,13 +524,38 @@ class WifiTransport {
     this.isLocal = isLocal;
     this.ws = null;
     this.wsUrl = "";
+    this.wsKey = "";
+    this.wsAuthenticated = false;
     this._wsRetryAfter = 0;
+    this._verifiedKey = "";      // 已通过设备业务鉴权校验的 endpoint+token 指纹
+    this._localOnline = true;
   }
-  get connected() {
+  _key() { return (this.getEndpoint() || "") + "\n" + (this.getToken() || ""); }
+  // 已配置：仅表示填写了地址（或本身就是设备内置页）
+  get configured() {
     return this.isLocal || !!this.getEndpoint();
   }
+  // 已认证在线：最近一次请求获得了设备的业务成功响应，且地址/口令未被修改
+  get authenticated() {
+    if (this.isLocal) return this._localOnline !== false;
+    return !!this._verifiedKey && this._verifiedKey === this._key();
+  }
+  get connected() {
+    return this.authenticated;
+  }
   get wsConnected() {
-    return !!(this.ws && this.ws.readyState === WebSocket.OPEN);
+    return !!(this.ws && this.ws.readyState === WebSocket.OPEN && this.wsAuthenticated);
+  }
+  markUnverified() {
+    this._verifiedKey = "";
+    this.closeWs();
+  }
+  closeWs() {
+    if (this.ws) { try { this.ws.close(); } catch (_) {} }
+    this.ws = null;
+    this.wsUrl = "";
+    this.wsKey = "";
+    this.wsAuthenticated = false;
   }
   getBaseUrl() {
     if (this.isLocal) return "";
@@ -525,15 +563,17 @@ class WifiTransport {
     if (!ip) throw new Error("请先填写开发板 IP 或 sgduck.local");
     return ip.startsWith("http") ? ip.replace(/\/$/, "") : ("http://" + ip);
   }
+  // 口令不再放进 URL：WebSocket 地址不带 token，鉴权在连接建立后的首条 JSON 帧完成
   getWsUrl() {
     const rawTok = (this.getToken() || "").trim();
     if (!rawTok) return "";
     const host = this.isLocal ? window.location.hostname : this.getEndpoint().replace(/^https?:\/\//i, "").split(/[/:]/)[0];
     if (!host) return "";
-    return "ws://" + host + ":81/ws?token=" + encodeURIComponent(rawTok);
+    return "ws://" + host + ":81/ws";
   }
+  // /bridge 仅接受 bridge_start 签发的一次性短期随机令牌，严禁回退将长期密码拼入 URL
   getBridgeWsUrl(overrideToken) {
-    const rawTok = (overrideToken || this.getToken() || "").trim();
+    const rawTok = String(overrideToken || "").trim();
     if (!rawTok) return "";
     const host = this.isLocal ? window.location.hostname : this.getEndpoint().replace(/^https?:\/\//i, "").split(/[/:]/)[0];
     if (!host) return "";
@@ -542,32 +582,40 @@ class WifiTransport {
   ensureWs() {
     const url = this.getWsUrl();
     if (!url) {
-      if (this.ws) { try { this.ws.close(); } catch (_) {} this.ws = null; this.wsUrl = ""; }
+      this.closeWs();
       return;
     }
-    if (this.ws && this.wsUrl === url && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) return;
+    const key = url + "\n" + (this.getToken() || "").trim();
+    if (this.ws && this.wsKey === key && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) return;
     if (Date.now() < this._wsRetryAfter) return;
-    try { if (this.ws) this.ws.close(); } catch (_) {}
+    this.closeWs();
     this.wsUrl = url;
+    this.wsKey = key;
     try {
       const ws = new WebSocket(url);
       ws.onopen = () => {
-        this._wsRetryAfter = 0;
-        this.onLog("WebSocket 低延迟通道已连接 (端口 81)");
+        try {
+          ws.send(JSON.stringify({ type: "status", token: (this.getToken() || "").trim(), requestId: newRequestId() }));
+        } catch (_) {}
       };
       ws.onmessage = (ev) => {
-        try {
-          const obj = JSON.parse(ev.data);
-          if (obj && obj.ok === false && obj.msg === "unauthorized") {
-            this._wsRetryAfter = Date.now() + 5000;
-            try { ws.close(); } catch (_) {}
-          }
-          this.onMessage(obj, "wifi");
-        } catch (_) {}
+        let obj = null;
+        try { obj = JSON.parse(ev.data); } catch (_) { return; }
+        if (obj && obj.ok === false && (obj.msg === "unauthorized" || obj.msg === "auth_rate_limited" || obj.msg === "secrets_not_configured")) {
+          this.wsAuthenticated = false;
+          this._wsRetryAfter = Date.now() + 5000;
+          try { ws.close(); } catch (_) {}
+        } else if (!this.wsAuthenticated && obj && obj.ok !== false) {
+          this.wsAuthenticated = true;
+          this._wsRetryAfter = 0;
+          this.onLog("WebSocket 低延迟通道已连接并鉴权 (端口 81，明文 ws://)");
+        }
+        this.onMessage(obj, "wifi");
       };
       ws.onclose = () => {
         if (this.ws === ws) {
           this.ws = null;
+          this.wsAuthenticated = false;
           this._wsRetryAfter = Math.max(this._wsRetryAfter, Date.now() + 5000);
         }
       };
@@ -579,8 +627,9 @@ class WifiTransport {
   }
   async send(obj) {
     const payload = Object.assign({}, obj);
+    if (!obj.silent) payload.requestId = newRequestId();
     if (!this.isLocal || this.wsConnected) payload.token = this.getToken();
-    // 高频实时操控指令优先走 WebSocket (端口 81) 极速直通
+    // 高频实时操控指令优先走已鉴权的 WebSocket (端口 81)
     if (obj.silent && (obj.type === "hid_mouse" || obj.type === "hid_gamepad" || obj.type === "hid_midi" || obj.type === "hid_key_event")) {
       this.ensureWs();
       if (this.wsConnected) {
@@ -596,10 +645,30 @@ class WifiTransport {
     try {
       const headers = { "Content-Type": "application/json" };
       if (!this.isLocal) headers["X-Auth-Token"] = this.getToken();
-      const res = await fetch(base + "/api/message", { method: "POST", headers, body: bodyStr, signal: ctrl.signal });
-      const data = await res.json();
+      let res;
+      try {
+        res = await fetch(base + "/api/message", { method: "POST", headers, body: bodyStr, signal: ctrl.signal });
+      } catch (e) {
+        if (this.isLocal) this._localOnline = false;
+        else this.markUnverified();
+        throw e;
+      }
+      let data;
+      try {
+        data = await res.json();
+      } catch (_) {
+        data = { ok: false, msg: "HTTP " + res.status + "（响应非 JSON）", httpStatus: res.status };
+      }
+      if (!data || typeof data !== "object") data = { ok: false, msg: "HTTP " + res.status + "（响应格式无效）", httpStatus: res.status };
+      if (!res.ok && data.ok !== false) data = Object.assign({}, data, { ok: false, msg: data.msg || ("HTTP " + res.status), httpStatus: res.status });
+      if (data.ok === false && (data.msg === "unauthorized" || res.status === 401 || res.status === 403)) {
+        if (this.isLocal) this._localOnline = true; else this.markUnverified();
+      } else if (res.ok && data.ok !== false) {
+        this._localOnline = true;
+        if (!this.isLocal) this._verifiedKey = this._key();
+      }
       if (!obj.silent) this.onMessage(data, "wifi");
-      if (this.isLocal || base.startsWith("http://")) this.ensureWs();
+      if (this.authenticated && (this.isLocal || base.startsWith("http://"))) this.ensureWs();
       return data;
     } finally {
       clearTimeout(timer);

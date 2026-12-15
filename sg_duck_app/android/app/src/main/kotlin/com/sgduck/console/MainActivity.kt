@@ -1,11 +1,15 @@
 package com.sgduck.console
 
 import android.content.ContentValues
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -13,10 +17,24 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.OutputStream
+import java.nio.charset.StandardCharsets
+import java.security.KeyStore
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 
 class MainActivity : FlutterActivity() {
+    companion object {
+        private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
+        private const val KEY_ALIAS = "sg_duck_token_aes_gcm_v1"
+        private const val SECURE_PREFS_NAME = "sg_duck_secure_prefs"
+        private const val GCM_IV_LEN = 12
+        private const val GCM_TAG_BITS = 128
+    }
+
     private val ioExecutor: ExecutorService = Executors.newSingleThreadExecutor()
 
     override fun onDestroy() {
@@ -88,6 +106,107 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.sgduck.console/secure_storage")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "read" -> {
+                        val key = call.argument<String>("key")?.trim()
+                        if (key.isNullOrEmpty()) {
+                            result.error("INVALID_KEY", "Key is empty", null)
+                            return@setMethodCallHandler
+                        }
+                        try {
+                            result.success(readSecureValue(key))
+                        } catch (e: Exception) {
+                            result.error("SECURE_READ_FAILED", e.message, null)
+                        }
+                    }
+
+                    "write" -> {
+                        val key = call.argument<String>("key")?.trim()
+                        val value = call.argument<String>("value")
+                        if (key.isNullOrEmpty()) {
+                            result.error("INVALID_KEY", "Key is empty", null)
+                            return@setMethodCallHandler
+                        }
+                        try {
+                            writeSecureValue(key, value)
+                            result.success(true)
+                        } catch (e: Exception) {
+                            result.error("SECURE_WRITE_FAILED", e.message, null)
+                        }
+                    }
+
+                    "delete" -> {
+                        val key = call.argument<String>("key")?.trim()
+                        if (key.isNullOrEmpty()) {
+                            result.error("INVALID_KEY", "Key is empty", null)
+                            return@setMethodCallHandler
+                        }
+                        getSecurePrefs().edit().remove(key).apply()
+                        result.success(true)
+                    }
+
+                    else -> result.notImplemented()
+                }
+            }
+    }
+
+    private fun getSecurePrefs() =
+        applicationContext.getSharedPreferences(SECURE_PREFS_NAME, Context.MODE_PRIVATE)
+
+    private fun getOrCreateAesKey(): SecretKey {
+        val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
+        val existing = ks.getKey(KEY_ALIAS, null) as? SecretKey
+        if (existing != null) return existing
+        val keyGen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
+        val spec = KeyGenParameterSpec.Builder(
+            KEY_ALIAS,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+        )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .build()
+        keyGen.init(spec)
+        return keyGen.generateKey()
+    }
+
+    private fun writeSecureValue(key: String, value: String?) {
+        val prefs = getSecurePrefs()
+        if (value.isNullOrEmpty()) {
+            prefs.edit().remove(key).apply()
+            return
+        }
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateAesKey())
+        val iv = cipher.iv
+        val ct = cipher.doFinal(value.toByteArray(StandardCharsets.UTF_8))
+        val packed = ByteArray(iv.size + ct.size)
+        System.arraycopy(iv, 0, packed, 0, iv.size)
+        System.arraycopy(ct, 0, packed, iv.size, ct.size)
+        prefs.edit().putString(key, Base64.encodeToString(packed, Base64.NO_WRAP)).apply()
+    }
+
+    private fun readSecureValue(key: String): String? {
+        val prefs = getSecurePrefs()
+        val encoded = prefs.getString(key, null) ?: return null
+        return try {
+            val packed = Base64.decode(encoded, Base64.DEFAULT)
+            if (packed.size <= GCM_IV_LEN) {
+                prefs.edit().remove(key).apply()
+                return null
+            }
+            val iv = packed.copyOfRange(0, GCM_IV_LEN)
+            val ct = packed.copyOfRange(GCM_IV_LEN, packed.size)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, getOrCreateAesKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
+            String(cipher.doFinal(ct), StandardCharsets.UTF_8)
+        } catch (_: Exception) {
+            prefs.edit().remove(key).apply()
+            null
+        }
     }
 
     private fun saveToDownloads(

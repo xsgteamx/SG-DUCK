@@ -30,7 +30,9 @@ import asyncio
 import ctypes
 import getpass
 import hashlib
+import hmac
 import ipaddress
+import secrets
 import json
 import os
 import queue
@@ -1858,10 +1860,101 @@ def _set_pty_winsize(fd: int, rows: int, cols: int) -> None:
         pass
 
 
-def run_shell_server(stream: ByteStream, shell_cmd: str = "", verbose: bool = False) -> None:
-    """运行在目标机：免 sshd 提供交互式 PTY Shell + 单条 exec 命令执行服务。"""
-    state: Dict[str, object] = {"master_fd": None, "proc": None}
+SHELL_AUTH_WINDOW_S = 120.0
+
+
+def make_shell_auth_fields(secret: str, op: str, payload_str: str) -> Dict[str, object]:
+    if not secret:
+        return {}
+    ts = int(time.time())
+    nonce = secrets.token_hex(12)
+    msg = f"{op}|{ts}|{nonce}|{payload_str}".encode("utf-8")
+    mac = hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+    return {"auth_ts": ts, "auth_nonce": nonce, "auth_mac": mac}
+
+
+def verify_shell_auth_fields(
+    secret: str,
+    op: str,
+    payload_str: str,
+    info: dict,
+    seen_nonces: Dict[str, float],
+) -> Tuple[bool, str]:
+    if not secret:
+        return True, "unauthenticated_explicit"
+    try:
+        ts = int(info.get("auth_ts", 0))
+    except (TypeError, ValueError):
+        return False, "invalid_auth_ts"
+    nonce = str(info.get("auth_nonce", "") or "")
+    mac = str(info.get("auth_mac", "") or "")
+    if not nonce or len(nonce) < 12 or not mac:
+        return False, "missing_auth"
+    now = time.time()
+    if abs(now - ts) > SHELL_AUTH_WINDOW_S:
+        return False, "auth_timestamp_expired"
+    # 清理过期 nonce 并防重放
+    for k, exp in list(seen_nonces.items()):
+        if now - exp > SHELL_AUTH_WINDOW_S * 2:
+            seen_nonces.pop(k, None)
+    if nonce in seen_nonces:
+        return False, "auth_nonce_replayed"
+    expected = hmac.new(
+        secret.encode("utf-8"),
+        f"{op}|{ts}|{nonce}|{payload_str}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    if not hmac.compare_digest(mac.lower(), expected.lower()):
+        return False, "auth_mac_invalid"
+    seen_nonces[nonce] = now
+    return True, "ok"
+
+
+def _write_shell_audit(audit_log: str, event: str, **fields) -> None:
+    rec = {
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "event": event,
+        **fields,
+    }
+    line = json.dumps(rec, ensure_ascii=False)
+    print(f"[shell-audit] {line}", file=sys.stderr, flush=True)
+    if audit_log:
+        try:
+            parent = os.path.dirname(os.path.abspath(audit_log))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            fd = os.open(audit_log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.write(fd, (line + "\n").encode("utf-8"))
+            finally:
+                os.close(fd)
+            if os.name != "nt":
+                try:
+                    os.chmod(audit_log, 0o600)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+
+def run_shell_server(
+    stream: ByteStream,
+    shell_cmd: str = "",
+    verbose: bool = False,
+    auth_secret: str = "",
+    allow_exec: bool = False,
+    allow_unauthenticated: bool = False,
+    audit_log: str = "",
+) -> None:
+    """运行在目标机：免 sshd 提供交互式 PTY Shell + 可选单条 exec 服务（强制 HMAC 鉴权与审计）。"""
+    if not auth_secret and not allow_unauthenticated:
+        raise ValueError(
+            "安全策略拒绝无鉴权启动 shell-server：CRC32 仅校验完整性而非身份认证。"
+            "请传入 --auth-secret / 设置 SG_BRIDGE_SHELL_SECRET，或在受控离线环境显式加 --allow-unauthenticated。"
+        )
+    state: Dict[str, object] = {"master_fd": None, "proc": None, "shell_authed": False}
     lock = threading.Lock()
+    seen_nonces: Dict[str, float] = {}
     link_holder: List[ReliableSerialLink] = []
 
     def send_ctrl(mtype: int, sid: int, data: bytes = b"") -> None:
@@ -2016,7 +2109,26 @@ def run_shell_server(stream: ByteStream, shell_cmd: str = "", verbose: bool = Fa
             info = json.loads(raw_body.decode("utf-8"))
             cmd = str(info.get("cmd", ""))
             timeout_s = float(info.get("timeout", 30.0))
+            if not allow_exec:
+                _write_shell_audit(audit_log, "exec_denied", reason="exec_disabled_by_policy", cmd_len=len(cmd))
+                resp = {
+                    "ok": False,
+                    "rc": -1,
+                    "stdout": "",
+                    "stderr": "exec_disabled_by_policy: start shell --mode server with --allow-exec to enable remote exec",
+                }
+                send_ctrl(MSG_EXEC_RESP, req_id, json.dumps(resp, ensure_ascii=False).encode("utf-8"))
+                return
+            with lock:
+                ok_auth, auth_reason = verify_shell_auth_fields(auth_secret, "exec", cmd, info, seen_nonces)
+            if not ok_auth:
+                _write_shell_audit(audit_log, "auth_denied", op="exec", reason=auth_reason, cmd_len=len(cmd))
+                resp = {"ok": False, "rc": -1, "stdout": "", "stderr": f"unauthorized:{auth_reason}"}
+                send_ctrl(MSG_EXEC_RESP, req_id, json.dumps(resp, ensure_ascii=False).encode("utf-8"))
+                return
+            _write_shell_audit(audit_log, "exec_start", req_id=req_id, cmd=cmd[:240], timeout=timeout_s)
             cp = subprocess.run(cmd, shell=True, capture_output=True, timeout=timeout_s)
+            _write_shell_audit(audit_log, "exec_done", req_id=req_id, rc=cp.returncode)
             resp = {
                 "ok": True,
                 "rc": cp.returncode,
@@ -2024,6 +2136,7 @@ def run_shell_server(stream: ByteStream, shell_cmd: str = "", verbose: bool = Fa
                 "stderr": cp.stderr.decode("utf-8", errors="replace"),
             }
         except Exception as e:
+            _write_shell_audit(audit_log, "exec_error", req_id=req_id, error=str(e)[:200])
             resp = {"ok": False, "rc": -1, "stdout": "", "stderr": str(e)}
         send_ctrl(MSG_EXEC_RESP, req_id, json.dumps(resp, ensure_ascii=False).encode("utf-8"))
 
@@ -2038,9 +2151,24 @@ def run_shell_server(stream: ByteStream, shell_cmd: str = "", verbose: bool = Fa
                 info = json.loads(body.decode("utf-8")) if body else {}
             except Exception:
                 pass
-            start_pty_session(int(info.get("rows", 24)), int(info.get("cols", 80)), str(info.get("shell", "")))
+            req_shell = str(info.get("shell", ""))
+            with lock:
+                ok_auth, auth_reason = verify_shell_auth_fields(auth_secret, "shell_open", req_shell, info, seen_nonces)
+                if not ok_auth:
+                    state["shell_authed"] = False
+            if not ok_auth:
+                _write_shell_audit(audit_log, "auth_denied", op="shell_open", reason=auth_reason)
+                send_ctrl(MSG_SHELL_DATA, 0, f"[shell-server] unauthorized: {auth_reason}\r\n".encode("utf-8"))
+                send_ctrl(MSG_SHELL_EXIT, 0, json.dumps({"rc": 1, "error": auth_reason}).encode("utf-8"))
+                return
+            with lock:
+                state["shell_authed"] = True
+            _write_shell_audit(audit_log, "shell_open", shell=req_shell or shell_cmd or "default")
+            start_pty_session(int(info.get("rows", 24)), int(info.get("cols", 80)), req_shell)
         elif mtype == MSG_SHELL_DATA:
             with lock:
+                if not state.get("shell_authed"):
+                    return
                 mfd = state.get("master_fd")
                 proc = state.get("proc")
             if mfd is not None:
@@ -2058,12 +2186,16 @@ def run_shell_server(stream: ByteStream, shell_cmd: str = "", verbose: bool = Fa
             try:
                 info = json.loads(body.decode("utf-8"))
                 with lock:
+                    if not state.get("shell_authed"):
+                        return
                     mfd = state.get("master_fd")
                 if mfd is not None:
                     _set_pty_winsize(mfd, int(info.get("rows", 24)), int(info.get("cols", 80)))
             except Exception:
                 pass
         elif mtype == MSG_SHELL_EXIT:
+            with lock:
+                state["shell_authed"] = False
             cleanup_shell()
         elif mtype == MSG_EXEC_REQ:
             threading.Thread(target=handle_exec, args=(sid, body), daemon=True).start()
@@ -2071,7 +2203,8 @@ def run_shell_server(stream: ByteStream, shell_cmd: str = "", verbose: bool = Fa
     link = ReliableSerialLink(stream, on_msg, verbose=verbose)
     link_holder.append(link)
     link.start()
-    print("[shell-server] 免 sshd 远程终端 / Exec 服务已就绪（Ctrl+C 退出）...")
+    auth_mode = "HMAC-SHA256" if auth_secret else "UNAUTHENTICATED (explicit opt-in)"
+    print(f"[shell-server] 免 sshd 远程终端已就绪 | auth={auth_mode} | exec={'ENABLED' if allow_exec else 'DISABLED'}（Ctrl+C 退出）...")
     try:
         while True:
             time.sleep(0.5)
@@ -2080,7 +2213,12 @@ def run_shell_server(stream: ByteStream, shell_cmd: str = "", verbose: bool = Fa
         link.stop()
 
 
-def run_shell_client(stream: ByteStream, req_shell: str = "", verbose: bool = False) -> None:
+def run_shell_client(
+    stream: ByteStream,
+    req_shell: str = "",
+    verbose: bool = False,
+    auth_secret: str = "",
+) -> None:
     """运行在控制机：免 sshd 交互式终端客户端（按 Ctrl+] 安全退出）。"""
     exited = threading.Event()
     stdout_buf = sys.stdout.buffer
@@ -2107,7 +2245,9 @@ def run_shell_client(stream: ByteStream, req_shell: str = "", verbose: bool = Fa
             cols, rows = ts.columns, ts.lines
         except OSError:
             cols, rows = 100, 30
-        open_meta = json.dumps({"cols": cols, "rows": rows, "shell": req_shell}).encode("utf-8")
+        open_payload = {"cols": cols, "rows": rows, "shell": req_shell}
+        open_payload.update(make_shell_auth_fields(auth_secret, "shell_open", req_shell))
+        open_meta = json.dumps(open_payload).encode("utf-8")
         link.send_reliable(struct.pack(">BH", MSG_SHELL_OPEN, 0) + open_meta)
         print("[shell] 已进入远端交互 Shell（按 Ctrl+] 断开退出）\r\n")
 
@@ -2190,7 +2330,13 @@ def run_shell_client(stream: ByteStream, req_shell: str = "", verbose: bool = Fa
         print("\n[shell] 会话已关闭。")
 
 
-def run_remote_exec(stream: ByteStream, cmd: str, timeout_s: float = 30.0, verbose: bool = False) -> dict:
+def run_remote_exec(
+    stream: ByteStream,
+    cmd: str,
+    timeout_s: float = 30.0,
+    verbose: bool = False,
+    auth_secret: str = "",
+) -> dict:
     """经串口/BLE 向目标机 shell-server 发送单条命令并同步取回 stdout/stderr（供脚本与 MCP Server 调用）。"""
     done_ev = threading.Event()
     box: List[dict] = []
@@ -2212,7 +2358,9 @@ def run_remote_exec(stream: ByteStream, cmd: str, timeout_s: float = 30.0, verbo
     try:
         if not link.handshake(timeout=10.0):
             raise TimeoutError("握手超时：请确认目标机已运行 shell --mode server")
-        req_body = json.dumps({"cmd": cmd, "timeout": timeout_s}).encode("utf-8")
+        req_obj = {"cmd": cmd, "timeout": timeout_s}
+        req_obj.update(make_shell_auth_fields(auth_secret, "exec", cmd))
+        req_body = json.dumps(req_obj).encode("utf-8")
         link.send_reliable(struct.pack(">BH", MSG_EXEC_REQ, req_id) + req_body)
         if not done_ev.wait(timeout=timeout_s + 8.0):
             raise TimeoutError("等待远端命令执行结果超时")
@@ -2630,17 +2778,67 @@ def run_selftest() -> None:
         stop_echo2.set()
         echo_srv2.close()
 
-    # 5) 测试免 sshd 单条命令远程 Exec
-    q_ex_a: queue.Queue = queue.Queue()
-    q_ex_b: queue.Queue = queue.Queue()
-    s_ex_srv = _LossyPipeStream(q_ex_a, q_ex_b, drop_rate=0.01)
-    s_ex_cli = _LossyPipeStream(q_ex_b, q_ex_a, drop_rate=0.01)
-    srv_t = threading.Thread(target=run_shell_server, args=(s_ex_srv, "", False), daemon=True)
-    srv_t.start()
+    # 5) 测试免 sshd 远程 Exec 端到端 HMAC 鉴权、默认拒绝策略与审计日志
+    import tempfile as _tf
+    test_secret = "SgDuck_TestSecret_9999!"
+    # 5a) 未配密钥且未显式允许无鉴权 -> 必须拒绝启动
+    try:
+        run_shell_server(_LossyPipeStream(queue.Queue(), queue.Queue(), 0.0))
+        raise AssertionError("shell server should refuse unauthenticated start by default")
+    except ValueError:
+        pass
+    # 5b) 开启 HMAC 鉴权 + allow_exec=True + audit_log
+    with _tf.TemporaryDirectory() as _td:
+        audit_path = os.path.join(_td, "shell_audit.log")
+        q_ex_a: queue.Queue = queue.Queue()
+        q_ex_b: queue.Queue = queue.Queue()
+        s_ex_srv = _LossyPipeStream(q_ex_a, q_ex_b, drop_rate=0.01)
+        s_ex_cli = _LossyPipeStream(q_ex_b, q_ex_a, drop_rate=0.01)
+        srv_t = threading.Thread(
+            target=run_shell_server,
+            kwargs={
+                "stream": s_ex_srv,
+                "shell_cmd": "",
+                "verbose": False,
+                "auth_secret": test_secret,
+                "allow_exec": True,
+                "audit_log": audit_path,
+            },
+            daemon=True,
+        )
+        srv_t.start()
+        time.sleep(0.15)
+        # 错误密钥必须被拒
+        bad_res = run_remote_exec(s_ex_cli, "echo SHOULD_FAIL", timeout_s=5.0, auth_secret="WrongSecret_0000")
+        assert not bad_res.get("ok") and "unauthorized" in bad_res.get("stderr", ""), f"wrong secret accepted: {bad_res}"
+        # 缺少密钥必须被拒
+        no_res = run_remote_exec(s_ex_cli, "echo SHOULD_FAIL", timeout_s=5.0, auth_secret="")
+        assert not no_res.get("ok") and "unauthorized" in no_res.get("stderr", ""), f"missing secret accepted: {no_res}"
+        # 正确密钥成功执行
+        ex_res = run_remote_exec(s_ex_cli, "echo SG_DUCK_EXEC_OK", timeout_s=5.0, auth_secret=test_secret)
+        assert ex_res.get("ok") and "SG_DUCK_EXEC_OK" in ex_res.get("stdout", ""), f"exec failed: {ex_res}"
+        # 防重放校验单元测试
+        seen_n: Dict[str, float] = {}
+        af = make_shell_auth_fields(test_secret, "exec", "id")
+        assert verify_shell_auth_fields(test_secret, "exec", "id", af, seen_n)[0] is True
+        assert verify_shell_auth_fields(test_secret, "exec", "id", af, seen_n) == (False, "auth_nonce_replayed")
+        # 审计日志落盘校验
+        audit_text = open(audit_path, "r", encoding="utf-8").read()
+        assert "auth_denied" in audit_text and "exec_start" in audit_text and "exec_done" in audit_text
+    # 5c) allow_exec=False 时即便密钥正确也必须拒绝 exec
+    q_ex2_a: queue.Queue = queue.Queue()
+    q_ex2_b: queue.Queue = queue.Queue()
+    s_ex2_srv = _LossyPipeStream(q_ex2_a, q_ex2_b, drop_rate=0.0)
+    s_ex2_cli = _LossyPipeStream(q_ex2_b, q_ex2_a, drop_rate=0.0)
+    threading.Thread(
+        target=run_shell_server,
+        kwargs={"stream": s_ex2_srv, "auth_secret": test_secret, "allow_exec": False},
+        daemon=True,
+    ).start()
     time.sleep(0.15)
-    ex_res = run_remote_exec(s_ex_cli, "echo SG_DUCK_EXEC_OK", timeout_s=5.0)
-    assert ex_res.get("ok") and "SG_DUCK_EXEC_OK" in ex_res.get("stdout", ""), f"exec failed: {ex_res}"
-    print("[PASS] 免 sshd 远程命令 Exec 测试通过（stdout 精确回传）")
+    dis_res = run_remote_exec(s_ex2_cli, "echo NO_EXEC", timeout_s=5.0, auth_secret=test_secret)
+    assert not dis_res.get("ok") and "exec_disabled_by_policy" in dis_res.get("stderr", ""), f"disabled exec ran: {dis_res}"
+    print("[PASS] 免 sshd 远程 Exec HMAC 鉴权、防重放、默认禁 exec 与审计日志测试通过")
 
     # 6) 测试 CLI exec --cmd --json 参数解析（回归测试：不与 subparser dest 冲突）
     parsed_exec = build_arg_parser().parse_args(["exec", "--port", "COM3", "--json", "--cmd", "uname -a"])
@@ -3106,10 +3304,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_s5.add_argument("-v", "--verbose", action="store_true")
 
     # 7) shell（免 sshd 远程交互 PTY 终端）
-    p_sh = sub.add_parser("shell", help="免 sshd 远程交互式 PTY Shell（目标机无需安装/开启 SSH 服务）")
+    p_sh = sub.add_parser("shell", help="免 sshd 远程交互式 PTY Shell（需端到端 HMAC 鉴权，默认关闭 exec）")
     add_transport_args(p_sh)
     p_sh.add_argument("--mode", choices=["server", "client"], required=True, help="server=运行在目标机；client=运行在控制机")
     p_sh.add_argument("--shell", default="", help="指定 Shell 程序，如 /bin/bash 或 /bin/sh")
+    p_sh.add_argument("--auth-secret", default="", help="端到端 HMAC-SHA256 共享密钥（建议用环境变量 SG_BRIDGE_SHELL_SECRET）")
+    p_sh.add_argument("--allow-exec", action="store_true", help="server 模式：显式启用远程单条 exec 命令执行（默认关闭）")
+    p_sh.add_argument("--allow-unauthenticated", action="store_true", help="server 模式：仅限受控离线调试，跳过端到端鉴权（不推荐）")
+    p_sh.add_argument("--audit-log", default="", help="server 模式：结构化安全审计日志路径（0600 权限）")
     p_sh.add_argument("-v", "--verbose", action="store_true")
 
     # 8) exec（免 sshd 单条命令执行，JSON 输出便于脚本与 AI Agent 调用）
@@ -3117,6 +3319,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     add_transport_args(p_ex)
     p_ex.add_argument("--cmd", dest="exec_cmd", required=True, help="要在目标机执行的 Shell 命令")
     p_ex.add_argument("--timeout", type=float, default=30.0, help="超时秒数（默认 30s）")
+    p_ex.add_argument("--auth-secret", default="", help="端到端 HMAC-SHA256 共享密钥（默认读取 SG_BRIDGE_SHELL_SECRET）")
     p_ex.add_argument("--json", action="store_true", help="以 JSON 格式输出 rc/stdout/stderr")
     p_ex.add_argument("-v", "--verbose", action="store_true")
 
@@ -3327,13 +3530,29 @@ def main() -> None:
                 tun.stop()
 
         elif args.cmd == "shell":
+            shell_secret = args.auth_secret or os.environ.get("SG_BRIDGE_SHELL_SECRET", "")
             if args.mode == "server":
-                run_shell_server(stream, shell_cmd=args.shell, verbose=args.verbose)
+                run_shell_server(
+                    stream,
+                    shell_cmd=args.shell,
+                    verbose=args.verbose,
+                    auth_secret=shell_secret,
+                    allow_exec=args.allow_exec,
+                    allow_unauthenticated=args.allow_unauthenticated,
+                    audit_log=args.audit_log,
+                )
             else:
-                run_shell_client(stream, req_shell=args.shell, verbose=args.verbose)
+                run_shell_client(stream, req_shell=args.shell, verbose=args.verbose, auth_secret=shell_secret)
 
         elif args.cmd == "exec":
-            res = run_remote_exec(stream, args.exec_cmd, timeout_s=args.timeout, verbose=args.verbose)
+            shell_secret = args.auth_secret or os.environ.get("SG_BRIDGE_SHELL_SECRET", "")
+            res = run_remote_exec(
+                stream,
+                args.exec_cmd,
+                timeout_s=args.timeout,
+                verbose=args.verbose,
+                auth_secret=shell_secret,
+            )
             if args.json:
                 print(json.dumps(res, ensure_ascii=False, indent=2))
             else:

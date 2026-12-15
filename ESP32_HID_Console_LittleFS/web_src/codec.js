@@ -127,11 +127,34 @@ async function gzipBytes(bytes) {
   return new Uint8Array(buf);
 }
 
-async function gunzipBytes(bytes) {
+const MAX_SGBOX_DECOMPRESSED_BYTES = 16 * 1024 * 1024;
+
+async function gunzipBytes(bytes, maxBytes = MAX_SGBOX_DECOMPRESSED_BYTES) {
   if (typeof DecompressionStream === "undefined") return null;
   const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
-  const buf = await new Response(stream).arrayBuffer();
-  return new Uint8Array(buf);
+  const reader = stream.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          try { await reader.cancel(); } catch (_) {}
+          throw new Error("解压后体积超过安全上限 (" + Math.round(maxBytes / 1024 / 1024) + " MB)，已中止防 gzip 炸弹");
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    try { reader.releaseLock(); } catch (_) {}
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) { out.set(c, off); off += c.byteLength; }
+  return out;
 }
 
 function sanitizeTargetFilename(name) {
@@ -167,10 +190,9 @@ function _randomBytes(n) {
   const out = new Uint8Array(n);
   if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
     crypto.getRandomValues(out);
-  } else {
-    for (let i = 0; i < n; i++) out[i] = Math.floor(Math.random() * 256);
+    return out;
   }
-  return out;
+  throw new Error("当前环境缺少密码学安全随机数源 (crypto.getRandomValues)，已拒绝生成不安全加密参数");
 }
 
 function _hmacSha256(keyBytes, msgBytes) {

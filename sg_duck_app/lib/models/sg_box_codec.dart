@@ -491,7 +491,7 @@ class SgBoxCodec {
       Uint8List payload = Uint8List.sublistView(inner, 2 + metaLen);
       bool gunzipped = false;
       if (gzipped) {
-        payload = Uint8List.fromList(gzip.decode(payload));
+        payload = _safeGunzip(payload);
         gunzipped = true;
       }
       final calcSha = SgCodec.sha256Hex(payload);
@@ -528,7 +528,7 @@ class SgBoxCodec {
         payload[1] == 0x8b &&
         payload[2] == 0x08) {
       try {
-        payload = Uint8List.fromList(gzip.decode(payload));
+        payload = _safeGunzip(payload);
         gunzipped = true;
       } catch (_) {}
     }
@@ -548,4 +548,34 @@ class SgBoxCodec {
       textPreview: isText ? utf8.decode(payload, allowMalformed: true) : null,
     );
   }
+
+  static const int maxDecompressedBytes = 16 * 1024 * 1024;
+
+  static Uint8List _safeGunzip(Uint8List data, {int maxBytes = maxDecompressedBytes}) {
+    final out = BytesBuilder(copy: false);
+    int total = 0;
+    final sink = gzip.decoder.startChunkedConversion(
+      _BoundedByteSink((chunk) {
+        total += chunk.length;
+        if (total > maxBytes) {
+          throw FormatException('解压后体积超过安全上限 (${maxBytes ~/ (1024 * 1024)} MB)，已中止防 gzip 炸弹');
+        }
+        out.add(chunk);
+      }),
+    );
+    sink.add(data);
+    sink.close();
+    return out.takeBytes();
+  }
+}
+
+class _BoundedByteSink implements Sink<List<int>> {
+  final void Function(List<int>) _onData;
+  _BoundedByteSink(this._onData);
+
+  @override
+  void add(List<int> data) => _onData(data);
+
+  @override
+  void close() {}
 }

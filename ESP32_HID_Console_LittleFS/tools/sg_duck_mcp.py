@@ -218,7 +218,7 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "sg_bridge_exec",
-        "description": "经双串口或 BLE 5.0 无线透传在目标机执行单条 Shell 命令并返回 stdout/stderr（需目标机运行 sg_serial_bridge.py shell --mode server）",
+        "description": "经双串口或 BLE 5.0 无线透传在目标机执行单条 Shell 命令并返回 stdout/stderr（需目标机人工显式启用 shell --mode server --allow-exec 并配置相同 SG_BRIDGE_SHELL_SECRET）",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -305,7 +305,7 @@ def handle_tool_call(name: str, args: dict) -> dict:
             cmd_argv.append("--ble")
             dev = os.environ.get("SG_DUCK_BLE_DEVICE", "SG_Duck")
             cmd_argv += ["--ble-device", dev]
-            # SG_DUCK_TOKEN 自动由子进程环境变量继承，不放到命令行参数中避免泄露
+            # SG_DUCK_TOKEN / SG_BRIDGE_SHELL_SECRET 自动由子进程环境变量继承，不放到命令行参数中避免泄露
         else:
             port = args.get("port") or os.environ.get("SG_DUCK_PORT", "")
             if not port:

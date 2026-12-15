@@ -6,6 +6,7 @@
 #include <Preferences.h>
 #include <LittleFS.h>
 #include <esp_system.h>
+#include <mbedtls/sha256.h>
 #include <vector>
 #include <algorithm>
 #include <NimBLEDevice.h>
@@ -26,13 +27,47 @@
 
 // ===================== User Config =====================
 // 复制 secrets.example.h 为 secrets.h 并修改本地密码，切勿将 secrets.h 提交到 Git 仓库
+// Fail-closed：缺少 secrets.h 时拒绝编译；仅在显式定义 SG_DUCK_ALLOW_EXAMPLE_SECRETS（仅限离线编译测试）时才回退示例文件。
 #if __has_include("secrets.h")
 #include "secrets.h"
-#else
+#elif defined(SG_DUCK_ALLOW_EXAMPLE_SECRETS)
 #include "secrets.example.h"
+#else
+#error "Missing ESP32_HID_Console_LittleFS/secrets.h! Copy secrets.example.h to secrets.h and set a unique WEB_PASSWORD (>=8 chars) and SETUP_AP_PASS (>=8 chars). Never commit secrets.h."
 #endif
 
-const char* FIRMWARE_VERSION = "2026-12-15-v12.5";
+#ifndef EXTRA_ALLOWED_ORIGIN
+#define EXTRA_ALLOWED_ORIGIN ""
+#endif
+#ifndef OTA_PASSWORD
+#define OTA_PASSWORD ""
+#endif
+
+// 运行时凭据校验：空值 / 过短 / 公开示例值 一律视为未配置，设备 fail closed（所有无线鉴权拒绝，不开配网热点）
+bool secretsConfigValid = false;
+
+static bool sgSecretIsBanned(const char* v, const char* const* banned, size_t n) {
+  for (size_t i = 0; i < n; i++) {
+    if (strcasecmp(v, banned[i]) == 0) return true;
+  }
+  return false;
+}
+
+bool validateSecretsConfig() {
+  static const char* const BANNED_WEB[] = {
+    "CHANGE_ME_WEB_PASSWORD", "YOUR_STRONG_PASSWORD", "12345678", "123456789", "password", "admin", "admin123"
+  };
+  static const char* const BANNED_AP[] = {
+    "CHANGE_ME_12345678", "YOUR_AP_PASSWORD_8+", "12345678", "123456789", "password"
+  };
+  if (!WEB_PASSWORD || strlen(WEB_PASSWORD) < 8) return false;
+  if (sgSecretIsBanned(WEB_PASSWORD, BANNED_WEB, sizeof(BANNED_WEB) / sizeof(BANNED_WEB[0]))) return false;
+  if (!SETUP_AP_PASS || strlen(SETUP_AP_PASS) < 8) return false;
+  if (sgSecretIsBanned(SETUP_AP_PASS, BANNED_AP, sizeof(BANNED_AP) / sizeof(BANNED_AP[0]))) return false;
+  return true;
+}
+
+const char* FIRMWARE_VERSION = "2026-12-15-v12.5-sec1";
 const char* REPO_URL = "https://github.com/xsgteamx/SG-DUCK";
 const char* ONLINE_CONSOLE_URL = "https://xsgteamx.github.io/SG-DUCK/";
 
@@ -373,6 +408,14 @@ volatile uint16_t bleConnHandle = BLE_HS_CONN_HANDLE_NONE;
 volatile uint16_t bleNegotiatedMtu = 23;
 volatile uint32_t bleSessionGen = 0;
 volatile bool bleDisconnectedPendingCleanup = false;
+// 仅当当前 BLE 连接句柄通过 token 鉴权后才允许读写桥接/接收主动通知（防止未授权对端或并发第二连接串用）
+volatile uint16_t bleAuthorizedConnHandle = BLE_HS_CONN_HANDLE_NONE;
+volatile uint32_t bleAuthorizedSessionGen = 0;
+volatile uint16_t bridgeBleConnHandle = BLE_HS_CONN_HANDLE_NONE;
+inline bool bleIsAuthorized() {
+  return bleConnected && bleConnHandle != BLE_HS_CONN_HANDLE_NONE &&
+         bleAuthorizedConnHandle == bleConnHandle && bleAuthorizedSessionGen == bleSessionGen;
+}
 
 NimBLEServer* bleServer = nullptr;
 NimBLECharacteristic* bleTxChar = nullptr;
@@ -580,6 +623,7 @@ void stopMacroTask(bool notifySerial, bool notifyBle, size_t* outDone, size_t* o
 void sendBleLine(const String& line);
 void notifyChannels(const String& line, bool toSerial, bool toBle);
 String handleJsonCommand(JsonDocument& doc, bool fromSerial, bool fromBle);
+String handleJsonCommandImpl(JsonDocument& doc, bool fromSerial, bool fromBle);
 void initBleIfNeeded();
 void applyRgbColor(uint8_t r, uint8_t g, uint8_t b);
 uint32_t clampBridgeBaud(uint32_t baud);
@@ -630,28 +674,188 @@ void generateSessionToken() {
   sessionToken = String(buf);
 }
 
-bool isAuthenticated() {
-  if (sessionToken.length() && server.hasHeader("Cookie")) {
-    String cookie = server.header("Cookie");
-    String expected = "ESP32_AUTH=" + sessionToken;
-    int idx = cookie.indexOf(expected);
-    if (idx >= 0) {
-      int afterIdx = idx + expected.length();
-      if (afterIdx >= (int)cookie.length() ||
-          cookie[afterIdx] == ';' || cookie[afterIdx] == ' ' ||
-          cookie[afterIdx] == '\r' || cookie[afterIdx] == '\n') {
-        return true;
-      }
-    }
+// ---------- 会话 / 限流 / 常量时间比较 / 一次性 WS Bridge 令牌 ----------
+String gCurrentRequestId = "";
+unsigned long sessionExpiresAtMs = 0;
+static const unsigned long SESSION_TTL_MS = 12UL * 3600UL * 1000UL;  // 服务端会话 12 小时过期
+String wsBridgeToken = "";
+unsigned long wsBridgeTokenExpiresAtMs = 0;
+static const unsigned long WS_BRIDGE_TOKEN_TTL_MS = 30000UL;         // /bridge 一次性令牌 30 秒过期
+
+String issueWsBridgeToken() {
+  char buf[33];
+  uint32_t r1 = esp_random();
+  uint32_t r2 = esp_random();
+  uint32_t r3 = esp_random();
+  uint32_t r4 = esp_random();
+  snprintf(buf, sizeof(buf), "%08lx%08lx%08lx%08lx",
+           (unsigned long)r1, (unsigned long)r2, (unsigned long)r3, (unsigned long)r4);
+  wsBridgeToken = String(buf);
+  wsBridgeTokenExpiresAtMs = millis() + WS_BRIDGE_TOKEN_TTL_MS;
+  if (wsBridgeTokenExpiresAtMs == 0) wsBridgeTokenExpiresAtMs = 1;
+  return wsBridgeToken;
+}
+
+void consumeWsBridgeToken() {
+  wsBridgeToken = "";
+  wsBridgeTokenExpiresAtMs = 0;
+}
+
+const char* getActiveWsBridgeToken() {
+  if (!secretsConfigValid || wsBridgeToken.length() == 0) return nullptr;
+  if (wsBridgeTokenExpiresAtMs == 0 || (long)(millis() - wsBridgeTokenExpiresAtMs) >= 0) {
+    consumeWsBridgeToken();
+    return nullptr;
   }
+  return wsBridgeToken.c_str();
+}
+uint8_t authFailCount = 0;
+uint8_t authLockLevel = 0;
+unsigned long authLockedUntilMs = 0;
+unsigned long authLastFailMs = 0;
+
+bool constantTimeEquals(const String& a, const String& b) {
+  size_t la = a.length(), lb = b.length();
+  if (la == 0 || lb == 0) return false;
+  size_t n = la > lb ? la : lb;
+  uint8_t diff = (la != lb) ? 1 : 0;
+  for (size_t i = 0; i < n; i++) {
+    uint8_t ca = i < la ? (uint8_t)a[i] : 0;
+    uint8_t cb = i < lb ? (uint8_t)b[i] : 0;
+    diff |= (uint8_t)(ca ^ cb);
+  }
+  return diff == 0;
+}
+
+bool passwordMatches(const String& candidate) {
+  return secretsConfigValid && constantTimeEquals(candidate, String(WEB_PASSWORD));
+}
+
+bool isAuthRateLimited() {
+  unsigned long now = millis();
+  if (authFailCount > 0 && authLastFailMs != 0 && (now - authLastFailMs) > 600000UL) {
+    authFailCount = 0;
+    authLockLevel = 0;
+    authLockedUntilMs = 0;
+  }
+  return authLockedUntilMs != 0 && (long)(now - authLockedUntilMs) < 0;
+}
+
+void recordAuthFailure() {
+  unsigned long now = millis();
+  authLastFailMs = now ? now : 1;
+  if (authFailCount < 255) authFailCount++;
+  if (authFailCount >= 5) {
+    unsigned long lockMs = 15000UL << authLockLevel;
+    if (lockMs > 300000UL) lockMs = 300000UL;
+    if (authLockLevel < 5) authLockLevel++;
+    authLockedUntilMs = now + lockMs;
+    if (authLockedUntilMs == 0) authLockedUntilMs = 1;
+  }
+}
+
+void resetAuthFailures() {
+  authFailCount = 0;
+  authLockLevel = 0;
+  authLockedUntilMs = 0;
+  authLastFailMs = 0;
+}
+
+// 严格按 ';' 分段并精确匹配 Cookie 名称，避免 FAKE_ESP32_AUTH=xxx 之类的子串误匹配
+String extractCookieValue(const String& header, const char* name) {
+  String key = String(name) + "=";
+  int len = (int)header.length();
+  int pos = 0;
+  while (pos < len) {
+    int end = header.indexOf(';', pos);
+    if (end < 0) end = len;
+    String part = header.substring(pos, end);
+    part.trim();
+    if (part.startsWith(key)) return part.substring(key.length());
+    pos = end + 1;
+  }
+  return "";
+}
+
+bool isAuthenticated() {
+  if (!secretsConfigValid || sessionToken.length() != 32) return false;
+  if ((long)(millis() - sessionExpiresAtMs) >= 0) {
+    sessionToken = "";
+    sessionExpiresAtMs = 0;
+    return false;
+  }
+  if (!server.hasHeader("Cookie")) return false;
+  return constantTimeEquals(extractCookieValue(server.header("Cookie"), "ESP32_AUTH"), sessionToken);
+}
+
+// HTTP 鉴权：会话 Cookie 或 X-Auth-Token 请求头（不再接受 URL ?token=，避免口令进入 URL/代理日志）
+bool isHttpTokenAuthorized() {
+  if (isAuthenticated()) return true;
+  if (!secretsConfigValid) return false;
+  if (!server.hasHeader("X-Auth-Token")) return false;
+  if (isAuthRateLimited()) return false;
+  if (passwordMatches(server.header("X-Auth-Token"))) {
+    resetAuthFailures();
+    return true;
+  }
+  recordAuthFailure();
   return false;
 }
 
-bool isHttpTokenAuthorized() {
-  if (isAuthenticated()) return true;
-  if (server.hasHeader("X-Auth-Token") && server.header("X-Auth-Token") == WEB_PASSWORD) return true;
-  if (server.hasArg("token") && server.arg("token") == WEB_PASSWORD) return true;
+// ---------- OTA 可选完整性 / 独立口令 ----------
+static mbedtls_sha256_context otaShaCtx;
+static bool otaShaActive = false;
+static uint8_t otaShaExpected[32];
+
+static void otaShaAbort() {
+  if (otaShaActive) {
+    mbedtls_sha256_free(&otaShaCtx);
+    otaShaActive = false;
+  }
+}
+
+static bool otaHexNibble(char c, uint8_t& v) {
+  if (c >= '0' && c <= '9') { v = (uint8_t)(c - '0'); return true; }
+  if (c >= 'a' && c <= 'f') { v = (uint8_t)(c - 'a' + 10); return true; }
+  if (c >= 'A' && c <= 'F') { v = (uint8_t)(c - 'A' + 10); return true; }
   return false;
+}
+
+static bool otaShaBeginFromHex(const String& hex) {
+  if (hex.length() != 64) return false;
+  uint8_t tmp[32];
+  for (int i = 0; i < 32; i++) {
+    uint8_t hi, lo;
+    if (!otaHexNibble(hex[i * 2], hi) || !otaHexNibble(hex[i * 2 + 1], lo)) return false;
+    tmp[i] = (uint8_t)((hi << 4) | lo);
+  }
+  otaShaAbort();
+  memcpy(otaShaExpected, tmp, sizeof(tmp));
+  mbedtls_sha256_init(&otaShaCtx);
+  mbedtls_sha256_starts(&otaShaCtx, 0);
+  otaShaActive = true;
+  return true;
+}
+
+static void otaShaUpdate(const uint8_t* data, size_t len) {
+  if (otaShaActive && data && len) mbedtls_sha256_update(&otaShaCtx, data, len);
+}
+
+// 未提供期望哈希时返回 true（向后兼容）；提供但不匹配返回 false
+static bool otaShaVerifyAndFinish() {
+  if (!otaShaActive) return true;
+  uint8_t out[32];
+  mbedtls_sha256_finish(&otaShaCtx, out);
+  mbedtls_sha256_free(&otaShaCtx);
+  otaShaActive = false;
+  uint8_t diff = 0;
+  for (int i = 0; i < 32; i++) diff |= (uint8_t)(out[i] ^ otaShaExpected[i]);
+  return diff == 0;
+}
+
+static bool otaPasswordOk(const String& supplied) {
+  if (strlen(OTA_PASSWORD) == 0) return true;
+  return constantTimeEquals(supplied, String(OTA_PASSWORD));
 }
 
 bool canAccessPortal() {
@@ -659,11 +863,47 @@ bool canAccessPortal() {
   return isAuthenticated();
 }
 
-void addCorsHeaders() {
-  server.sendHeader("Access-Control-Allow-Origin", "*");
+static bool originMatchesBase(const String& origin, const String& base) {
+  if (origin == base) return true;
+  String prefix = base + ":";
+  if (!origin.startsWith(prefix)) return false;
+  String port = origin.substring(prefix.length());
+  if (!port.length() || port.length() > 5) return false;
+  for (size_t i = 0; i < port.length(); i++) {
+    if (port[i] < '0' || port[i] > '9') return false;
+  }
+  return true;
+}
+
+// 精确 Origin allowlist：GitHub Pages 控制台 / 本机回环 / 设备自身地址 / 编译期额外 Origin
+bool isAllowedCorsOrigin(const String& origin) {
+  if (!origin.length()) return false;
+  if (origin == "https://xsgteamx.github.io") return true;
+  static const char* const bases[] = {
+    "http://localhost", "https://localhost", "http://127.0.0.1", "https://127.0.0.1", "http://192.168.4.1"
+  };
+  for (size_t i = 0; i < sizeof(bases) / sizeof(bases[0]); i++) {
+    if (originMatchesBase(origin, String(bases[i]))) return true;
+  }
+  if (WiFi.status() == WL_CONNECTED && originMatchesBase(origin, "http://" + WiFi.localIP().toString())) return true;
+  if (mdnsHost.length() && originMatchesBase(origin, "http://" + mdnsHost + ".local")) return true;
+  if (strlen(EXTRA_ALLOWED_ORIGIN) > 0 && origin == EXTRA_ALLOWED_ORIGIN) return true;
+  return false;
+}
+
+bool addCorsHeaders() {
+  if (!server.hasHeader("Origin")) return false;
+  String origin = server.header("Origin");
+  if (!isAllowedCorsOrigin(origin)) return false;
+  server.sendHeader("Access-Control-Allow-Origin", origin);
+  server.sendHeader("Vary", "Origin");
   server.sendHeader("Access-Control-Allow-Methods", "POST, GET, OPTIONS");
-  server.sendHeader("Access-Control-Allow-Headers", "Content-Type, X-Auth-Token");
-  server.sendHeader("Access-Control-Allow-Private-Network", "true");
+  server.sendHeader("Access-Control-Allow-Headers", "Content-Type, X-Auth-Token, X-Firmware-SHA256, X-OTA-Password");
+  if (server.hasHeader("Access-Control-Request-Private-Network") &&
+      server.header("Access-Control-Request-Private-Network") == "true") {
+    server.sendHeader("Access-Control-Allow-Private-Network", "true");
+  }
+  return true;
 }
 
 void sendHttpJson(const String& json, int code = 200) {
@@ -672,12 +912,17 @@ void sendHttpJson(const String& json, int code = 200) {
 }
 
 void sendHttpOptions() {
+  if (server.hasHeader("Origin") && !isAllowedCorsOrigin(server.header("Origin"))) {
+    server.send(403, "text/plain; charset=utf-8", "Forbidden origin");
+    return;
+  }
   addCorsHeaders();
   server.send(204);
 }
 
 String serializeResponse(JsonDocument& doc) {
   doc["firmware"] = FIRMWARE_VERSION;
+  if (gCurrentRequestId.length()) doc["requestId"] = gCurrentRequestId;
   String out;
   serializeJson(doc, out);
   return out;
@@ -703,7 +948,7 @@ void markLedError(unsigned long durationMs = 2000) {
 
 void notifyChannels(const String& line, bool toSerial, bool toBle) {
   if (toSerial && !isUartBridgeClaimed()) Serial.println(line);
-  if (toBle && bleConnected) sendBleLine(line);
+  if (toBle && bleConnected && bleIsAuthorized()) sendBleLine(line);
 }
 
 bool isTypingBusy() {
@@ -901,10 +1146,20 @@ size_t bleBridgePopRxBytes(uint8_t* dst, size_t maxLen) {
 
 class SGServerCallbacks : public NimBLEServerCallbacks {
   void onConnect(NimBLEServer* pServer, NimBLEConnInfo& connInfo) override {
+    uint16_t newHandle = connInfo.getConnHandle();
+    // 单连接模型：已有活跃连接时拒绝第二个对端，避免会话/句柄被抢占串用
+    if (bleConnected && bleConnHandle != BLE_HS_CONN_HANDLE_NONE && bleConnHandle != newHandle) {
+      pServer->disconnect(newHandle);
+      CONSOLE_LOG_PRINTF("BLE extra connection rejected, handle=%u\n", (unsigned)newHandle);
+      return;
+    }
     bleSessionGen++;
     bleConnected = true;
     bleBridgeSubscribed = false;
-    bleConnHandle = connInfo.getConnHandle();
+    bleAuthorizedConnHandle = BLE_HS_CONN_HANDLE_NONE;
+    bleAuthorizedSessionGen = 0;
+    bridgeBleConnHandle = BLE_HS_CONN_HANDLE_NONE;
+    bleConnHandle = newHandle;
     bleNegotiatedMtu = pServer->getPeerMTU(bleConnHandle);
     // 请求低连接间隔并设置 6s 监督超时，避免 Wi-Fi 信道扫描期间断连
     pServer->updateConnParams(bleConnHandle, 6, 12, 0, 600);
@@ -912,10 +1167,14 @@ class SGServerCallbacks : public NimBLEServerCallbacks {
   }
 
   void onDisconnect(NimBLEServer* pServer, NimBLEConnInfo& connInfo, int reason) override {
-    (void)connInfo;
+    // 忽略被拒绝的第二连接触发的断连事件，避免误清理合法会话
+    if (connInfo.getConnHandle() != bleConnHandle) return;
     bleSessionGen++;
     bleConnected = false;
     bleBridgeSubscribed = false;
+    bleAuthorizedConnHandle = BLE_HS_CONN_HANDLE_NONE;
+    bleAuthorizedSessionGen = 0;
+    bridgeBleConnHandle = BLE_HS_CONN_HANDLE_NONE;
     bleConnHandle = BLE_HS_CONN_HANDLE_NONE;
     bleNegotiatedMtu = 23;
     if (bridgeMode == BRIDGE_MODE_BLE) {
@@ -931,7 +1190,7 @@ class SGServerCallbacks : public NimBLEServerCallbacks {
   }
 
   void onMTUChange(uint16_t MTU, NimBLEConnInfo& connInfo) override {
-    (void)connInfo;
+    if (connInfo.getConnHandle() != bleConnHandle) return;
     bleNegotiatedMtu = MTU;
     CONSOLE_LOG_PRINTF("BLE MTU updated: %u\n", MTU);
   }
@@ -939,7 +1198,7 @@ class SGServerCallbacks : public NimBLEServerCallbacks {
 
 class SGRxCallbacks : public NimBLECharacteristicCallbacks {
   void onWrite(NimBLECharacteristic* pCharacteristic, NimBLEConnInfo& connInfo) override {
-    (void)connInfo;
+    if (connInfo.getConnHandle() != bleConnHandle) return;
     std::string val = pCharacteristic->getValue();
     if (!val.empty()) {
       blePushRxBytes(reinterpret_cast<const uint8_t*>(val.data()), val.size());
@@ -949,8 +1208,9 @@ class SGRxCallbacks : public NimBLECharacteristicCallbacks {
 
 class SGBridgeRxCallbacks : public NimBLECharacteristicCallbacks {
   void onWrite(NimBLECharacteristic* pCharacteristic, NimBLEConnInfo& connInfo) override {
-    (void)connInfo;
+    // 原始桥接数据必须来自已授权的当前连接句柄，且与桥接会话绑定
     if (!bleConnected || bridgeMode != BRIDGE_MODE_BLE || bleSessionGen != bridgeBleSessionGen) return;
+    if (connInfo.getConnHandle() != bridgeBleConnHandle || bridgeBleConnHandle != bleAuthorizedConnHandle) return;
     std::string val = pCharacteristic->getValue();
     if (!val.empty()) {
       bleBridgePushRxBytes(reinterpret_cast<const uint8_t*>(val.data()), val.size());
@@ -961,7 +1221,7 @@ class SGBridgeRxCallbacks : public NimBLECharacteristicCallbacks {
 class SGBridgeTxCallbacks : public NimBLECharacteristicCallbacks {
   void onSubscribe(NimBLECharacteristic* pCharacteristic, NimBLEConnInfo& connInfo, uint16_t subValue) override {
     (void)pCharacteristic;
-    (void)connInfo;
+    if (connInfo.getConnHandle() != bleConnHandle) return;
     bleBridgeSubscribed = (subValue != 0);
     CONSOLE_LOG_PRINTF("BLE bridge TX subscribed=%u\n", (unsigned)subValue);
   }
@@ -1056,7 +1316,7 @@ void sendBleLine(const String& line) {
   while (offset < total && bleConnected) {
     size_t n = total - offset;
     if (n > maxChunk) n = maxChunk;
-    bleTxChar->notify(ptr + offset, n);
+    bleTxChar->notify(ptr + offset, n, bleConnHandle);
     offset += n;
     if (offset < total) {
       delay(10);
@@ -1453,7 +1713,7 @@ void enterSerialBridgeNow(uint8_t mode, bool notifyBleEvent) {
     return;
   }
   if (mode == BRIDGE_MODE_NONE) mode = BRIDGE_MODE_UART;
-  if (mode == BRIDGE_MODE_BLE && (!bleInitialized || !bleConnected || bleMode != "nus" || !bleBridgeTxChar || !bleBridgeRxChar)) {
+  if (mode == BRIDGE_MODE_BLE && (!bleInitialized || !bleConnected || !bleIsAuthorized() || bleMode != "nus" || !bleBridgeTxChar || !bleBridgeRxChar)) {
     bridgePendingStart = false;
     bridgePendingMode = BRIDGE_MODE_NONE;
     return;
@@ -1489,6 +1749,7 @@ void enterSerialBridgeNow(uint8_t mode, bool notifyBleEvent) {
   bridgeUsbTxPendingOff = 0;
   bridgeBleSessionGen = (mode == BRIDGE_MODE_BLE) ? bleSessionGen : 0;
   wsBridgeHadClient = (mode == BRIDGE_MODE_WS) ? sgWsHasActiveBridge() : false;
+  bridgeBleConnHandle = (mode == BRIDGE_MODE_BLE) ? bleAuthorizedConnHandle : BLE_HS_CONN_HANDLE_NONE;
   bridgeMode = mode;
   bridgeActive = true;
   bridgeUartToUsbBytes = 0;
@@ -1499,7 +1760,7 @@ void enterSerialBridgeNow(uint8_t mode, bool notifyBleEvent) {
   bridgeExitMatchLen = 0;
   bridgeExitMatchStartMs = 0;
 
-  if (notifyBleEvent && bleConnected) {
+  if (notifyBleEvent && bleConnected && bleIsAuthorized()) {
     const char* ev = (mode == BRIDGE_MODE_BLE) ? "ble_bridge_started" : ((mode == BRIDGE_MODE_WS) ? "ws_bridge_started" : "bridge_started");
     sendBleLine(buildBridgeStatusJson(ev));
   }
@@ -1521,6 +1782,8 @@ void stopSerialBridge(const char* reason) {
   bridgeMode = BRIDGE_MODE_NONE;
   bridgeBleSessionGen = 0;
   wsBridgeHadClient = false;
+  bridgeBleConnHandle = BLE_HS_CONN_HANDLE_NONE;
+  consumeWsBridgeToken();
   bridgePendingStart = false;
   bridgePendingMode = BRIDGE_MODE_NONE;
   bridgeExitMatchLen = 0;
@@ -1543,7 +1806,7 @@ void stopSerialBridge(const char* reason) {
   }
 
   String payload = buildBridgeStatusJson(reason ? reason : "bridge_stopped");
-  if (bleConnected) {
+  if (bleConnected && bleIsAuthorized()) {
     sendBleLine(payload);
   }
 }
@@ -1702,6 +1965,10 @@ void processSerialBridge() {
       stopSerialBridge("ble_disconnected");
       return;
     }
+    if (bridgeBleConnHandle != bleConnHandle || bridgeBleConnHandle != bleAuthorizedConnHandle) {
+      stopSerialBridge("ble_unauthorized");
+      return;
+    }
 
     // 1) BLE RX (控制机) -> USB OTG CDC (目标机)，带背压暂存防丢字节
     if (usbCdcRuntimeEnabled && (bool)USBSerial) {
@@ -1729,7 +1996,7 @@ void processSerialBridge() {
       unsigned long tNow = millis();
       if (bleBridgeTxPendingLen > 0) {
         if ((long)(tNow - bleBridgeTxRetryAtMs) < 0) break;
-        if (bleBridgeTxChar->notify(bleBridgeTxPending, bleBridgeTxPendingLen, bleConnHandle)) {
+        if (bleBridgeTxChar->notify(bleBridgeTxPending, bleBridgeTxPendingLen, bridgeBleConnHandle)) {
           bridgeUsbToUartBytes += bleBridgeTxPendingLen;
           bleBridgeTxPendingLen = 0;
           bridgeLastActivityMs = tNow;
@@ -1759,7 +2026,7 @@ void processSerialBridge() {
       if (toRead > maxChunk) toRead = maxChunk;
       size_t got = USBSerial.read(bleBridgeTxPending, toRead);
       if (got == 0) break;
-      if (bleBridgeTxChar->notify(bleBridgeTxPending, got, bleConnHandle)) {
+      if (bleBridgeTxChar->notify(bleBridgeTxPending, got, bridgeBleConnHandle)) {
         bridgeUsbToUartBytes += got;
         bridgeLastActivityMs = tNow;
       } else {
@@ -1856,6 +2123,10 @@ void processSerialBridge() {
 }
 
 void startSetupPortal() {
+  if (!secretsConfigValid) {
+    CONSOLE_LOG_PRINTLN("Setup portal refused: secrets.h not configured (fail closed).");
+    return;
+  }
   setupPortalActive = true;
   wifiConnecting = false;
   WiFi.mode(WIFI_AP_STA);
@@ -2958,6 +3229,7 @@ unsigned long frameFsLastMs = 0;
 const unsigned long FRAME_XFER_TIMEOUT_MS = 30000;
 
 void abortFrameOta(const char* reason) {
+  otaShaAbort();
   if (frameOtaActive) {
     Update.abort();
     CONSOLE_LOG_PRINTF("Frame OTA aborted: %s\n", reason ? reason : "unknown");
@@ -3002,6 +3274,14 @@ String handleFrameOtaCommand(const String& type, JsonDocument& doc) {
   if (type == "ota_begin") {
     size_t totalSize = (size_t)(doc["size"] | 0);
     String md5 = doc["md5"] | "";
+    String otaPw = doc["otaPassword"] | "";
+    if (!otaPasswordOk(otaPw)) return makeJsonError("ota_password_required");
+    String shaHex = doc["sha256"] | "";
+    if (shaHex.length()) {
+      if (!otaShaBeginFromHex(shaHex)) return makeJsonError("ota_sha256_invalid");
+    } else {
+      otaShaAbort();
+    }
     if (isTypingBusy()) stopTypingTask(false, false, nullptr, nullptr);
     if (isMacroBusy()) stopMacroTask(false, false, nullptr, nullptr);
     if (bridgeActive || bridgePendingStart) stopSerialBridge("frame_ota_start");
@@ -3053,6 +3333,7 @@ String handleFrameOtaCommand(const String& type, JsonDocument& doc) {
       return makeJsonError("ota_b64_decode_failed");
     }
     size_t written = Update.write(rawBuf, outLen);
+    if (written == outLen) otaShaUpdate(rawBuf, outLen);
     free(rawBuf);
     if (written != outLen) {
       String err = Update.errorString();
@@ -3076,6 +3357,10 @@ String handleFrameOtaCommand(const String& type, JsonDocument& doc) {
       return makeJsonError("ota_size_mismatch");
     }
     size_t finalBytes = frameOtaWritten;
+    if (!otaShaVerifyAndFinish()) {
+      abortFrameOta("sha256_mismatch");
+      return makeJsonError("ota_sha256_mismatch");
+    }
     if (!Update.end(true)) {
       String err = Update.errorString();
       abortFrameOta("end_failed");
@@ -3220,7 +3505,7 @@ String buildFsListJson() {
 }
 
 // ===================== JSON Command =====================
-String handleJsonCommand(JsonDocument& doc, bool fromSerial, bool fromBle) {
+String handleJsonCommandImpl(JsonDocument& doc, bool fromSerial, bool fromBle) {
   String type = doc["type"] | "";
 
   if (type == "status") {
@@ -3307,7 +3592,7 @@ String handleJsonCommand(JsonDocument& doc, bool fromSerial, bool fromBle) {
     res["webhookMethod"] = webhookMethod;
     res["webhookBody"] = webhookBody;
     res["buttonShortAction"] = buttonShortAction;
-    res["encPass"] = encPassword;
+    res["hasEncPass"] = (encPassword.length() > 0);
     res["wsPort"] = 81;
     res["wsClients"] = sgWsActiveCount();
     res["mscUsbEnabled"] = sgMscUsbRegistered;
@@ -3454,7 +3739,10 @@ String handleJsonCommand(JsonDocument& doc, bool fromSerial, bool fromBle) {
     res["webhookMethod"] = webhookMethod;
     res["webhookBody"] = webhookBody;
     res["buttonShortAction"] = buttonShortAction;
-    res["encPass"] = encPassword;
+    res["hasEncPass"] = (encPassword.length() > 0);
+    if (doc["pullEncPass"] | false) {
+      res["encPass"] = encPassword;
+    }
     return serializeResponse(res);
   }
 
@@ -3487,7 +3775,8 @@ String handleJsonCommand(JsonDocument& doc, bool fromSerial, bool fromBle) {
       res["bridgeMode"] = "ws";
       res["wsPort"] = 81;
       res["wsPath"] = "/bridge";
-      res["wsToken"] = sessionToken;
+      res["wsToken"] = issueWsBridgeToken();
+      res["wsTokenTtlSec"] = (uint32_t)(WS_BRIDGE_TOKEN_TTL_MS / 1000UL);
       res["usbCdcConnected"] = usbCdcRuntimeEnabled ? (bool)USBSerial : false;
       return serializeResponse(res);
     }
@@ -3501,6 +3790,9 @@ String handleJsonCommand(JsonDocument& doc, bool fromSerial, bool fromBle) {
       }
       if (!bleConnected) {
         return makeJsonError("ble_not_connected");
+      }
+      if (!bleIsAuthorized()) {
+        return makeJsonError("ble_not_authorized");
       }
       if (bridgeActive && bridgeMode != BRIDGE_MODE_BLE) {
         stopSerialBridge("switch_to_ble");
@@ -3998,6 +4290,19 @@ String handleJsonCommand(JsonDocument& doc, bool fromSerial, bool fromBle) {
   return makeJsonError("unknown_type");
 }
 
+// 可选 requestId 回显：旧客户端不带该字段时行为完全不变
+String handleJsonCommand(JsonDocument& doc, bool fromSerial, bool fromBle) {
+  String rid = "";
+  JsonVariantConst v = doc["requestId"];
+  if (v.is<const char*>()) rid = v.as<String>();
+  else if (v.is<long>()) rid = String(v.as<long>());
+  if (rid.length() > 64) rid = "";
+  gCurrentRequestId = rid;
+  String out = handleJsonCommandImpl(doc, fromSerial, fromBle);
+  gCurrentRequestId = "";
+  return out;
+}
+
 // ===================== Framed Receiver (Shared by UART & BLE) =====================
 void resetFrameReceiver(struct FrameReceiver& rx) {
   rx.state = RX_WAIT_HEADER;
@@ -4029,15 +4334,31 @@ void processFramedJsonMessage(char* payload, size_t len, bool isBle) {
     return;
   }
 
-  // BLE 属于无线暴露通道，强制校验 token
+  // BLE 属于无线暴露通道，强制校验 token（常量时间比较 + 失败限流 + 绑定当前连接句柄）
   if (isBle) {
-    String token = doc["token"] | "";
-    if (token != WEB_PASSWORD) {
+    const char* authErr = "unauthorized";
+    bool authOk = false;
+    if (!secretsConfigValid) {
+      authErr = "secrets_not_configured";
+    } else if (isAuthRateLimited()) {
+      authErr = "auth_rate_limited";
+    } else {
+      String token = doc["token"] | "";
+      if (passwordMatches(token)) {
+        authOk = true;
+        resetAuthFailures();
+      } else {
+        recordAuthFailure();
+      }
+    }
+    if (!authOk) {
       free(payload);
       markLedError(1200);
-      sendChannelLine(true, makeJsonError("unauthorized"));
+      sendChannelLine(true, makeJsonError(authErr));
       return;
     }
+    bleAuthorizedConnHandle = bleConnHandle;
+    bleAuthorizedSessionGen = bleSessionGen;
   }
 
   bool silent = doc["silent"] | false;
@@ -4191,10 +4512,23 @@ void handleOtaUpload() {
     otaHasError = false;
     otaErrorMsg = "";
     otaBytesWritten = 0;
+    otaShaAbort();
     if (!isHttpTokenAuthorized()) {
       otaHasError = true;
       otaErrorMsg = "unauthorized";
       return;
+    }
+    if (!otaPasswordOk(server.hasHeader("X-OTA-Password") ? server.header("X-OTA-Password") : String(""))) {
+      otaHasError = true;
+      otaErrorMsg = "ota_password_required";
+      return;
+    }
+    if (server.hasHeader("X-Firmware-SHA256") && server.header("X-Firmware-SHA256").length()) {
+      if (!otaShaBeginFromHex(server.header("X-Firmware-SHA256"))) {
+        otaHasError = true;
+        otaErrorMsg = "ota_sha256_invalid";
+        return;
+      }
     }
     if (isTypingBusy()) stopTypingTask(false, false, nullptr, nullptr);
     if (isMacroBusy()) stopMacroTask(false, false, nullptr, nullptr);
@@ -4218,9 +4552,17 @@ void handleOtaUpload() {
       CONSOLE_LOG_PRINTF("OTA write failed: %s\n", otaErrorMsg.c_str());
     } else {
       otaBytesWritten += upload.currentSize;
+      otaShaUpdate(upload.buf, upload.currentSize);
     }
   } else if (upload.status == UPLOAD_FILE_END) {
     if (otaHasError || !otaInProgress) return;
+    if (!otaShaVerifyAndFinish()) {
+      Update.abort();
+      otaHasError = true;
+      otaErrorMsg = "ota_sha256_mismatch";
+      otaInProgress = false;
+      return;
+    }
     if (Update.end(true)) {
       CONSOLE_LOG_PRINTF("Web OTA success: %u bytes\n", (unsigned)otaBytesWritten);
     } else {
@@ -4230,6 +4572,7 @@ void handleOtaUpload() {
     }
     otaInProgress = false;
   } else if (upload.status == UPLOAD_FILE_ABORTED) {
+    otaShaAbort();
     if (otaInProgress) {
       Update.abort();
       otaInProgress = false;
@@ -4462,15 +4805,27 @@ void handleMscDownloadHttp() {
 }
 
 // ===================== WebSocket (Port 81) 消息回调 =====================
+void onWsClientDisconnect() {
+  // 已鉴权的 WebSocket 控制端断开：释放可能卡住的键鼠（打字/宏任务运行中不打断）
+  if (!isAnyHidBusy()) {
+    hidOutKeyReleaseAll();
+    hidOutMouseRelease(MOUSE_ALL);
+  }
+}
+
 String handleWsJsonMessage(const String& payload, bool& authorized) {
   JsonDocument doc(&psramAllocator);
   DeserializationError err = deserializeJson(doc, payload.c_str(), payload.length());
   if (err) return makeJsonError("json_parse_failed");
   if (!authorized) {
+    if (!secretsConfigValid) return makeJsonError("secrets_not_configured");
+    if (isAuthRateLimited()) return makeJsonError("auth_rate_limited");
     String tok = doc["token"] | "";
-    if (tok != WEB_PASSWORD) {
+    if (!passwordMatches(tok)) {
+      recordAuthFailure();
       return makeJsonError("unauthorized");
     }
+    resetAuthFailures();
     authorized = true;
   }
   bool silent = doc["silent"] | false;
@@ -4498,18 +4853,37 @@ void handleRoot() {
 }
 
 void handleLogin() {
+  if (!secretsConfigValid) {
+    server.send(503, "text/plain; charset=utf-8", "secrets_not_configured: set secrets.h and reflash.");
+    return;
+  }
+  if (isAuthRateLimited()) {
+    long waitSec = (long)((authLockedUntilMs - millis()) / 1000UL) + 1;
+    server.sendHeader("Retry-After", String(waitSec));
+    server.send(429, "text/plain; charset=utf-8", "Too many failed attempts. Try again later.");
+    return;
+  }
   String password = server.arg("password");
-  if (password == WEB_PASSWORD) {
-    String cookie = "ESP32_AUTH=" + sessionToken + "; Max-Age=86400; Path=/; HttpOnly; SameSite=Lax";
+  if (passwordMatches(password)) {
+    resetAuthFailures();
+    generateSessionToken();
+    sessionExpiresAtMs = millis() + SESSION_TTL_MS;
+    String cookie = "ESP32_AUTH=" + sessionToken + "; Max-Age=43200; Path=/; HttpOnly; SameSite=Lax";
     server.sendHeader("Set-Cookie", cookie);
     server.sendHeader("Location", "/");
     server.send(303, "text/plain", "");
     return;
   }
+  recordAuthFailure();
   server.send(403, "text/html; charset=utf-8", "<meta charset='utf-8'><p>密码错误</p><p><a href='/'>返回</a></p>");
 }
 
 void handleLogout() {
+  // 服务端立即撤销会话，而不仅仅是清除浏览器 Cookie
+  if (isAuthenticated()) {
+    sessionToken = "";
+    sessionExpiresAtMs = 0;
+  }
   server.sendHeader("Set-Cookie", "ESP32_AUTH=0; Max-Age=0; Path=/; HttpOnly; SameSite=Lax");
   server.sendHeader("Location", "/");
   server.send(303, "text/plain", "");
@@ -4527,9 +4901,26 @@ void handleApiMessage() {
     sendHttpJson(makeJsonError("json_parse_failed"));
     return;
   }
-  String token = doc["token"] | "";
-  if (!isAuthenticated() && token != WEB_PASSWORD &&
-      !(server.hasHeader("X-Auth-Token") && server.header("X-Auth-Token") == WEB_PASSWORD)) {
+  bool apiAuthed = isAuthenticated();
+  if (!apiAuthed) {
+    if (!secretsConfigValid) {
+      sendHttpJson(makeJsonError("secrets_not_configured"));
+      return;
+    }
+    if (isAuthRateLimited()) {
+      sendHttpJson(makeJsonError("auth_rate_limited"), 429);
+      return;
+    }
+    String token = doc["token"] | "";
+    String hdrTok = server.hasHeader("X-Auth-Token") ? server.header("X-Auth-Token") : String("");
+    if (passwordMatches(token) || passwordMatches(hdrTok)) {
+      resetAuthFailures();
+      apiAuthed = true;
+    } else {
+      recordAuthFailure();
+    }
+  }
+  if (!apiAuthed) {
     sendHttpJson(makeJsonError("unauthorized"));
     return;
   }
@@ -4611,6 +5002,11 @@ void setup() {
   Serial.begin(CONSOLE_UART_BAUD);
   delay(400);
   Serial.println();
+  secretsConfigValid = validateSecretsConfig();
+  if (!secretsConfigValid) {
+    Serial.println("[SECURITY] secrets.h is missing weak/placeholder values (WEB_PASSWORD / SETUP_AP_PASS must be unique, >=8 chars).");
+    Serial.println("[SECURITY] Wireless auth (HTTP/WS/BLE) and the setup hotspot are DISABLED until you fix secrets.h and reflash.");
+  }
   Serial.println("ESP32-S3 HID Console + Dual-Serial Bridge Firmware start");
   Serial.print("Firmware: ");
   Serial.println(FIRMWARE_VERSION);
@@ -4662,15 +5058,16 @@ void setup() {
 
   connectSavedWifiAsync();
   initBleIfNeeded();
-  generateSessionToken();
 
-  const char* headerKeys[] = {"Cookie", "X-Auth-Token"};
-  server.collectHeaders(headerKeys, 2);
+  // 会话令牌仅在成功登录后生成（见 handleLogin），启动时不再预激活
+  const char* headerKeys[] = {"Cookie", "X-Auth-Token", "Origin", "Access-Control-Request-Private-Network", "X-Firmware-SHA256", "X-OTA-Password"};
+  server.collectHeaders(headerKeys, 6);
 
   server.on("/", HTTP_GET, handleRoot);
   server.on("/index.html", HTTP_GET, handleRoot);
   server.on("/login", HTTP_POST, handleLogin);
   server.on("/logout", HTTP_GET, handleLogout);
+  server.on("/logout", HTTP_POST, handleLogout);
   server.on("/api/message", HTTP_OPTIONS, sendHttpOptions);
   server.on("/api/message", HTTP_POST, handleApiMessage);
   server.on("/api/ota", HTTP_OPTIONS, sendHttpOptions);
@@ -4702,11 +5099,18 @@ void setup() {
 }
 
 void loop() {
+  if (!secretsConfigValid) {
+    static unsigned long lastSecretsWarnMs = 0;
+    if (millis() - lastSecretsWarnMs > 1500) {
+      lastSecretsWarnMs = millis();
+      markLedError(1200);
+    }
+  }
   handleResetButton();
   processSerialBridge();
   processWifiConnection();
   server.handleClient();
-  sgWsProcess(WEB_PASSWORD, handleWsJsonMessage, handleWsBridgeBinary, sessionToken.c_str());
+  sgWsProcess(WEB_PASSWORD, handleWsJsonMessage, handleWsBridgeBinary, getActiveWsBridgeToken(), onWsClientDisconnect, consumeWsBridgeToken);
   if (!isUartBridgeClaimed()) {
     handleSerialInput();
   }

@@ -42,3 +42,21 @@ sg_duck_app/android/gradle/wrapper/gradle-wrapper.jar
 *.iml
 .DS_Store
 Thumbs.db
+
+# ===================== Extra secret / artifact guards =====================
+**/key.properties
+sg_duck_app/android/key.properties
+*.p12
+*.pfx
+*.mobileprovision
+*.apk
+*.aab
+*.ipa
+.sg_drop_state.json
+.sg_drop_state.json.tmp
+.sg_drop_tmp/
+.sg_drop_outbox/
+sg-duck-bridge.conf
+__pycache__/
+**/__pycache__/
+*.pyc

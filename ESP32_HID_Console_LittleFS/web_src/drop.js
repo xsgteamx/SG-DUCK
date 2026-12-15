@@ -429,7 +429,7 @@ class SgDropClient {
       const resp = await this.wifiTx.send({ type: "bridge_start", mode: "ws" });
       if (resp && resp.ok === false) throw new Error("开启 Wi-Fi WS 透传失败：" + (resp.msg || "error"));
       const wsUrl = this.wifiTx.getBridgeWsUrl(resp?.wsToken || "");
-      if (!wsUrl) throw new Error("无法构建 WebSocket 桥接地址，请先填写开发板 IP 与鉴权密码");
+      if (!wsUrl) throw new Error("设备未签发一次性 WS 桥接令牌（已禁止回退在 URL 中传输长期连接密码），请确认固件为 v12.5-sec1+");
 
       this.linkMode = "ws";
       this.active = true;

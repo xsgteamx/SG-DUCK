@@ -227,7 +227,16 @@ run_service_loop() {
         python3 -u "$BRIDGE_PY" recv --port "$port" --baud "$BAUD" --role cdc --out-dir "$out_dir"
         ;;
       shell)
-        python3 -u "$BRIDGE_PY" shell --port "$port" --baud "$BAUD" --role cdc --mode server
+        local sh_args=(shell --port "$port" --baud "$BAUD" --role cdc --mode server --audit-log "${BASE_DIR}/shell_audit.log")
+        if [[ -n "${SG_BRIDGE_SHELL_SECRET:-}" ]]; then
+          if [[ "${SG_BRIDGE_ALLOW_EXEC:-0}" == "1" ]]; then
+            sh_args+=(--allow-exec)
+          fi
+          python3 -u "$BRIDGE_PY" "${sh_args[@]}"
+        else
+          echo -e "${C_RED}[安全拦截]${C_RESET} shell 服务端必须设置 SG_BRIDGE_SHELL_SECRET 端到端密钥后方可启动（请通过菜单 [6] 交互授权）。"
+          return 1
+        fi
         ;;
     esac
     local rc=$?
@@ -496,7 +505,20 @@ interactive_main() {
         ;;
       6)
         stop_existing
-        run_service_loop "shell" "" 1
+        echo -e "${C_YELLOW}[安全确认]${C_RESET} 即将开放免 sshd 远程 Shell 服务端（会记录审计日志至 ${BASE_DIR}/shell_audit.log）。"
+        read -r -p "输入本次会话共享密钥（留空自动生成一次性随机密钥，输入 cancel 取消）: " sh_secret
+        if [[ "$sh_secret" == "cancel" ]]; then
+          echo "已取消。"
+        else
+          if [[ -z "$sh_secret" ]]; then
+            sh_secret="$(python3 -c 'import secrets; print(secrets.token_urlsafe(18))')"
+            echo -e "${C_GREEN}[一次性密钥]${C_RESET} 请在控制机设置 SG_BRIDGE_SHELL_SECRET=${C_BOLD}${sh_secret}${C_RESET}"
+          fi
+          read -r -p "是否额外允许远程单条 exec 命令执行？[y/N]: " sh_exec
+          local allow_ex=0
+          [[ "$sh_exec" == "y" || "$sh_exec" == "Y" ]] && allow_ex=1
+          SG_BRIDGE_SHELL_SECRET="$sh_secret" SG_BRIDGE_ALLOW_EXEC="$allow_ex" run_service_loop "shell" "" 1
+        fi
         pause_return
         ;;
       7)
