@@ -100,7 +100,7 @@ async function copyLog() {
   } catch (_) {}
 }
 
-const GITHUB_TOOLS_REF = "3c07a140352cb7cf4e0d504660127cc13053d36d";
+const GITHUB_TOOLS_REF = "5ce0c7574ad60f209b336b16edf045cff74e491c";
 const GITHUB_TOOLS_RAW_BASE = "https://raw.githubusercontent.com/xsgteamx/SG-DUCK/" + GITHUB_TOOLS_REF + "/ESP32_HID_Console_LittleFS/tools/";
 
 function sanitizeLogPayload(obj) {

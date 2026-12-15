@@ -1123,7 +1123,7 @@ body.l25-focus .container { max-width: 1080px; padding-top: 12px; }
             <span class="muted">目标机持久化目录：<code>&lt;桌面&gt;/workspace/sg-duck/</code></span>
           </div>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
-            <input id="bridgeInitCmd" readonly value="curl -fsSL https://raw.githubusercontent.com/xsgteamx/SG-DUCK/3c07a140352cb7cf4e0d504660127cc13053d36d/ESP32_HID_Console_LittleFS/tools/init-linux.sh -o init-linux.sh && less init-linux.sh && bash init-linux.sh --ref 3c07a140352cb7cf4e0d504660127cc13053d36d" style="flex:1;min-width:260px;font-family:var(--font-mono);font-size:12px;padding:7px 10px;border:1px solid var(--border);border-radius:8px;background:var(--bg-elev);color:var(--text)">
+            <input id="bridgeInitCmd" readonly value="curl -fsSL https://raw.githubusercontent.com/xsgteamx/SG-DUCK/5ce0c7574ad60f209b336b16edf045cff74e491c/ESP32_HID_Console_LittleFS/tools/init-linux.sh -o init-linux.sh && less init-linux.sh && bash init-linux.sh --ref 5ce0c7574ad60f209b336b16edf045cff74e491c" style="flex:1;min-width:260px;font-family:var(--font-mono);font-size:12px;padding:7px 10px;border:1px solid var(--border);border-radius:8px;background:var(--bg-elev);color:var(--text)">
             <button class="btn btn-secondary btn-xs" onclick="copyBridgeInitCmd()">复制安全初始化命令</button>
             <button class="btn btn-primary btn-xs" id="bridgeHidTypeBtn" onclick="typeBridgeInitCmd()" title="通过 USB/BLE HID 键盘将下载与预览命令敲入目标机终端">HID 敲入目标机</button>
           </div>
@@ -3613,7 +3613,7 @@ async function copyLog() {
   } catch (_) {}
 }
 
-const GITHUB_TOOLS_REF = "3c07a140352cb7cf4e0d504660127cc13053d36d";
+const GITHUB_TOOLS_REF = "5ce0c7574ad60f209b336b16edf045cff74e491c";
 const GITHUB_TOOLS_RAW_BASE = "https://raw.githubusercontent.com/xsgteamx/SG-DUCK/" + GITHUB_TOOLS_REF + "/ESP32_HID_Console_LittleFS/tools/";
 
 function sanitizeLogPayload(obj) {

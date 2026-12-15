@@ -3,9 +3,9 @@ set -euo pipefail
 
 # SG-DUCK Linux 目标机安全初始化脚本（默认固定提交版本、默认不执行 sudo）
 # 推荐用法（先下载预览，再执行）:
-#   curl -fsSL https://raw.githubusercontent.com/xsgteamx/SG-DUCK/3c07a140352cb7cf4e0d504660127cc13053d36d/ESP32_HID_Console_LittleFS/tools/init-linux.sh -o init-linux.sh
+#   curl -fsSL https://raw.githubusercontent.com/xsgteamx/SG-DUCK/5ce0c7574ad60f209b336b16edf045cff74e491c/ESP32_HID_Console_LittleFS/tools/init-linux.sh -o init-linux.sh
 #   less init-linux.sh
-#   bash init-linux.sh --ref 3c07a140352cb7cf4e0d504660127cc13053d36d
+#   bash init-linux.sh --ref 5ce0c7574ad60f209b336b16edf045cff74e491c
 # 离线 / 板载 LittleFS 用法（口令经 X-Auth-Token 请求头传递，不写入 URL）:
 #   SG_RAW_BASE="http://192.168.4.1" SG_TOKEN="<密码>" bash init-linux.sh
 # 可选参数:
@@ -19,7 +19,7 @@ set -euo pipefail
 #   --no-autostart        跳过 systemd --user 开机自启配置
 #   --no-selftest         跳过初始化后 selftest
 
-PINNED_REF_DEFAULT="3c07a140352cb7cf4e0d504660127cc13053d36d"
+PINNED_REF_DEFAULT="5ce0c7574ad60f209b336b16edf045cff74e491c"
 GIT_REF="${SG_REF:-$PINNED_REF_DEFAULT}"
 RAW_BASE_OVERRIDE="${SG_RAW_BASE:-}"
 AUTH_TOKEN="${SG_TOKEN:-}"
