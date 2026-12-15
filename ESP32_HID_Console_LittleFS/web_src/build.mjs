@@ -29,12 +29,12 @@ function buildTarget({ outPath, webVersion, targetMode }) {
 
 buildTarget({
   outPath: path.join(rootDir, "index.html"),
-  webVersion: "2026-12-14-ext-v12.2",
+  webVersion: "2026-12-15-ext-v12.4",
   targetMode: "external"
 });
 
 buildTarget({
   outPath: path.join(rootDir, "data", "index.html"),
-  webVersion: "2026-12-14-local-v12.2",
+  webVersion: "2026-12-15-local-v12.4",
   targetMode: "local"
 });

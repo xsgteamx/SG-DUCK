@@ -92,6 +92,7 @@
               <div class="field">
                 <label>速度档位</label>
                 <select id="speedPreset">
+                  <option value="anti_jitter">特殊防抖动模式：25ms + 分段稳流</option>
                   <option value="safe">保守：20ms/字符</option>
                   <option value="normal">推荐：10ms/字符</option>
                   <option value="fast">激进：5ms/字符</option>
@@ -125,20 +126,25 @@
               <div class="row-between" style="margin-top:9px">
                 <label class="switch-row">
                   <input id="b64AutoGzip" type="checkbox" checked>
-                  <span>发送前自动 gzip 压缩（文本提速 3~5 倍；TXT 模式自动关闭）</span>
+                  <span>发送前自动 gzip 压缩（文本提速 3~5 倍；TXT / 纯 Base64 模式自动关闭）</span>
                 </label>
               </div>
               <div class="muted" id="b64FileInfo" style="margin-top:6px">提示：纯浏览器本地转换，不经服务器；也可直接把文件拖到下方文本框。</div>
             </div>
 
             <div class="editor-wrap" id="editorWrap">
-              <textarea id="text" class="main-textarea" placeholder="在此输入或粘贴内容（支持直接拖入本地文件自动转 Base64）。&#10;快捷键：Ctrl + Enter 立即发送，Esc 紧急停止。"></textarea>
+              <div class="editor-box">
+                <div class="line-gutter" id="lineGutter" aria-hidden="true">1</div>
+                <textarea id="text" class="main-textarea" wrap="off" spellcheck="false" placeholder="在此输入或粘贴内容（支持直接拖入本地文件自动转 Base64）。&#10;快捷键：Ctrl + Enter 立即发送，Esc 紧急停止。"></textarea>
+              </div>
             </div>
 
             <div class="row-between" style="margin-top:8px">
               <div class="muted" id="draftStatus">自动暂存已开启</div>
-              <div class="row-between" style="gap:10px">
-                <span class="muted" id="counter">0 字符</span>
+              <div class="row-between" style="gap:8px">
+                <span class="muted" id="counter">1 行 · 0 字符</span>
+                <button class="btn btn-secondary btn-xs" id="toBase64Btn" onclick="convertEditorTextToBase64()">一键转 Base64</button>
+                <button class="btn btn-ghost btn-xs hidden" id="restorePlainBtn" onclick="restoreEditorPlainText()">还原原文</button>
                 <button class="btn btn-ghost btn-xs" onclick="togglePreview()">预览实际发送内容</button>
               </div>
             </div>
@@ -631,6 +637,7 @@
             <div class="field"><label>行首等待 ms</label><input id="lineStartDelay" type="number" value="0" min="0" max="1000"></div>
             <div class="field"><label>每段字符数</label><input id="chunkSize" type="number" value="76" min="1" max="240"></div>
             <div class="field"><label>每段暂停 ms</label><input id="chunkDelay" type="number" value="10" min="0" max="1000"></div>
+            <div class="field"><label>单键保持按下 ms（防漏键）</label><input id="keyHold" type="number" value="0" min="0" max="80"></div>
             <div class="field"><label>发送前倒计时 ms</label><input id="startDelay" type="number" value="2000" min="1000" max="30000"></div>
           </div>
         </div>

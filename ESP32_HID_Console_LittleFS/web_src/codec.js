@@ -4,12 +4,13 @@ const MAX_B64_FINAL_BYTES = 512 * 1024;
 const MAX_SEND_PAYLOAD_CHARS = 950000;
 
 const SPEED_PRESETS = {
-  safe:    { label: "保守 20ms",    charDelay: 20, riskDelay: 20, lineDelay: 100, lineStartDelay: 0, chunkSize: 76,  chunkDelay: 50 },
-  normal:  { label: "推荐 10ms",    charDelay: 10, riskDelay: 10, lineDelay: 50,  lineStartDelay: 0, chunkSize: 76,  chunkDelay: 30 },
-  fast:    { label: "激进 5ms",     charDelay: 5,  riskDelay: 5,  lineDelay: 30,  lineStartDelay: 0, chunkSize: 76,  chunkDelay: 20 },
-  extreme: { label: "极限 2ms",     charDelay: 2,  riskDelay: 2,  lineDelay: 20,  lineStartDelay: 0, chunkSize: 76,  chunkDelay: 10 },
-  turbo:   { label: "狂暴 1ms",     charDelay: 1,  riskDelay: 1,  lineDelay: 5,   lineStartDelay: 0, chunkSize: 76,  chunkDelay: 0 },
-  max:     { label: "硬件极速 0ms", charDelay: 0,  riskDelay: 0,  lineDelay: 2,   lineStartDelay: 0, chunkSize: 240, chunkDelay: 0 }
+  anti_jitter: { label: "特殊防抖动模式", charDelay: 25, riskDelay: 45, lineDelay: 140, lineStartDelay: 20, chunkSize: 64,  chunkDelay: 120, keyHold: 6 },
+  safe:        { label: "保守 20ms",      charDelay: 20, riskDelay: 20, lineDelay: 100, lineStartDelay: 0,  chunkSize: 76,  chunkDelay: 50,  keyHold: 3 },
+  normal:      { label: "推荐 10ms",      charDelay: 10, riskDelay: 10, lineDelay: 50,  lineStartDelay: 0,  chunkSize: 76,  chunkDelay: 30,  keyHold: 2 },
+  fast:        { label: "激进 5ms",       charDelay: 5,  riskDelay: 5,  lineDelay: 30,  lineStartDelay: 0,  chunkSize: 76,  chunkDelay: 20,  keyHold: 0 },
+  extreme:     { label: "极限 2ms",       charDelay: 2,  riskDelay: 2,  lineDelay: 20,  lineStartDelay: 0,  chunkSize: 76,  chunkDelay: 10,  keyHold: 0 },
+  turbo:       { label: "狂暴 1ms",       charDelay: 1,  riskDelay: 1,  lineDelay: 5,   lineStartDelay: 0,  chunkSize: 76,  chunkDelay: 0,   keyHold: 0 },
+  max:         { label: "硬件极速 0ms",   charDelay: 0,  riskDelay: 0,  lineDelay: 2,   lineStartDelay: 0,  chunkSize: 240, chunkDelay: 0,   keyHold: 0 }
 };
 
 function escapeHtml(s) {
@@ -129,10 +130,11 @@ function formatBytes(bytes) {
 }
 
 function estimateTypingSeconds(len, cfg) {
-  const c = Math.max(1.5, Number(cfg.charDelay || 0) + 1.5);
+  const hold = Math.max(0, Number(cfg.keyHold || 0));
+  const c = Math.max(1.5, Number(cfg.charDelay || 0) + hold + 1.5);
   const cs = Math.max(1, Number(cfg.chunkSize || 76));
   const cd = Math.max(0, Number(cfg.chunkDelay || 0));
-  const ld = Math.max(0, Number(cfg.lineDelay || 0));
+  const ld = Math.max(0, Number(cfg.lineDelay || 0)) + Math.max(0, Number(cfg.lineStartDelay || 0));
   const lines = Math.ceil(len / 76);
   const chunks = Math.ceil(len / cs);
   return Math.ceil((Number(cfg.startDelay || 2000) + len * c + lines * ld + chunks * cd) / 1000);

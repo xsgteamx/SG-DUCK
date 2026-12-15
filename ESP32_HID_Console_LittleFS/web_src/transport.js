@@ -204,7 +204,15 @@ class UsbTransport {
     if (!this.writer) throw new Error("请先连接 USB 串口");
     const pkt = buildFramedPacket(obj);
     const wait = obj.silent ? Promise.resolve({ ok: true }) : this.queue.wait(estimateFrameTimeout(obj, pkt.length, false), obj.type);
-    await this.writer.write(pkt);
+    if (pkt.length <= 4096) {
+      await this.writer.write(pkt);
+    } else {
+      const step = 2048;
+      for (let off = 0; off < pkt.length; off += step) {
+        await this.writer.write(pkt.subarray(off, Math.min(off + step, pkt.length)));
+        if (off + step < pkt.length) await new Promise((r) => setTimeout(r, 12));
+      }
+    }
     return wait;
   }
 }
@@ -293,12 +301,17 @@ class BleTransport {
   }
   async _writeChunked(bytes) {
     const chunkSize = 180;
-    const useNoResp = typeof this.rxChar.writeValueWithoutResponse === "function" && this.rxChar.properties && this.rxChar.properties.writeWithoutResponse;
+    const canWithResp = typeof this.rxChar.writeValueWithResponse === "function" && (!this.rxChar.properties || this.rxChar.properties.write);
+    const canNoResp = typeof this.rxChar.writeValueWithoutResponse === "function" && this.rxChar.properties && this.rxChar.properties.writeWithoutResponse;
+    // 大包强制走带 ATT 确认写入防无线丢分片与环形缓冲溢出；小包保持无确认低延迟
+    const preferAck = bytes.length > 2048;
     for (let off = 0; off < bytes.length; off += chunkSize) {
       const slice = bytes.subarray(off, Math.min(off + chunkSize, bytes.length));
-      if (useNoResp) {
+      if (!preferAck && canNoResp) {
         await this.rxChar.writeValueWithoutResponse(slice);
         if (bytes.length > chunkSize) await new Promise((r) => setTimeout(r, 6));
+      } else if (canWithResp) {
+        await this.rxChar.writeValueWithResponse(slice);
       } else {
         await this.rxChar.writeValue(slice);
       }

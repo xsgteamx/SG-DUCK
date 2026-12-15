@@ -8,7 +8,7 @@ const THEME_KEY = "sg_duck_theme";
 const DRAFT_IDS = [
   "text", "sendContentMode", "chineseMode", "speedPreset",
   "b64DecodeTarget", "b64TargetFile", "b64AutoGzip",
-  "charDelay", "riskDelay", "lineDelay", "lineStartDelay", "chunkSize", "chunkDelay", "startDelay",
+  "charDelay", "riskDelay", "lineDelay", "lineStartDelay", "chunkSize", "chunkDelay", "keyHold", "startDelay",
   "keepAliveEnabled", "keepAliveInterval", "keepAliveAction",
   "bleEnabled", "rgbEnabled", "rgbPin", "rgbBrightness",
   "wifiDeviceIp", "authToken", "wifiSsid"
@@ -22,6 +22,12 @@ let wifiPollTimer = null;
 let typingStartedAt = 0;
 let b64IsGzipped = false;
 let b64SourceFile = null;
+let b64OriginPlainText = null;
+let renderedGutterLines = 0;
+let keepAliveSuspendedByUi = false;
+let activeTypingBytes = null;
+let activeTypingLineStarts = null;
+let activeTypingTotalLines = 1;
 let lastWifiNetworks = [];
 let savedWifiProfiles = [];
 let logLineCount = 0;
@@ -375,13 +381,14 @@ function collectConfig() {
     lineStartDelay: getNum("lineStartDelay"),
     chunkSize: getNum("chunkSize"),
     chunkDelay: getNum("chunkDelay"),
+    keyHold: getNum("keyHold"),
     startDelay: getNum("startDelay")
   };
 }
 function applySpeedPreset() {
   const key = $("speedPreset")?.value || "extreme";
   const s = SPEED_PRESETS[key] || SPEED_PRESETS.extreme;
-  ["charDelay", "riskDelay", "lineDelay", "lineStartDelay", "chunkSize", "chunkDelay"].forEach((id) => {
+  ["charDelay", "riskDelay", "lineDelay", "lineStartDelay", "chunkSize", "chunkDelay", "keyHold"].forEach((id) => {
     if ($(id) && s[id] !== undefined) $(id).value = s[id];
   });
   saveDraft(false);
@@ -426,11 +433,17 @@ function loadDraft(showMsg) {
   updateBase64BoxVisibility();
   updateCounterAndPreview();
 }
+function setOriginPlainText(plain) {
+  b64OriginPlainText = plain;
+  $("restorePlainBtn")?.classList.toggle("hidden", plain === null);
+}
+
 function clearDraft() {
   localStorage.removeItem(DRAFT_KEY);
   $("text").value = "";
   b64SourceFile = null;
   b64IsGzipped = false;
+  setOriginPlainText(null);
   updateCounterAndPreview();
   if ($("draftStatus")) $("draftStatus").innerText = "已清空暂存";
 }
@@ -448,7 +461,7 @@ async function refreshBase64FromSourceFile() {
   const rawBytes = b64SourceFile.rawBytes;
   let sendBytes = rawBytes;
   let usedGzip = false;
-  const wantGzip = !!$("b64AutoGzip")?.checked && target !== "transfer_txt";
+  const wantGzip = !!$("b64AutoGzip")?.checked && target !== "transfer_txt" && target !== "raw";
   if (wantGzip && typeof CompressionStream !== "undefined") {
     const gz = await gzipBytes(rawBytes);
     if (gz && gz.length < rawBytes.length * 0.95) { sendBytes = gz; usedGzip = true; }
@@ -467,7 +480,9 @@ async function refreshBase64FromSourceFile() {
   const est = estimateTypingSeconds(b64.length, collectConfig());
   const gzNote = target === "transfer_txt"
     ? "（TXT 原始字节 + SHA-256）"
-    : (usedGzip ? " → gzip " + formatBytes(sendBytes.length) + "（省 " + Math.round((1 - sendBytes.length / rawBytes.length) * 100) + "%）" : "（未压缩）");
+    : target === "raw"
+      ? "（纯 Base64 原始字节，不套 gzip）"
+      : (usedGzip ? " → gzip " + formatBytes(sendBytes.length) + "（省 " + Math.round((1 - sendBytes.length / rawBytes.length) * 100) + "%）" : "（未压缩）");
   if (info) info.innerText = "已载入：" + b64SourceFile.name + " (" + formatBytes(rawBytes.length) + gzNote + ") · Base64 " + b64.length + " 字符 · 预计 " + formatDurationText(est);
 }
 
@@ -488,10 +503,54 @@ async function handleBase64FileSelect(file) {
   const rawBytes = new Uint8Array(await file.arrayBuffer());
   const safeName = sanitizeTargetFilename(file.name);
   const sha256 = sha256Hex(rawBytes);
+  setOriginPlainText(null);
   b64SourceFile = { name: safeName, rawBytes, sha256 };
   if ($("b64TargetFile")) $("b64TargetFile").value = safeName;
   await refreshBase64FromSourceFile();
   log("本地转换 Base64：" + safeName + " (" + formatBytes(file.size) + ", SHA256=" + sha256.slice(0, 12) + "...)");
+}
+
+async function convertEditorTextToBase64() {
+  const raw = $("text")?.value || "";
+  if (!raw.length) {
+    showSendAlert("warn", "内容为空", "请先在输入框中粘贴或输入需要转换的普通文本。");
+    return;
+  }
+  if (b64SourceFile && !confirm("当前内容已是转换后的 Base64，确定要再次进行二次 Base64 编码吗？")) {
+    return;
+  }
+  const prevPlain = b64OriginPlainText !== null ? b64OriginPlainText : raw;
+  const rawBytes = new TextEncoder().encode(raw);
+  const sha256 = sha256Hex(rawBytes);
+  let targetName = ($("b64TargetFile")?.value || "").trim();
+  if (!targetName || targetName === "sg_file.bin") {
+    targetName = "1.txt";
+    if ($("b64TargetFile")) $("b64TargetFile").value = targetName;
+  }
+  const safeName = sanitizeTargetFilename(targetName);
+  b64SourceFile = { name: safeName, rawBytes, sha256 };
+  setOriginPlainText(prevPlain);
+  if ($("sendContentMode") && $("sendContentMode").value !== "base64") {
+    $("sendContentMode").value = "base64";
+    updateBase64BoxVisibility();
+  }
+  await refreshBase64FromSourceFile();
+  log("普通文本一键转 Base64：" + formatBytes(rawBytes.length) + " (SHA256=" + sha256.slice(0, 12) + "...)");
+}
+
+function restoreEditorPlainText() {
+  if (b64OriginPlainText === null) return;
+  $("text").value = b64OriginPlainText;
+  b64SourceFile = null;
+  b64IsGzipped = false;
+  setOriginPlainText(null);
+  if ($("sendContentMode") && $("sendContentMode").value !== "text") {
+    $("sendContentMode").value = "text";
+    updateBase64BoxVisibility();
+  }
+  saveDraft(false);
+  updateCounterAndPreview();
+  log("已还原为转换前的普通文本");
 }
 
 function wrapBase64DecodeCommand(pureB64) {
@@ -527,11 +586,67 @@ function getProcessedText(raw) {
   return String(raw || "");
 }
 
+function updateLineNumbers() {
+  const ta = $("text"), gutter = $("lineGutter");
+  const raw = ta?.value || "";
+  let count = 1;
+  for (let i = 0; i < raw.length; i++) {
+    if (raw.charCodeAt(i) === 10) count++;
+  }
+  if (gutter) {
+    if (count !== renderedGutterLines) {
+      const nums = new Array(count);
+      for (let i = 0; i < count; i++) nums[i] = i + 1;
+      gutter.textContent = nums.join("\n");
+      renderedGutterLines = count;
+    }
+    gutter.scrollTop = ta.scrollTop;
+  }
+  return count;
+}
+
+function recordActiveTypingText(text) {
+  const bytes = new TextEncoder().encode(text || "");
+  const starts = [0];
+  for (let i = 0; i < bytes.length; i++) {
+    if (bytes[i] === 10) starts.push(i + 1);
+  }
+  const totalLines = (bytes.length > 0 && bytes[bytes.length - 1] === 10 && starts.length > 1)
+    ? (starts.length - 1)
+    : starts.length;
+  activeTypingBytes = bytes;
+  activeTypingLineStarts = starts;
+  activeTypingTotalLines = Math.max(1, totalLines);
+}
+
+function resolveTypingPosition(doneBytes, obj) {
+  if (activeTypingBytes && activeTypingLineStarts && activeTypingLineStarts.length) {
+    const clamped = Math.max(0, Math.min(Number(doneBytes || 0), activeTypingBytes.length));
+    let lo = 0, hi = activeTypingLineStarts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (activeTypingLineStarts[mid] <= clamped) lo = mid;
+      else hi = mid - 1;
+    }
+    const lineIdx = Math.min(lo, activeTypingTotalLines - 1);
+    const lineStart = activeTypingLineStarts[lineIdx];
+    const slice = activeTypingBytes.subarray(lineStart, clamped);
+    const col = new TextDecoder().decode(slice).replace(/[\r\n]/g, "").length;
+    return { line: lineIdx + 1, totalLines: activeTypingTotalLines, col };
+  }
+  return {
+    line: obj?.typingLine || 1,
+    totalLines: obj?.typingTotalLines || 1,
+    col: obj?.typingCol || 0
+  };
+}
+
 function updateCounterAndPreview() {
   const raw = $("text")?.value || "";
+  const lineCount = updateLineNumbers();
   const cfg = collectConfig();
   const est = raw.length ? (" · 约 " + formatDurationText(estimateTypingSeconds(raw.length, cfg))) : "";
-  if ($("counter")) $("counter").innerText = raw.length + " 字符" + est;
+  if ($("counter")) $("counter").innerText = lineCount + " 行 · " + raw.length + " 字符" + est;
   const pv = $("previewBox");
   if (pv && !pv.classList.contains("hidden")) {
     try {
@@ -603,6 +718,44 @@ function startProgressPoll() {
   }, 1000);
 }
 
+function renderKeepAliveIndicators(enabled, intervalSec, suspended) {
+  if (suspended) {
+    if ($("statKeepAlive")) $("statKeepAlive").innerText = "暂停 (输入中)";
+    if ($("kaBadge")) { $("kaBadge").innerText = "输入中暂停"; $("kaBadge").className = "badge"; }
+    return;
+  }
+  if ($("statKeepAlive")) $("statKeepAlive").innerText = enabled ? ("开启 (" + (intervalSec || getNum("keepAliveInterval") || 180) + "s)") : "关闭";
+  if ($("kaBadge")) { $("kaBadge").innerText = enabled ? "运行中" : "关闭"; $("kaBadge").className = "badge " + (enabled ? "warn" : ""); }
+}
+
+async function suspendKeepAliveForInput() {
+  if (keepAliveSuspendedByUi || !$("keepAliveEnabled")?.checked) return;
+  keepAliveSuspendedByUi = true;
+  renderKeepAliveIndicators(false, getNum("keepAliveInterval"), true);
+  try {
+    await sendMessage({ type: "settings", keepAliveEnabled: false, ephemeral: true });
+    log("输入启动：已自动临时暂停防锁屏保活");
+  } catch (e) {
+    keepAliveSuspendedByUi = false;
+    renderKeepAliveIndicators(true, getNum("keepAliveInterval"), false);
+  }
+}
+
+async function restoreKeepAliveAfterInput() {
+  if (!keepAliveSuspendedByUi) return;
+  keepAliveSuspendedByUi = false;
+  activeTypingBytes = null;
+  activeTypingLineStarts = null;
+  if (!$("keepAliveEnabled")?.checked || !isCurrentConnected()) return;
+  try {
+    await sendMessage({ type: "settings", keepAliveEnabled: true, ephemeral: true });
+    renderKeepAliveIndicators(true, getNum("keepAliveInterval"), false);
+    log("输入结束：已自动恢复防锁屏保活");
+  } catch (e) {
+    log("自动恢复保活失败：" + e.message);
+  }
+}
+
 async function sendText() {
   const raw = $("text").value || "";
   let text = "";
@@ -615,19 +768,26 @@ async function sendText() {
   }
   saveDraft(false);
   const cfg = collectConfig();
-  showSendAlert("warn", "正在下发到开发板...", "总长度 " + text.length + " 字符");
+  recordActiveTypingText(text);
+  await suspendKeepAliveForInput();
+  showSendAlert("warn", "正在下发到开发板...", "共 " + activeTypingTotalLines + " 行 · 总长度 " + text.length + " 字符");
   try {
     const resp = await sendMessage({ type: "type", text, config: cfg });
-    if (resp && resp.ok === false) { showSendAlert("err", "设备拒绝", resp.msg || "error"); return; }
+    if (resp && resp.ok === false) {
+      await restoreKeepAliveAfterInput();
+      showSendAlert("err", "设备拒绝", resp.msg || "error");
+      return;
+    }
     isDeviceBusy = true;
     refreshUiState();
     startCountdown(cfg.startDelay);
     startProgressPoll();
-    log("已启动非阻塞输入：" + text.length + " 字符");
+    log("已启动非阻塞输入：共 " + activeTypingTotalLines + " 行，" + text.length + " 字符");
   } catch (e) {
     isDeviceBusy = false;
     stopSendTimers();
     refreshUiState();
+    await restoreKeepAliveAfterInput();
     showSendAlert("err", "发送失败", e.message);
     log("发送失败：" + e.message);
   }
@@ -650,6 +810,7 @@ async function sendReboot() {
   log("已发送重启指令");
 }
 async function sendKeepAliveSettings() {
+  keepAliveSuspendedByUi = false;
   saveDraft(false);
   await sendMessage({
     type: "settings",
@@ -1042,22 +1203,29 @@ async function runMacroByIndex(idx) {
       await sendKeyCombo(m.content);
     } else if (m.kind === "text") {
       const cfg = collectConfig();
+      recordActiveTypingText(m.content);
+      await suspendKeepAliveForInput();
       const resp = await sendMessage({ type: "type", text: m.content, config: cfg });
       if (resp && resp.ok !== false) {
         isDeviceBusy = true; refreshUiState();
         startCountdown(cfg.startDelay, "执行文本片段：" + m.name);
         startProgressPoll();
+      } else {
+        await restoreKeepAliveAfterInput();
       }
     } else {
+      await suspendKeepAliveForInput();
       const resp = await sendMessage({ type: "macro_run", script: m.content, startDelay: 1200 });
       if (resp && resp.ok !== false) {
         isDeviceBusy = true; refreshUiState();
         startCountdown(1200, "执行宏脚本：" + m.name);
         startProgressPoll();
+      } else {
+        await restoreKeepAliveAfterInput();
       }
     }
     log("已触发快捷宏：" + m.name);
-  } catch (e) { log("运行宏失败：" + e.message); }
+  } catch (e) { await restoreKeepAliveAfterInput(); log("运行宏失败：" + e.message); }
 }
 
 function editMacroByIndex(idx) {
@@ -1115,10 +1283,17 @@ async function testRunMacroForm() {
   if (!content.trim()) return;
   if (kind === "key") await sendKeyCombo(content);
   else if (kind === "macro") {
+    await suspendKeepAliveForInput();
     const resp = await sendMessage({ type: "macro_run", script: content, startDelay: 1500 });
     if (resp && resp.ok !== false) { isDeviceBusy = true; refreshUiState(); startCountdown(1500, "试运行宏脚本"); startProgressPoll(); }
+    else await restoreKeepAliveAfterInput();
   } else {
-    await sendMessage({ type: "type", text: content, config: collectConfig() });
+    const cfg = collectConfig();
+    recordActiveTypingText(content);
+    await suspendKeepAliveForInput();
+    const resp = await sendMessage({ type: "type", text: content, config: cfg });
+    if (resp && resp.ok !== false) { isDeviceBusy = true; refreshUiState(); startCountdown(cfg.startDelay, "试运行文本片段"); startProgressPoll(); }
+    else await restoreKeepAliveAfterInput();
   }
 }
 
@@ -1740,19 +1915,25 @@ function onDeviceMessage(obj) {
   if (obj.firmware && $("topFwVer")) $("topFwVer").innerText = "FW: " + obj.firmware;
 
   if (obj.type === "type_done") {
+    const pos = obj.msg === "macro_done" ? null : resolveTypingPosition(obj.sent || obj.total || 0, obj);
     isDeviceBusy = false;
     stopSendTimers();
     refreshUiState();
-    showSendAlert("ok", obj.msg === "macro_done" ? "宏脚本执行完成" : "输入完成", "已完成 " + (obj.sent || obj.total || 0) + " / " + (obj.total || 0), "100%", 100);
+    restoreKeepAliveAfterInput();
+    const lineSummary = pos ? ("（共 " + pos.totalLines + " 行）") : "";
+    showSendAlert("ok", obj.msg === "macro_done" ? "宏脚本执行完成" : "输入完成", "已完成 " + (obj.sent || obj.total || 0) + " / " + (obj.total || 0) + lineSummary, "100%", 100);
     log("任务完成：" + JSON.stringify(obj));
     return;
   }
 
   if (obj.type === "type_stop") {
+    const pos = resolveTypingPosition(obj.sent || 0, obj);
     isDeviceBusy = false;
     stopSendTimers();
     refreshUiState();
-    showSendAlert("warn", "已紧急停止", "已中止输出并释放所有按键（已完成 " + (obj.sent || 0) + "/" + (obj.total || 0) + "）");
+    restoreKeepAliveAfterInput();
+    const stopLoc = activeTypingLineStarts ? ("，停在第 " + pos.line + "/" + pos.totalLines + " 行 · 第 " + pos.col + " 列") : "";
+    showSendAlert("warn", "已紧急停止", "已中止输出并释放所有按键（已完成 " + (obj.sent || 0) + "/" + (obj.total || 0) + stopLoc + "）");
     log("紧急停止：" + JSON.stringify(obj));
     return;
   }
@@ -1769,8 +1950,7 @@ function onDeviceMessage(obj) {
 
     if ($("statIp")) $("statIp").innerText = obj.wifiConnected ? (obj.ip || "已连接") : (obj.setupPortalActive ? "热点 192.168.4.1" : "未连接");
     if ($("statBle")) $("statBle").innerText = obj.bleConnected ? ("已连 MTU " + (obj.bleMtu || 23)) : (obj.bleEnabled ? "广播待机" : "已关闭");
-    if ($("statKeepAlive")) $("statKeepAlive").innerText = obj.keepAliveEnabled ? ("开启 (" + obj.keepAliveInterval + "s)") : "关闭";
-    if ($("kaBadge")) { $("kaBadge").innerText = obj.keepAliveEnabled ? "运行中" : "关闭"; $("kaBadge").className = "badge " + (obj.keepAliveEnabled ? "warn" : ""); }
+    renderKeepAliveIndicators(obj.keepAliveEnabled, obj.keepAliveInterval, keepAliveSuspendedByUi || !!obj.keepAliveSuspended);
     if ($("statPsram")) $("statPsram").innerText = (obj.freePsramKB || 0) + " / " + (obj.psramSizeKB || 0) + " KB";
     if ($("statFs")) $("statFs").innerText = (obj.littleFsUsedKB || 0) + " / " + (obj.littleFsTotalKB || 0) + " KB";
     updateBridgeUi(obj);
@@ -1790,7 +1970,7 @@ function onDeviceMessage(obj) {
       if (el && document.activeElement !== el) el.checked = !!val;
     };
 
-    setChkIdle("keepAliveEnabled", obj.keepAliveEnabled);
+    if (!keepAliveSuspendedByUi && !obj.keepAliveSuspended) setChkIdle("keepAliveEnabled", obj.keepAliveEnabled);
     if (obj.keepAliveInterval) setValIdle("keepAliveInterval", obj.keepAliveInterval);
     if (obj.keepAliveAction) setValIdle("keepAliveAction", obj.keepAliveAction);
     if (obj.bleEnabled !== undefined) setChkIdle("bleEnabled", obj.bleEnabled);
@@ -1801,7 +1981,7 @@ function onDeviceMessage(obj) {
       if ($("rgbBrightVal")) $("rgbBrightVal").innerText = obj.rgbBrightness;
     }
 
-    ["charDelay", "riskDelay", "lineDelay", "lineStartDelay", "chunkSize", "chunkDelay", "startDelay"].forEach((id) => {
+    ["charDelay", "riskDelay", "lineDelay", "lineStartDelay", "chunkSize", "chunkDelay", "keyHold", "startDelay"].forEach((id) => {
       if (obj[id] !== undefined) setValIdle(id, obj[id]);
     });
     updateLedUi(obj);
@@ -1832,19 +2012,31 @@ function onDeviceMessage(obj) {
       const elapsedSec = Math.max(0.5, (Date.now() - (typingStartedAt || Date.now())) / 1000);
       const rate = done > 0 ? Math.round(done / elapsedSec) : 0;
       const eta = rate > 0 ? (" · 约剩 " + formatDurationText(Math.ceil((total - done) / rate))) : "";
-      showSendAlert("ok", obj.typingState === "macro" ? "正在运行宏脚本" : "正在模拟键盘输出", "进度：" + done + " / " + total + (rate ? " (" + rate + " 字符/秒" + eta + ")" : ""), pct + "%", pct);
-    } else if (!isDeviceBusy && wasBusy && typingPollTimer) {
-      stopSendTimers();
-      showSendAlert("ok", "输出完成", "开发板已完成全部输出任务。", "100%", 100);
+      if (obj.typingState === "macro") {
+        showSendAlert("ok", "正在运行宏脚本", "第 " + Math.min(done + 1, total) + " / " + total + " 行" + eta, pct + "%", pct);
+      } else {
+        const pos = resolveTypingPosition(done, obj);
+        const locText = "第 " + pos.line + " / " + pos.totalLines + " 行 · 第 " + pos.col + " 列";
+        showSendAlert("ok", "正在模拟键盘输出", locText + " ｜ 已输出 " + done + " / " + total + " 字符" + (rate ? " (" + rate + " 字符/秒" + eta + ")" : ""), "第 " + pos.line + "/" + pos.totalLines + " 行 · " + pct + "%", pct);
+      }
+    } else if (!isDeviceBusy && (wasBusy || keepAliveSuspendedByUi)) {
+      if (typingPollTimer) {
+        stopSendTimers();
+        showSendAlert("ok", "输出完成", "开发板已完成全部输出任务。", "100%", 100);
+      }
+      restoreKeepAliveAfterInput();
     }
     return;
   }
 
   if (obj.type === "settings") {
-    if ($("keepAliveEnabled") && obj.keepAliveEnabled !== undefined) $("keepAliveEnabled").checked = !!obj.keepAliveEnabled;
-    if ($("statKeepAlive")) $("statKeepAlive").innerText = obj.keepAliveEnabled ? ("开启 (" + obj.keepAliveInterval + "s)") : "关闭";
-    if ($("kaBadge")) { $("kaBadge").innerText = obj.keepAliveEnabled ? "运行中" : "关闭"; $("kaBadge").className = "badge " + (obj.keepAliveEnabled ? "warn" : ""); }
-    log("设置已同步：" + (obj.msg || "ok"));
+    if (!keepAliveSuspendedByUi) {
+      if ($("keepAliveEnabled") && obj.keepAliveEnabled !== undefined) $("keepAliveEnabled").checked = !!obj.keepAliveEnabled;
+      renderKeepAliveIndicators(obj.keepAliveEnabled, obj.keepAliveInterval, false);
+      log("设置已同步：" + (obj.msg || "ok"));
+    } else {
+      renderKeepAliveIndicators(false, obj.keepAliveInterval, true);
+    }
     return;
   }
 
@@ -1898,12 +2090,19 @@ window.addEventListener("DOMContentLoaded", () => {
   if (savedIp && $("wifiDeviceIp") && !$("wifiDeviceIp").value.trim()) $("wifiDeviceIp").value = savedIp;
   initTouchpad();
 
+  const taEl = $("text");
+  if (taEl) {
+    taEl.addEventListener("scroll", () => {
+      if ($("lineGutter")) $("lineGutter").scrollTop = taEl.scrollTop;
+    });
+  }
+
   // Inputs auto-save & live preview
   DRAFT_IDS.forEach((id) => {
     const el = $(id);
     if (!el) return;
     el.addEventListener("input", () => {
-      if (id === "text") { b64SourceFile = null; b64IsGzipped = false; }
+      if (id === "text") { b64SourceFile = null; b64IsGzipped = false; setOriginPlainText(null); }
       saveDraft(false);
       updateCounterAndPreview();
     });

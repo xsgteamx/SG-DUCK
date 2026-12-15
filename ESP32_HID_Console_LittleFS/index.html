@@ -154,14 +154,26 @@ button, input, select, textarea { font-family: inherit; }
 }
 
 .editor-wrap { position: relative; }
-.editor-wrap.drag-over textarea { border-color: var(--primary); background: var(--primary-soft); }
-.main-textarea {
-  width: 100%; min-height: 340px; height: 42vh; resize: vertical;
-  border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px;
-  font-family: var(--font-mono); font-size: 13.5px; line-height: 1.6;
-  background: var(--bg-subtle); color: var(--text); outline: none;
+.editor-box {
+  display: flex; align-items: stretch; width: 100%; min-height: 340px; height: 42vh; resize: vertical;
+  border: 1px solid var(--border); border-radius: 12px; background: var(--bg-subtle); overflow: hidden;
+  transition: border-color .15s, box-shadow .15s;
 }
-.main-textarea:focus { border-color: var(--primary); box-shadow: 0 0 0 3px var(--primary-soft); }
+.editor-box:focus-within { border-color: var(--primary); box-shadow: 0 0 0 3px var(--primary-soft); }
+.editor-wrap.drag-over .editor-box { border-color: var(--primary); background: var(--primary-soft); }
+.line-gutter {
+  min-width: 46px; padding: 12px 9px 28px 10px; text-align: right; flex-shrink: 0;
+  font-family: var(--font-mono); font-size: 13.5px; line-height: 1.6; color: var(--muted);
+  background: rgba(100, 116, 139, 0.08); border-right: 1px solid var(--border);
+  user-select: none; overflow: hidden; white-space: pre;
+}
+.main-textarea {
+  flex: 1; width: 100%; height: 100%; min-height: 0; resize: none;
+  border: none; border-radius: 0; padding: 12px 14px;
+  font-family: var(--font-mono); font-size: 13.5px; line-height: 1.6;
+  background: transparent; color: var(--text); outline: none;
+  white-space: pre; overflow: auto;
+}
 
 /* ===== Buttons ===== */
 .btn {
@@ -313,7 +325,7 @@ button, input, select, textarea { font-family: inherit; }
   .container { padding: 12px; }
   .grid-2, .grid-3, .grid-4 { grid-template-columns: 1fr; }
   .topbar-inner { padding: 8px 12px; }
-  .main-textarea { height: 34vh; min-height: 200px; }
+  .editor-box { height: 34vh; min-height: 200px; }
 }
 </style>
 </head>
@@ -402,6 +414,7 @@ button, input, select, textarea { font-family: inherit; }
               <div class="field">
                 <label>速度档位</label>
                 <select id="speedPreset">
+                  <option value="anti_jitter">特殊防抖动模式：25ms + 分段稳流</option>
                   <option value="safe">保守：20ms/字符</option>
                   <option value="normal">推荐：10ms/字符</option>
                   <option value="fast">激进：5ms/字符</option>
@@ -435,20 +448,25 @@ button, input, select, textarea { font-family: inherit; }
               <div class="row-between" style="margin-top:9px">
                 <label class="switch-row">
                   <input id="b64AutoGzip" type="checkbox" checked>
-                  <span>发送前自动 gzip 压缩（文本提速 3~5 倍；TXT 模式自动关闭）</span>
+                  <span>发送前自动 gzip 压缩（文本提速 3~5 倍；TXT / 纯 Base64 模式自动关闭）</span>
                 </label>
               </div>
               <div class="muted" id="b64FileInfo" style="margin-top:6px">提示：纯浏览器本地转换，不经服务器；也可直接把文件拖到下方文本框。</div>
             </div>
 
             <div class="editor-wrap" id="editorWrap">
-              <textarea id="text" class="main-textarea" placeholder="在此输入或粘贴内容（支持直接拖入本地文件自动转 Base64）。&#10;快捷键：Ctrl + Enter 立即发送，Esc 紧急停止。"></textarea>
+              <div class="editor-box">
+                <div class="line-gutter" id="lineGutter" aria-hidden="true">1</div>
+                <textarea id="text" class="main-textarea" wrap="off" spellcheck="false" placeholder="在此输入或粘贴内容（支持直接拖入本地文件自动转 Base64）。&#10;快捷键：Ctrl + Enter 立即发送，Esc 紧急停止。"></textarea>
+              </div>
             </div>
 
             <div class="row-between" style="margin-top:8px">
               <div class="muted" id="draftStatus">自动暂存已开启</div>
-              <div class="row-between" style="gap:10px">
-                <span class="muted" id="counter">0 字符</span>
+              <div class="row-between" style="gap:8px">
+                <span class="muted" id="counter">1 行 · 0 字符</span>
+                <button class="btn btn-secondary btn-xs" id="toBase64Btn" onclick="convertEditorTextToBase64()">一键转 Base64</button>
+                <button class="btn btn-ghost btn-xs hidden" id="restorePlainBtn" onclick="restoreEditorPlainText()">还原原文</button>
                 <button class="btn btn-ghost btn-xs" onclick="togglePreview()">预览实际发送内容</button>
               </div>
             </div>
@@ -941,6 +959,7 @@ button, input, select, textarea { font-family: inherit; }
             <div class="field"><label>行首等待 ms</label><input id="lineStartDelay" type="number" value="0" min="0" max="1000"></div>
             <div class="field"><label>每段字符数</label><input id="chunkSize" type="number" value="76" min="1" max="240"></div>
             <div class="field"><label>每段暂停 ms</label><input id="chunkDelay" type="number" value="10" min="0" max="1000"></div>
+            <div class="field"><label>单键保持按下 ms（防漏键）</label><input id="keyHold" type="number" value="0" min="0" max="80"></div>
             <div class="field"><label>发送前倒计时 ms</label><input id="startDelay" type="number" value="2000" min="1000" max="30000"></div>
           </div>
         </div>
@@ -1099,7 +1118,7 @@ button, input, select, textarea { font-family: inherit; }
   </footer>
 
   <script>
-    const WEB_VERSION = "2026-12-14-ext-v12.2";
+    const WEB_VERSION = "2026-12-15-ext-v12.4";
     const TARGET_MODE = "external";
     // ===================== Shared Codec & Presets =====================
 const MAX_B64_PICK_BYTES = 2 * 1024 * 1024;
@@ -1107,12 +1126,13 @@ const MAX_B64_FINAL_BYTES = 512 * 1024;
 const MAX_SEND_PAYLOAD_CHARS = 950000;
 
 const SPEED_PRESETS = {
-  safe:    { label: "保守 20ms",    charDelay: 20, riskDelay: 20, lineDelay: 100, lineStartDelay: 0, chunkSize: 76,  chunkDelay: 50 },
-  normal:  { label: "推荐 10ms",    charDelay: 10, riskDelay: 10, lineDelay: 50,  lineStartDelay: 0, chunkSize: 76,  chunkDelay: 30 },
-  fast:    { label: "激进 5ms",     charDelay: 5,  riskDelay: 5,  lineDelay: 30,  lineStartDelay: 0, chunkSize: 76,  chunkDelay: 20 },
-  extreme: { label: "极限 2ms",     charDelay: 2,  riskDelay: 2,  lineDelay: 20,  lineStartDelay: 0, chunkSize: 76,  chunkDelay: 10 },
-  turbo:   { label: "狂暴 1ms",     charDelay: 1,  riskDelay: 1,  lineDelay: 5,   lineStartDelay: 0, chunkSize: 76,  chunkDelay: 0 },
-  max:     { label: "硬件极速 0ms", charDelay: 0,  riskDelay: 0,  lineDelay: 2,   lineStartDelay: 0, chunkSize: 240, chunkDelay: 0 }
+  anti_jitter: { label: "特殊防抖动模式", charDelay: 25, riskDelay: 45, lineDelay: 140, lineStartDelay: 20, chunkSize: 64,  chunkDelay: 120, keyHold: 6 },
+  safe:        { label: "保守 20ms",      charDelay: 20, riskDelay: 20, lineDelay: 100, lineStartDelay: 0,  chunkSize: 76,  chunkDelay: 50,  keyHold: 3 },
+  normal:      { label: "推荐 10ms",      charDelay: 10, riskDelay: 10, lineDelay: 50,  lineStartDelay: 0,  chunkSize: 76,  chunkDelay: 30,  keyHold: 2 },
+  fast:        { label: "激进 5ms",       charDelay: 5,  riskDelay: 5,  lineDelay: 30,  lineStartDelay: 0,  chunkSize: 76,  chunkDelay: 20,  keyHold: 0 },
+  extreme:     { label: "极限 2ms",       charDelay: 2,  riskDelay: 2,  lineDelay: 20,  lineStartDelay: 0,  chunkSize: 76,  chunkDelay: 10,  keyHold: 0 },
+  turbo:       { label: "狂暴 1ms",       charDelay: 1,  riskDelay: 1,  lineDelay: 5,   lineStartDelay: 0,  chunkSize: 76,  chunkDelay: 0,   keyHold: 0 },
+  max:         { label: "硬件极速 0ms",   charDelay: 0,  riskDelay: 0,  lineDelay: 2,   lineStartDelay: 0,  chunkSize: 240, chunkDelay: 0,   keyHold: 0 }
 };
 
 function escapeHtml(s) {
@@ -1232,10 +1252,11 @@ function formatBytes(bytes) {
 }
 
 function estimateTypingSeconds(len, cfg) {
-  const c = Math.max(1.5, Number(cfg.charDelay || 0) + 1.5);
+  const hold = Math.max(0, Number(cfg.keyHold || 0));
+  const c = Math.max(1.5, Number(cfg.charDelay || 0) + hold + 1.5);
   const cs = Math.max(1, Number(cfg.chunkSize || 76));
   const cd = Math.max(0, Number(cfg.chunkDelay || 0));
-  const ld = Math.max(0, Number(cfg.lineDelay || 0));
+  const ld = Math.max(0, Number(cfg.lineDelay || 0)) + Math.max(0, Number(cfg.lineStartDelay || 0));
   const lines = Math.ceil(len / 76);
   const chunks = Math.ceil(len / cs);
   return Math.ceil((Number(cfg.startDelay || 2000) + len * c + lines * ld + chunks * cd) / 1000);
@@ -1448,7 +1469,15 @@ class UsbTransport {
     if (!this.writer) throw new Error("请先连接 USB 串口");
     const pkt = buildFramedPacket(obj);
     const wait = obj.silent ? Promise.resolve({ ok: true }) : this.queue.wait(estimateFrameTimeout(obj, pkt.length, false), obj.type);
-    await this.writer.write(pkt);
+    if (pkt.length <= 4096) {
+      await this.writer.write(pkt);
+    } else {
+      const step = 2048;
+      for (let off = 0; off < pkt.length; off += step) {
+        await this.writer.write(pkt.subarray(off, Math.min(off + step, pkt.length)));
+        if (off + step < pkt.length) await new Promise((r) => setTimeout(r, 12));
+      }
+    }
     return wait;
   }
 }
@@ -1537,12 +1566,17 @@ class BleTransport {
   }
   async _writeChunked(bytes) {
     const chunkSize = 180;
-    const useNoResp = typeof this.rxChar.writeValueWithoutResponse === "function" && this.rxChar.properties && this.rxChar.properties.writeWithoutResponse;
+    const canWithResp = typeof this.rxChar.writeValueWithResponse === "function" && (!this.rxChar.properties || this.rxChar.properties.write);
+    const canNoResp = typeof this.rxChar.writeValueWithoutResponse === "function" && this.rxChar.properties && this.rxChar.properties.writeWithoutResponse;
+    // 大包强制走带 ATT 确认写入防无线丢分片与环形缓冲溢出；小包保持无确认低延迟
+    const preferAck = bytes.length > 2048;
     for (let off = 0; off < bytes.length; off += chunkSize) {
       const slice = bytes.subarray(off, Math.min(off + chunkSize, bytes.length));
-      if (useNoResp) {
+      if (!preferAck && canNoResp) {
         await this.rxChar.writeValueWithoutResponse(slice);
         if (bytes.length > chunkSize) await new Promise((r) => setTimeout(r, 6));
+      } else if (canWithResp) {
+        await this.rxChar.writeValueWithResponse(slice);
       } else {
         await this.rxChar.writeValue(slice);
       }
@@ -1676,7 +1710,7 @@ const THEME_KEY = "sg_duck_theme";
 const DRAFT_IDS = [
   "text", "sendContentMode", "chineseMode", "speedPreset",
   "b64DecodeTarget", "b64TargetFile", "b64AutoGzip",
-  "charDelay", "riskDelay", "lineDelay", "lineStartDelay", "chunkSize", "chunkDelay", "startDelay",
+  "charDelay", "riskDelay", "lineDelay", "lineStartDelay", "chunkSize", "chunkDelay", "keyHold", "startDelay",
   "keepAliveEnabled", "keepAliveInterval", "keepAliveAction",
   "bleEnabled", "rgbEnabled", "rgbPin", "rgbBrightness",
   "wifiDeviceIp", "authToken", "wifiSsid"
@@ -1690,6 +1724,12 @@ let wifiPollTimer = null;
 let typingStartedAt = 0;
 let b64IsGzipped = false;
 let b64SourceFile = null;
+let b64OriginPlainText = null;
+let renderedGutterLines = 0;
+let keepAliveSuspendedByUi = false;
+let activeTypingBytes = null;
+let activeTypingLineStarts = null;
+let activeTypingTotalLines = 1;
 let lastWifiNetworks = [];
 let savedWifiProfiles = [];
 let logLineCount = 0;
@@ -2043,13 +2083,14 @@ function collectConfig() {
     lineStartDelay: getNum("lineStartDelay"),
     chunkSize: getNum("chunkSize"),
     chunkDelay: getNum("chunkDelay"),
+    keyHold: getNum("keyHold"),
     startDelay: getNum("startDelay")
   };
 }
 function applySpeedPreset() {
   const key = $("speedPreset")?.value || "extreme";
   const s = SPEED_PRESETS[key] || SPEED_PRESETS.extreme;
-  ["charDelay", "riskDelay", "lineDelay", "lineStartDelay", "chunkSize", "chunkDelay"].forEach((id) => {
+  ["charDelay", "riskDelay", "lineDelay", "lineStartDelay", "chunkSize", "chunkDelay", "keyHold"].forEach((id) => {
     if ($(id) && s[id] !== undefined) $(id).value = s[id];
   });
   saveDraft(false);
@@ -2094,11 +2135,17 @@ function loadDraft(showMsg) {
   updateBase64BoxVisibility();
   updateCounterAndPreview();
 }
+function setOriginPlainText(plain) {
+  b64OriginPlainText = plain;
+  $("restorePlainBtn")?.classList.toggle("hidden", plain === null);
+}
+
 function clearDraft() {
   localStorage.removeItem(DRAFT_KEY);
   $("text").value = "";
   b64SourceFile = null;
   b64IsGzipped = false;
+  setOriginPlainText(null);
   updateCounterAndPreview();
   if ($("draftStatus")) $("draftStatus").innerText = "已清空暂存";
 }
@@ -2116,7 +2163,7 @@ async function refreshBase64FromSourceFile() {
   const rawBytes = b64SourceFile.rawBytes;
   let sendBytes = rawBytes;
   let usedGzip = false;
-  const wantGzip = !!$("b64AutoGzip")?.checked && target !== "transfer_txt";
+  const wantGzip = !!$("b64AutoGzip")?.checked && target !== "transfer_txt" && target !== "raw";
   if (wantGzip && typeof CompressionStream !== "undefined") {
     const gz = await gzipBytes(rawBytes);
     if (gz && gz.length < rawBytes.length * 0.95) { sendBytes = gz; usedGzip = true; }
@@ -2135,7 +2182,9 @@ async function refreshBase64FromSourceFile() {
   const est = estimateTypingSeconds(b64.length, collectConfig());
   const gzNote = target === "transfer_txt"
     ? "（TXT 原始字节 + SHA-256）"
-    : (usedGzip ? " → gzip " + formatBytes(sendBytes.length) + "（省 " + Math.round((1 - sendBytes.length / rawBytes.length) * 100) + "%）" : "（未压缩）");
+    : target === "raw"
+      ? "（纯 Base64 原始字节，不套 gzip）"
+      : (usedGzip ? " → gzip " + formatBytes(sendBytes.length) + "（省 " + Math.round((1 - sendBytes.length / rawBytes.length) * 100) + "%）" : "（未压缩）");
   if (info) info.innerText = "已载入：" + b64SourceFile.name + " (" + formatBytes(rawBytes.length) + gzNote + ") · Base64 " + b64.length + " 字符 · 预计 " + formatDurationText(est);
 }
 
@@ -2156,10 +2205,54 @@ async function handleBase64FileSelect(file) {
   const rawBytes = new Uint8Array(await file.arrayBuffer());
   const safeName = sanitizeTargetFilename(file.name);
   const sha256 = sha256Hex(rawBytes);
+  setOriginPlainText(null);
   b64SourceFile = { name: safeName, rawBytes, sha256 };
   if ($("b64TargetFile")) $("b64TargetFile").value = safeName;
   await refreshBase64FromSourceFile();
   log("本地转换 Base64：" + safeName + " (" + formatBytes(file.size) + ", SHA256=" + sha256.slice(0, 12) + "...)");
+}
+
+async function convertEditorTextToBase64() {
+  const raw = $("text")?.value || "";
+  if (!raw.length) {
+    showSendAlert("warn", "内容为空", "请先在输入框中粘贴或输入需要转换的普通文本。");
+    return;
+  }
+  if (b64SourceFile && !confirm("当前内容已是转换后的 Base64，确定要再次进行二次 Base64 编码吗？")) {
+    return;
+  }
+  const prevPlain = b64OriginPlainText !== null ? b64OriginPlainText : raw;
+  const rawBytes = new TextEncoder().encode(raw);
+  const sha256 = sha256Hex(rawBytes);
+  let targetName = ($("b64TargetFile")?.value || "").trim();
+  if (!targetName || targetName === "sg_file.bin") {
+    targetName = "1.txt";
+    if ($("b64TargetFile")) $("b64TargetFile").value = targetName;
+  }
+  const safeName = sanitizeTargetFilename(targetName);
+  b64SourceFile = { name: safeName, rawBytes, sha256 };
+  setOriginPlainText(prevPlain);
+  if ($("sendContentMode") && $("sendContentMode").value !== "base64") {
+    $("sendContentMode").value = "base64";
+    updateBase64BoxVisibility();
+  }
+  await refreshBase64FromSourceFile();
+  log("普通文本一键转 Base64：" + formatBytes(rawBytes.length) + " (SHA256=" + sha256.slice(0, 12) + "...)");
+}
+
+function restoreEditorPlainText() {
+  if (b64OriginPlainText === null) return;
+  $("text").value = b64OriginPlainText;
+  b64SourceFile = null;
+  b64IsGzipped = false;
+  setOriginPlainText(null);
+  if ($("sendContentMode") && $("sendContentMode").value !== "text") {
+    $("sendContentMode").value = "text";
+    updateBase64BoxVisibility();
+  }
+  saveDraft(false);
+  updateCounterAndPreview();
+  log("已还原为转换前的普通文本");
 }
 
 function wrapBase64DecodeCommand(pureB64) {
@@ -2195,11 +2288,67 @@ function getProcessedText(raw) {
   return String(raw || "");
 }
 
+function updateLineNumbers() {
+  const ta = $("text"), gutter = $("lineGutter");
+  const raw = ta?.value || "";
+  let count = 1;
+  for (let i = 0; i < raw.length; i++) {
+    if (raw.charCodeAt(i) === 10) count++;
+  }
+  if (gutter) {
+    if (count !== renderedGutterLines) {
+      const nums = new Array(count);
+      for (let i = 0; i < count; i++) nums[i] = i + 1;
+      gutter.textContent = nums.join("\n");
+      renderedGutterLines = count;
+    }
+    gutter.scrollTop = ta.scrollTop;
+  }
+  return count;
+}
+
+function recordActiveTypingText(text) {
+  const bytes = new TextEncoder().encode(text || "");
+  const starts = [0];
+  for (let i = 0; i < bytes.length; i++) {
+    if (bytes[i] === 10) starts.push(i + 1);
+  }
+  const totalLines = (bytes.length > 0 && bytes[bytes.length - 1] === 10 && starts.length > 1)
+    ? (starts.length - 1)
+    : starts.length;
+  activeTypingBytes = bytes;
+  activeTypingLineStarts = starts;
+  activeTypingTotalLines = Math.max(1, totalLines);
+}
+
+function resolveTypingPosition(doneBytes, obj) {
+  if (activeTypingBytes && activeTypingLineStarts && activeTypingLineStarts.length) {
+    const clamped = Math.max(0, Math.min(Number(doneBytes || 0), activeTypingBytes.length));
+    let lo = 0, hi = activeTypingLineStarts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (activeTypingLineStarts[mid] <= clamped) lo = mid;
+      else hi = mid - 1;
+    }
+    const lineIdx = Math.min(lo, activeTypingTotalLines - 1);
+    const lineStart = activeTypingLineStarts[lineIdx];
+    const slice = activeTypingBytes.subarray(lineStart, clamped);
+    const col = new TextDecoder().decode(slice).replace(/[\r\n]/g, "").length;
+    return { line: lineIdx + 1, totalLines: activeTypingTotalLines, col };
+  }
+  return {
+    line: obj?.typingLine || 1,
+    totalLines: obj?.typingTotalLines || 1,
+    col: obj?.typingCol || 0
+  };
+}
+
 function updateCounterAndPreview() {
   const raw = $("text")?.value || "";
+  const lineCount = updateLineNumbers();
   const cfg = collectConfig();
   const est = raw.length ? (" · 约 " + formatDurationText(estimateTypingSeconds(raw.length, cfg))) : "";
-  if ($("counter")) $("counter").innerText = raw.length + " 字符" + est;
+  if ($("counter")) $("counter").innerText = lineCount + " 行 · " + raw.length + " 字符" + est;
   const pv = $("previewBox");
   if (pv && !pv.classList.contains("hidden")) {
     try {
@@ -2271,6 +2420,44 @@ function startProgressPoll() {
   }, 1000);
 }
 
+function renderKeepAliveIndicators(enabled, intervalSec, suspended) {
+  if (suspended) {
+    if ($("statKeepAlive")) $("statKeepAlive").innerText = "暂停 (输入中)";
+    if ($("kaBadge")) { $("kaBadge").innerText = "输入中暂停"; $("kaBadge").className = "badge"; }
+    return;
+  }
+  if ($("statKeepAlive")) $("statKeepAlive").innerText = enabled ? ("开启 (" + (intervalSec || getNum("keepAliveInterval") || 180) + "s)") : "关闭";
+  if ($("kaBadge")) { $("kaBadge").innerText = enabled ? "运行中" : "关闭"; $("kaBadge").className = "badge " + (enabled ? "warn" : ""); }
+}
+
+async function suspendKeepAliveForInput() {
+  if (keepAliveSuspendedByUi || !$("keepAliveEnabled")?.checked) return;
+  keepAliveSuspendedByUi = true;
+  renderKeepAliveIndicators(false, getNum("keepAliveInterval"), true);
+  try {
+    await sendMessage({ type: "settings", keepAliveEnabled: false, ephemeral: true });
+    log("输入启动：已自动临时暂停防锁屏保活");
+  } catch (e) {
+    keepAliveSuspendedByUi = false;
+    renderKeepAliveIndicators(true, getNum("keepAliveInterval"), false);
+  }
+}
+
+async function restoreKeepAliveAfterInput() {
+  if (!keepAliveSuspendedByUi) return;
+  keepAliveSuspendedByUi = false;
+  activeTypingBytes = null;
+  activeTypingLineStarts = null;
+  if (!$("keepAliveEnabled")?.checked || !isCurrentConnected()) return;
+  try {
+    await sendMessage({ type: "settings", keepAliveEnabled: true, ephemeral: true });
+    renderKeepAliveIndicators(true, getNum("keepAliveInterval"), false);
+    log("输入结束：已自动恢复防锁屏保活");
+  } catch (e) {
+    log("自动恢复保活失败：" + e.message);
+  }
+}
+
 async function sendText() {
   const raw = $("text").value || "";
   let text = "";
@@ -2283,19 +2470,26 @@ async function sendText() {
   }
   saveDraft(false);
   const cfg = collectConfig();
-  showSendAlert("warn", "正在下发到开发板...", "总长度 " + text.length + " 字符");
+  recordActiveTypingText(text);
+  await suspendKeepAliveForInput();
+  showSendAlert("warn", "正在下发到开发板...", "共 " + activeTypingTotalLines + " 行 · 总长度 " + text.length + " 字符");
   try {
     const resp = await sendMessage({ type: "type", text, config: cfg });
-    if (resp && resp.ok === false) { showSendAlert("err", "设备拒绝", resp.msg || "error"); return; }
+    if (resp && resp.ok === false) {
+      await restoreKeepAliveAfterInput();
+      showSendAlert("err", "设备拒绝", resp.msg || "error");
+      return;
+    }
     isDeviceBusy = true;
     refreshUiState();
     startCountdown(cfg.startDelay);
     startProgressPoll();
-    log("已启动非阻塞输入：" + text.length + " 字符");
+    log("已启动非阻塞输入：共 " + activeTypingTotalLines + " 行，" + text.length + " 字符");
   } catch (e) {
     isDeviceBusy = false;
     stopSendTimers();
     refreshUiState();
+    await restoreKeepAliveAfterInput();
     showSendAlert("err", "发送失败", e.message);
     log("发送失败：" + e.message);
   }
@@ -2318,6 +2512,7 @@ async function sendReboot() {
   log("已发送重启指令");
 }
 async function sendKeepAliveSettings() {
+  keepAliveSuspendedByUi = false;
   saveDraft(false);
   await sendMessage({
     type: "settings",
@@ -2710,22 +2905,29 @@ async function runMacroByIndex(idx) {
       await sendKeyCombo(m.content);
     } else if (m.kind === "text") {
       const cfg = collectConfig();
+      recordActiveTypingText(m.content);
+      await suspendKeepAliveForInput();
       const resp = await sendMessage({ type: "type", text: m.content, config: cfg });
       if (resp && resp.ok !== false) {
         isDeviceBusy = true; refreshUiState();
         startCountdown(cfg.startDelay, "执行文本片段：" + m.name);
         startProgressPoll();
+      } else {
+        await restoreKeepAliveAfterInput();
       }
     } else {
+      await suspendKeepAliveForInput();
       const resp = await sendMessage({ type: "macro_run", script: m.content, startDelay: 1200 });
       if (resp && resp.ok !== false) {
         isDeviceBusy = true; refreshUiState();
         startCountdown(1200, "执行宏脚本：" + m.name);
         startProgressPoll();
+      } else {
+        await restoreKeepAliveAfterInput();
       }
     }
     log("已触发快捷宏：" + m.name);
-  } catch (e) { log("运行宏失败：" + e.message); }
+  } catch (e) { await restoreKeepAliveAfterInput(); log("运行宏失败：" + e.message); }
 }
 
 function editMacroByIndex(idx) {
@@ -2783,10 +2985,17 @@ async function testRunMacroForm() {
   if (!content.trim()) return;
   if (kind === "key") await sendKeyCombo(content);
   else if (kind === "macro") {
+    await suspendKeepAliveForInput();
     const resp = await sendMessage({ type: "macro_run", script: content, startDelay: 1500 });
     if (resp && resp.ok !== false) { isDeviceBusy = true; refreshUiState(); startCountdown(1500, "试运行宏脚本"); startProgressPoll(); }
+    else await restoreKeepAliveAfterInput();
   } else {
-    await sendMessage({ type: "type", text: content, config: collectConfig() });
+    const cfg = collectConfig();
+    recordActiveTypingText(content);
+    await suspendKeepAliveForInput();
+    const resp = await sendMessage({ type: "type", text: content, config: cfg });
+    if (resp && resp.ok !== false) { isDeviceBusy = true; refreshUiState(); startCountdown(cfg.startDelay, "试运行文本片段"); startProgressPoll(); }
+    else await restoreKeepAliveAfterInput();
   }
 }
 
@@ -3408,19 +3617,25 @@ function onDeviceMessage(obj) {
   if (obj.firmware && $("topFwVer")) $("topFwVer").innerText = "FW: " + obj.firmware;
 
   if (obj.type === "type_done") {
+    const pos = obj.msg === "macro_done" ? null : resolveTypingPosition(obj.sent || obj.total || 0, obj);
     isDeviceBusy = false;
     stopSendTimers();
     refreshUiState();
-    showSendAlert("ok", obj.msg === "macro_done" ? "宏脚本执行完成" : "输入完成", "已完成 " + (obj.sent || obj.total || 0) + " / " + (obj.total || 0), "100%", 100);
+    restoreKeepAliveAfterInput();
+    const lineSummary = pos ? ("（共 " + pos.totalLines + " 行）") : "";
+    showSendAlert("ok", obj.msg === "macro_done" ? "宏脚本执行完成" : "输入完成", "已完成 " + (obj.sent || obj.total || 0) + " / " + (obj.total || 0) + lineSummary, "100%", 100);
     log("任务完成：" + JSON.stringify(obj));
     return;
   }
 
   if (obj.type === "type_stop") {
+    const pos = resolveTypingPosition(obj.sent || 0, obj);
     isDeviceBusy = false;
     stopSendTimers();
     refreshUiState();
-    showSendAlert("warn", "已紧急停止", "已中止输出并释放所有按键（已完成 " + (obj.sent || 0) + "/" + (obj.total || 0) + "）");
+    restoreKeepAliveAfterInput();
+    const stopLoc = activeTypingLineStarts ? ("，停在第 " + pos.line + "/" + pos.totalLines + " 行 · 第 " + pos.col + " 列") : "";
+    showSendAlert("warn", "已紧急停止", "已中止输出并释放所有按键（已完成 " + (obj.sent || 0) + "/" + (obj.total || 0) + stopLoc + "）");
     log("紧急停止：" + JSON.stringify(obj));
     return;
   }
@@ -3437,8 +3652,7 @@ function onDeviceMessage(obj) {
 
     if ($("statIp")) $("statIp").innerText = obj.wifiConnected ? (obj.ip || "已连接") : (obj.setupPortalActive ? "热点 192.168.4.1" : "未连接");
     if ($("statBle")) $("statBle").innerText = obj.bleConnected ? ("已连 MTU " + (obj.bleMtu || 23)) : (obj.bleEnabled ? "广播待机" : "已关闭");
-    if ($("statKeepAlive")) $("statKeepAlive").innerText = obj.keepAliveEnabled ? ("开启 (" + obj.keepAliveInterval + "s)") : "关闭";
-    if ($("kaBadge")) { $("kaBadge").innerText = obj.keepAliveEnabled ? "运行中" : "关闭"; $("kaBadge").className = "badge " + (obj.keepAliveEnabled ? "warn" : ""); }
+    renderKeepAliveIndicators(obj.keepAliveEnabled, obj.keepAliveInterval, keepAliveSuspendedByUi || !!obj.keepAliveSuspended);
     if ($("statPsram")) $("statPsram").innerText = (obj.freePsramKB || 0) + " / " + (obj.psramSizeKB || 0) + " KB";
     if ($("statFs")) $("statFs").innerText = (obj.littleFsUsedKB || 0) + " / " + (obj.littleFsTotalKB || 0) + " KB";
     updateBridgeUi(obj);
@@ -3458,7 +3672,7 @@ function onDeviceMessage(obj) {
       if (el && document.activeElement !== el) el.checked = !!val;
     };
 
-    setChkIdle("keepAliveEnabled", obj.keepAliveEnabled);
+    if (!keepAliveSuspendedByUi && !obj.keepAliveSuspended) setChkIdle("keepAliveEnabled", obj.keepAliveEnabled);
     if (obj.keepAliveInterval) setValIdle("keepAliveInterval", obj.keepAliveInterval);
     if (obj.keepAliveAction) setValIdle("keepAliveAction", obj.keepAliveAction);
     if (obj.bleEnabled !== undefined) setChkIdle("bleEnabled", obj.bleEnabled);
@@ -3469,7 +3683,7 @@ function onDeviceMessage(obj) {
       if ($("rgbBrightVal")) $("rgbBrightVal").innerText = obj.rgbBrightness;
     }
 
-    ["charDelay", "riskDelay", "lineDelay", "lineStartDelay", "chunkSize", "chunkDelay", "startDelay"].forEach((id) => {
+    ["charDelay", "riskDelay", "lineDelay", "lineStartDelay", "chunkSize", "chunkDelay", "keyHold", "startDelay"].forEach((id) => {
       if (obj[id] !== undefined) setValIdle(id, obj[id]);
     });
     updateLedUi(obj);
@@ -3500,19 +3714,31 @@ function onDeviceMessage(obj) {
       const elapsedSec = Math.max(0.5, (Date.now() - (typingStartedAt || Date.now())) / 1000);
       const rate = done > 0 ? Math.round(done / elapsedSec) : 0;
       const eta = rate > 0 ? (" · 约剩 " + formatDurationText(Math.ceil((total - done) / rate))) : "";
-      showSendAlert("ok", obj.typingState === "macro" ? "正在运行宏脚本" : "正在模拟键盘输出", "进度：" + done + " / " + total + (rate ? " (" + rate + " 字符/秒" + eta + ")" : ""), pct + "%", pct);
-    } else if (!isDeviceBusy && wasBusy && typingPollTimer) {
-      stopSendTimers();
-      showSendAlert("ok", "输出完成", "开发板已完成全部输出任务。", "100%", 100);
+      if (obj.typingState === "macro") {
+        showSendAlert("ok", "正在运行宏脚本", "第 " + Math.min(done + 1, total) + " / " + total + " 行" + eta, pct + "%", pct);
+      } else {
+        const pos = resolveTypingPosition(done, obj);
+        const locText = "第 " + pos.line + " / " + pos.totalLines + " 行 · 第 " + pos.col + " 列";
+        showSendAlert("ok", "正在模拟键盘输出", locText + " ｜ 已输出 " + done + " / " + total + " 字符" + (rate ? " (" + rate + " 字符/秒" + eta + ")" : ""), "第 " + pos.line + "/" + pos.totalLines + " 行 · " + pct + "%", pct);
+      }
+    } else if (!isDeviceBusy && (wasBusy || keepAliveSuspendedByUi)) {
+      if (typingPollTimer) {
+        stopSendTimers();
+        showSendAlert("ok", "输出完成", "开发板已完成全部输出任务。", "100%", 100);
+      }
+      restoreKeepAliveAfterInput();
     }
     return;
   }
 
   if (obj.type === "settings") {
-    if ($("keepAliveEnabled") && obj.keepAliveEnabled !== undefined) $("keepAliveEnabled").checked = !!obj.keepAliveEnabled;
-    if ($("statKeepAlive")) $("statKeepAlive").innerText = obj.keepAliveEnabled ? ("开启 (" + obj.keepAliveInterval + "s)") : "关闭";
-    if ($("kaBadge")) { $("kaBadge").innerText = obj.keepAliveEnabled ? "运行中" : "关闭"; $("kaBadge").className = "badge " + (obj.keepAliveEnabled ? "warn" : ""); }
-    log("设置已同步：" + (obj.msg || "ok"));
+    if (!keepAliveSuspendedByUi) {
+      if ($("keepAliveEnabled") && obj.keepAliveEnabled !== undefined) $("keepAliveEnabled").checked = !!obj.keepAliveEnabled;
+      renderKeepAliveIndicators(obj.keepAliveEnabled, obj.keepAliveInterval, false);
+      log("设置已同步：" + (obj.msg || "ok"));
+    } else {
+      renderKeepAliveIndicators(false, obj.keepAliveInterval, true);
+    }
     return;
   }
 
@@ -3566,12 +3792,19 @@ window.addEventListener("DOMContentLoaded", () => {
   if (savedIp && $("wifiDeviceIp") && !$("wifiDeviceIp").value.trim()) $("wifiDeviceIp").value = savedIp;
   initTouchpad();
 
+  const taEl = $("text");
+  if (taEl) {
+    taEl.addEventListener("scroll", () => {
+      if ($("lineGutter")) $("lineGutter").scrollTop = taEl.scrollTop;
+    });
+  }
+
   // Inputs auto-save & live preview
   DRAFT_IDS.forEach((id) => {
     const el = $(id);
     if (!el) return;
     el.addEventListener("input", () => {
-      if (id === "text") { b64SourceFile = null; b64IsGzipped = false; }
+      if (id === "text") { b64SourceFile = null; b64IsGzipped = false; setOriginPlainText(null); }
       saveDraft(false);
       updateCounterAndPreview();
     });

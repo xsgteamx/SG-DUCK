@@ -32,7 +32,7 @@
 #include "secrets.example.h"
 #endif
 
-const char* FIRMWARE_VERSION = "2026-12-14-v12.2-tri-mode-ota";
+const char* FIRMWARE_VERSION = "2026-12-15-v12.4";
 const char* REPO_URL = "https://github.com/xsgteamx/SG-DUCK";
 const char* ONLINE_CONSOLE_URL = "https://xsgteamx.github.io/SG-DUCK/";
 
@@ -209,6 +209,17 @@ void hidOutKeyReleaseAll() {
 void hidOutKeyWrite(uint8_t k) {
   if (hidUseUsb()) Keyboard.write(k);
   if (hidUseBle()) sgBleHidKeyWrite(k);
+}
+void hidOutKeyTap(uint8_t k, int holdMs) {
+  if (holdMs <= 0) {
+    hidOutKeyWrite(k);
+    return;
+  }
+  if (hidUseUsb()) Keyboard.press(k);
+  if (hidUseBle()) sgBleHidKeyPress(k);
+  delay((uint32_t)holdMs);
+  if (hidUseUsb()) Keyboard.release(k);
+  if (hidUseBle()) sgBleHidKeyRelease(k);
 }
 void hidOutMouseMove(int8_t dx, int8_t dy, int8_t wheel) {
   if (hidUseUsb()) Mouse.move(dx, dy, wheel);
@@ -410,6 +421,7 @@ const int DEFAULT_LINE_DELAY_MS = 20;
 const int DEFAULT_LINE_START_DELAY_MS = 0;
 const int DEFAULT_CHUNK_SIZE = 76;
 const int DEFAULT_CHUNK_DELAY_MS = 10;
+const int DEFAULT_KEY_HOLD_MS = 0;
 const int DEFAULT_BEFORE_TYPE_DELAY_MS = 2000;
 
 int charDelayMs = DEFAULT_CHAR_DELAY_MS;
@@ -418,6 +430,7 @@ int lineDelayMs = DEFAULT_LINE_DELAY_MS;
 int lineStartDelayMs = DEFAULT_LINE_START_DELAY_MS;
 int chunkSize = DEFAULT_CHUNK_SIZE;
 int chunkDelayMs = DEFAULT_CHUNK_DELAY_MS;
+int keyHoldMs = DEFAULT_KEY_HOLD_MS;
 int beforeTypeDelayMs = DEFAULT_BEFORE_TYPE_DELAY_MS;
 
 // ===================== Non-blocking Typing Engine =====================
@@ -433,6 +446,9 @@ TypingState typingState = TYPING_IDLE;
 char* typingBufPtr = nullptr;
 size_t typingIndex = 0;
 size_t typingTotal = 0;
+size_t typingCurrentLine = 1;
+size_t typingCurrentCol = 0;
+size_t typingTotalLines = 1;
 unsigned long typingNextActionAt = 0;
 bool typingAtLineStart = true;
 int typingCharsInChunk = 0;
@@ -466,6 +482,7 @@ const unsigned long DEFAULT_KEEP_ALIVE_INTERVAL_MS = 180000;
 const char* DEFAULT_KEEP_ALIVE_ACTION = "click_f5";
 
 bool keepAliveEnabled = DEFAULT_KEEP_ALIVE_ENABLED;
+bool keepAliveSuspendedByInput = false;
 unsigned long keepAliveIntervalMs = DEFAULT_KEEP_ALIVE_INTERVAL_MS;
 unsigned long lastKeepAliveAt = 0;
 String keepAliveAction = DEFAULT_KEEP_ALIVE_ACTION;
@@ -1175,6 +1192,7 @@ void setRuntimeDefaults() {
   lineStartDelayMs = DEFAULT_LINE_START_DELAY_MS;
   chunkSize = DEFAULT_CHUNK_SIZE;
   chunkDelayMs = DEFAULT_CHUNK_DELAY_MS;
+  keyHoldMs = DEFAULT_KEY_HOLD_MS;
   beforeTypeDelayMs = DEFAULT_BEFORE_TYPE_DELAY_MS;
   keepAliveEnabled = DEFAULT_KEEP_ALIVE_ENABLED;
   keepAliveIntervalMs = DEFAULT_KEEP_ALIVE_INTERVAL_MS;
@@ -1211,6 +1229,7 @@ void loadAppSettings() {
   lineStartDelayMs = clampInt(prefs.getInt("lineStart", DEFAULT_LINE_START_DELAY_MS), 0, 1000);
   chunkSize = clampInt(prefs.getInt("chunkSize", DEFAULT_CHUNK_SIZE), 1, 240);
   chunkDelayMs = clampInt(prefs.getInt("chunkDelay", DEFAULT_CHUNK_DELAY_MS), 0, 1000);
+  keyHoldMs = clampInt(prefs.getInt("keyHold", DEFAULT_KEY_HOLD_MS), 0, 80);
   beforeTypeDelayMs = clampInt(prefs.getInt("startDelay", DEFAULT_BEFORE_TYPE_DELAY_MS), 1000, 30000);
   keepAliveEnabled = prefs.getBool("kaEnabled", DEFAULT_KEEP_ALIVE_ENABLED);
   unsigned long intervalSeconds = prefs.getULong("kaInterval", DEFAULT_KEEP_ALIVE_INTERVAL_MS / 1000UL);
@@ -1260,6 +1279,7 @@ void saveAppSettings() {
   prefs.putInt("lineStart", lineStartDelayMs);
   prefs.putInt("chunkSize", chunkSize);
   prefs.putInt("chunkDelay", chunkDelayMs);
+  prefs.putInt("keyHold", keyHoldMs);
   prefs.putInt("startDelay", beforeTypeDelayMs);
   prefs.putBool("kaEnabled", keepAliveEnabled);
   prefs.putULong("kaInterval", keepAliveIntervalMs / 1000UL);
@@ -2285,6 +2305,7 @@ void applyTypingConfigFromJson(JsonObject config) {
   lineStartDelayMs = clampInt(config["lineStartDelay"] | lineStartDelayMs, 0, 1000);
   chunkSize = clampInt(config["chunkSize"] | chunkSize, 1, 240);
   chunkDelayMs = clampInt(config["chunkDelay"] | chunkDelayMs, 0, 1000);
+  keyHoldMs = clampInt(config["keyHold"] | keyHoldMs, 0, 80);
   beforeTypeDelayMs = clampInt(config["startDelay"] | beforeTypeDelayMs, 1000, 30000);
 }
 
@@ -2298,10 +2319,21 @@ bool startTypingTask(const char* textPtr, size_t textLen, bool notifySerial, boo
   memcpy(buf, textPtr, textLen);
   if (typingBufPtr) free(typingBufPtr);
 
+  if (keepAliveEnabled) {
+    keepAliveEnabled = false;
+    keepAliveSuspendedByInput = true;
+  }
   keepAliveLoopRemaining = 0;
+  size_t lineCnt = 1;
+  for (size_t i = 0; i < textLen; i++) {
+    if (buf[i] == '\n' && i + 1 < textLen) lineCnt++;
+  }
   typingBufPtr = buf;
   typingIndex = 0;
   typingTotal = textLen;
+  typingCurrentLine = 1;
+  typingCurrentCol = 0;
+  typingTotalLines = lineCnt;
   typingAtLineStart = true;
   typingCharsInChunk = 0;
   typingNotifySerial = notifySerial;
@@ -2319,17 +2351,31 @@ void finishTypingTask(bool stopped) {
   bool notifyB = typingNotifyBle;
 
   hidOutKeyReleaseAll();
+  if (charDelayMs >= 10 || keyHoldMs > 0) {
+    // 特殊防抖动 / 保守档位结束时补发释放帧，防止转发链路丢抬键包引发目标系统长按自动连发
+    delay(25);
+    hidOutKeyReleaseAll();
+    delay(25);
+    hidOutKeyReleaseAll();
+  }
   if (typingBufPtr) {
     free(typingBufPtr);
     typingBufPtr = nullptr;
   }
   typingIndex = 0;
   typingTotal = 0;
+  typingCurrentLine = 1;
+  typingCurrentCol = 0;
+  typingTotalLines = 1;
   typingCharsInChunk = 0;
   typingAtLineStart = true;
   typingNotifySerial = false;
   typingNotifyBle = false;
   typingState = TYPING_IDLE;
+  if (keepAliveSuspendedByInput) {
+    keepAliveSuspendedByInput = false;
+    keepAliveEnabled = true;
+  }
   lastKeepAliveAt = millis();
 
   if (stopped) {
@@ -2367,6 +2413,10 @@ void processTypingTask() {
 
   if (typingState == TYPING_COUNTDOWN) {
     CONSOLE_LOG_PRINTLN("Typing start...");
+    if (hidUseUsb()) {
+      // 稳健/防抖动档位启用独立 Shift 报文，避免修饰键与主键同帧翻转乱序
+      Keyboard.setShiftKeyReports(charDelayMs >= 10 || keyHoldMs > 0);
+    }
     if (autoFixCapsLock && hidUseUsb() && (hidLedMask & LED_CAPSLOCK)) {
       CONSOLE_LOG_PRINTLN("CapsLock ON detected before typing -> auto toggling OFF.");
       Keyboard.write(KEY_CAPS_LOCK);
@@ -2405,16 +2455,20 @@ void processTypingTask() {
   unsigned long waitMs = (unsigned long)charDelayMs;
 
   if (c == '\n') {
-    hidOutKeyWrite(KEY_RETURN);
+    hidOutKeyTap(KEY_RETURN, keyHoldMs);
+    if (typingIndex < typingTotal) typingCurrentLine++;
+    typingCurrentCol = 0;
     typingAtLineStart = true;
     typingCharsInChunk = 0;
     waitMs = (unsigned long)lineDelayMs;
   } else if (c == '\t') {
-    hidOutKeyWrite(KEY_TAB);
+    hidOutKeyTap(KEY_TAB, keyHoldMs);
+    typingCurrentCol++;
     typingCharsInChunk++;
     waitMs = (unsigned long)riskCharDelayMs;
   } else {
-    hidOutKeyWrite((uint8_t)c);
+    hidOutKeyTap((uint8_t)c, keyHoldMs);
+    typingCurrentCol++;
     typingCharsInChunk++;
     if (isRiskChar(c)) waitMs = (unsigned long)riskCharDelayMs;
     else if (c == ' ') waitMs = (charDelayMs > 0) ? (unsigned long)(charDelayMs + 30) : 0UL;
@@ -2438,6 +2492,10 @@ bool startMacroTask(const char* scriptPtr, size_t scriptLen, int startDelayMs, b
   buf[scriptLen] = '\0';
 
   if (macroBufPtr) free(macroBufPtr);
+  if (keepAliveEnabled) {
+    keepAliveEnabled = false;
+    keepAliveSuspendedByInput = true;
+  }
   keepAliveLoopRemaining = 0;
 
   size_t lines = 1;
@@ -2484,6 +2542,10 @@ void finishMacroTask(bool stopped) {
   macroNotifySerial = false;
   macroNotifyBle = false;
   macroState = MACRO_IDLE;
+  if (keepAliveSuspendedByInput) {
+    keepAliveSuspendedByInput = false;
+    keepAliveEnabled = true;
+  }
   lastKeepAliveAt = millis();
 
   if (stopped) {
@@ -2757,8 +2819,9 @@ void triggerKeepAlive() {
 }
 
 void processKeepAlive() {
-  if (isAnyHidBusy() || otaInProgress) {
+  if (isAnyHidBusy() || otaInProgress || serialRx.state == RX_READ_BODY || bleRx.state == RX_READ_BODY) {
     keepAliveLoopRemaining = 0;
+    lastKeepAliveAt = millis();
     return;
   }
 
@@ -3095,6 +3158,7 @@ String handleJsonCommand(JsonDocument& doc, bool fromSerial, bool fromBle) {
     res["onlineConsoleUrl"] = ONLINE_CONSOLE_URL;
     res["mac"] = WiFi.macAddress();
     res["keepAliveEnabled"] = keepAliveEnabled;
+    res["keepAliveSuspended"] = keepAliveSuspendedByInput;
     res["keepAliveInterval"] = keepAliveIntervalMs / 1000UL;
     res["keepAliveAction"] = keepAliveAction;
     res["wifiConnected"] = WiFi.status() == WL_CONNECTED;
@@ -3114,6 +3178,9 @@ String handleJsonCommand(JsonDocument& doc, bool fromSerial, bool fromBle) {
     res["typingState"] = typingStateName();
     res["typingProgress"] = isMacroBusy() ? macroLineDone : typingIndex;
     res["typingTotal"] = isMacroBusy() ? macroLineTotal : typingTotal;
+    res["typingLine"] = isMacroBusy() ? (macroLineDone + 1) : typingCurrentLine;
+    res["typingCol"] = isMacroBusy() ? 0 : typingCurrentCol;
+    res["typingTotalLines"] = isMacroBusy() ? macroLineTotal : typingTotalLines;
     res["setupPortalActive"] = setupPortalActive;
     res["charDelay"] = charDelayMs;
     res["riskDelay"] = riskCharDelayMs;
@@ -3121,6 +3188,7 @@ String handleJsonCommand(JsonDocument& doc, bool fromSerial, bool fromBle) {
     res["lineStartDelay"] = lineStartDelayMs;
     res["chunkSize"] = chunkSize;
     res["chunkDelay"] = chunkDelayMs;
+    res["keyHold"] = keyHoldMs;
     res["startDelay"] = beforeTypeDelayMs;
     res["uptimeSec"] = millis() / 1000UL;
     res["freeHeap"] = ESP.getFreeHeap();
@@ -3176,7 +3244,11 @@ String handleJsonCommand(JsonDocument& doc, bool fromSerial, bool fromBle) {
   }
 
   if (type == "settings") {
-    if (!doc["keepAliveEnabled"].isNull()) keepAliveEnabled = doc["keepAliveEnabled"].as<bool>();
+    bool isEphemeral = doc["ephemeral"] | false;
+    if (!doc["keepAliveEnabled"].isNull()) {
+      if (!isEphemeral) keepAliveSuspendedByInput = false;
+      keepAliveEnabled = doc["keepAliveEnabled"].as<bool>();
+    }
     if (!doc["keepAliveInterval"].isNull()) {
       int intervalSeconds = clampInt(doc["keepAliveInterval"].as<int>(), 10, 86400);
       keepAliveIntervalMs = (unsigned long)intervalSeconds * 1000UL;
@@ -3269,7 +3341,7 @@ String handleJsonCommand(JsonDocument& doc, bool fromSerial, bool fromBle) {
     }
 
     if (!keepAliveEnabled) keepAliveLoopRemaining = 0;
-    saveAppSettings();
+    if (!isEphemeral) saveAppSettings();
     lastKeepAliveAt = millis();
 
     JsonDocument res;

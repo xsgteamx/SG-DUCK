@@ -191,10 +191,17 @@ static void sgBleHidInitOnServer(NimBLEServer* srv, const char* devName) {
   sgBleHidActive = true;
 }
 
-static void sgBleHidSendKbd() {
+static void sgBleHidNotifyReport(const uint8_t* rpt, size_t len) {
   if (!sgBleHidCanSend() || !sgBleHidKbdIn) return;
-  sgBleHidKbdIn->setValue(sgBleKbdReport, sizeof(sgBleKbdReport));
-  sgBleHidKbdIn->notify();
+  sgBleHidKbdIn->setValue(rpt, len);
+  for (int attempt = 0; attempt < 4; attempt++) {
+    if (sgBleHidKbdIn->notify()) return;
+    delay(4);
+  }
+}
+
+static void sgBleHidSendKbd() {
+  sgBleHidNotifyReport(sgBleKbdReport, sizeof(sgBleKbdReport));
 }
 
 static void sgBleHidKeyPress(uint8_t key) {
@@ -261,11 +268,10 @@ static void sgBleHidKeyWrite(uint8_t key) {
       if (rpt[i] == 0) { rpt[i] = usage; break; }
     }
   }
-  sgBleHidKbdIn->setValue(rpt, sizeof(rpt));
-  sgBleHidKbdIn->notify();
+  sgBleHidNotifyReport(rpt, sizeof(rpt));
   delay(8);
-  sgBleHidKbdIn->setValue(sgBleKbdReport, sizeof(sgBleKbdReport));
-  sgBleHidKbdIn->notify();
+  sgBleHidNotifyReport(sgBleKbdReport, sizeof(sgBleKbdReport));
+  delay(4);
 }
 
 static void sgBleHidMouseSend(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel) {
