@@ -15,6 +15,7 @@ class SpeedPreset {
   final int lineStartDelay;
   final int chunkSize;
   final int chunkDelay;
+  final int keyHold;
 
   const SpeedPreset({
     required this.key,
@@ -25,9 +26,21 @@ class SpeedPreset {
     required this.lineStartDelay,
     required this.chunkSize,
     required this.chunkDelay,
+    this.keyHold = 0,
   });
 
   static const List<SpeedPreset> all = [
+    SpeedPreset(
+      key: 'anti_jitter',
+      label: '防抖动 25ms',
+      charDelay: 25,
+      riskDelay: 45,
+      lineDelay: 140,
+      lineStartDelay: 20,
+      chunkSize: 64,
+      chunkDelay: 120,
+      keyHold: 6,
+    ),
     SpeedPreset(
       key: 'safe',
       label: '保守 20ms',
@@ -37,6 +50,7 @@ class SpeedPreset {
       lineStartDelay: 0,
       chunkSize: 76,
       chunkDelay: 50,
+      keyHold: 3,
     ),
     SpeedPreset(
       key: 'normal',
@@ -47,6 +61,7 @@ class SpeedPreset {
       lineStartDelay: 0,
       chunkSize: 76,
       chunkDelay: 30,
+      keyHold: 2,
     ),
     SpeedPreset(
       key: 'fast',
@@ -91,7 +106,7 @@ class SpeedPreset {
   ];
 
   static SpeedPreset byKey(String key) {
-    return all.firstWhere((p) => p.key == key, orElse: () => all[3]);
+    return all.firstWhere((p) => p.key == key, orElse: () => all[4]);
   }
 }
 
@@ -102,6 +117,7 @@ class TypingConfig {
   int lineStartDelay;
   int chunkSize;
   int chunkDelay;
+  int keyHold;
   int startDelay;
 
   TypingConfig({
@@ -111,6 +127,7 @@ class TypingConfig {
     this.lineStartDelay = 0,
     this.chunkSize = 76,
     this.chunkDelay = 10,
+    this.keyHold = 0,
     this.startDelay = 2000,
   });
 
@@ -121,6 +138,7 @@ class TypingConfig {
     lineStartDelay = p.lineStartDelay;
     chunkSize = p.chunkSize;
     chunkDelay = p.chunkDelay;
+    keyHold = p.keyHold;
   }
 
   Map<String, dynamic> toJson() => {
@@ -130,6 +148,7 @@ class TypingConfig {
         'lineStartDelay': lineStartDelay,
         'chunkSize': chunkSize,
         'chunkDelay': chunkDelay,
+        'keyHold': keyHold,
         'startDelay': startDelay,
       };
 }
@@ -297,6 +316,7 @@ class DeviceStatus {
   bool mscWritable = false;
   int mscUsedKB = 0;
   int mscTotalKB = 4059;
+  String encPass = '';
 
   void updateFromJson(Map<String, dynamic> j) {
     if (j['firmware'] != null) firmware = j['firmware'].toString();
@@ -347,6 +367,7 @@ class DeviceStatus {
     if (j['mscWritable'] != null) mscWritable = j['mscWritable'] == true;
     if (j['mscUsedKB'] is num) mscUsedKB = (j['mscUsedKB'] as num).toInt();
     if (j['mscTotalKB'] is num) mscTotalKB = (j['mscTotalKB'] as num).toInt();
+    if (j['encPass'] != null) encPass = j['encPass'].toString();
   }
 }
 
@@ -452,11 +473,15 @@ class SgCodec {
   }
 
   static int estimateTypingSeconds(int len, TypingConfig cfg) {
-    final c = math.max(1.5, cfg.charDelay + 1.5);
+    final hold = math.max(0, cfg.keyHold);
+    final c = math.max(1.5, cfg.charDelay + hold + 1.5);
     final cs = math.max(1, cfg.chunkSize);
     final lines = (len / 76).ceil();
     final chunks = (len / cs).ceil();
-    final totalMs = cfg.startDelay + len * c + lines * cfg.lineDelay + chunks * cfg.chunkDelay;
+    final totalMs = cfg.startDelay +
+        len * c +
+        lines * (cfg.lineDelay + cfg.lineStartDelay) +
+        chunks * cfg.chunkDelay;
     return (totalMs / 1000).ceil();
   }
 }

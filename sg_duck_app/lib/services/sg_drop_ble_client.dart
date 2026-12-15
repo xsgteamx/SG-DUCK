@@ -70,16 +70,17 @@ class SgDropBleClient {
   static const int _msgClose = 5;
   static const int _msgEof = 6;
 
-  static const int _maxFramePayload = 460;
-  static const int _windowSize = 4;
-  static const int _retxMs = 650;
-  static const int _uploadChunkSize = 32 * 1024; // BLE 20KB/s 下约 1.6s/片，进度平滑且重试代价小
   static const int _downloadChunkSize = 64 * 1024; // Range 分片下载，支持断点重试与大文件流式落盘
 
   static final Uint32List _crcTable = _buildCrcTable();
 
   final SgBridgeTransport bleTx;
   final void Function(String msg) onLog;
+  final String bridgeMode;
+  final int maxFramePayload;
+  final int windowSize;
+  final int retxMs;
+  final int uploadChunkSize;
 
   StreamSubscription<List<int>>? _bridgeSub;
   Timer? _retxTimer;
@@ -105,7 +106,14 @@ class SgDropBleClient {
   SgDropBleClient({
     required this.bleTx,
     required this.onLog,
+    this.bridgeMode = 'ble',
+    this.maxFramePayload = 460,
+    this.windowSize = 4,
+    this.retxMs = 650,
+    this.uploadChunkSize = 32 * 1024,
   });
+
+  String get channelLabel => bridgeMode == 'ws' ? 'Wi-Fi WS' : 'BLE 5.0';
 
   bool get isActive => _active && bleTx.connected;
 
@@ -213,10 +221,10 @@ class SgDropBleClient {
   }
 
   Future<void> _waitWindowSlot(DateTime deadline) async {
-    while (_txWindow.length >= _windowSize && _active && bleTx.connected) {
+    while (_txWindow.length >= windowSize && _active && bleTx.connected) {
       final rem = deadline.difference(DateTime.now());
       if (rem.isNegative || rem == Duration.zero) {
-        throw TimeoutException('BLE 透传发送窗口已满超时（请确认目标机 sg-duck-bridge 运行中）');
+        throw TimeoutException('$channelLabel 透传发送窗口已满超时（请确认目标机 sg-duck-bridge 运行中）');
       }
       final c = Completer<void>();
       _windowWaiters.add(c);
@@ -239,7 +247,7 @@ class SgDropBleClient {
       int offset = 0;
       bool first = true;
       while (true) {
-        final end = math.min(offset + _maxFramePayload, payload.length);
+        final end = math.min(offset + maxFramePayload, payload.length);
         final chunk = Uint8List.sublistView(payload, offset, end);
         offset = end;
         final more = offset < payload.length ? 1 : 0;
@@ -418,17 +426,25 @@ class SgDropBleClient {
 
   Future<void> connect() async {
     if (!bleTx.connected) {
-      throw StateError('请先在「连接」页通过 BLE 5.0 连接 SG-DUCK');
+      throw StateError(
+        bridgeMode == 'ws'
+            ? '请先在「连接」页填写开发板 Wi-Fi IP'
+            : '请先在「连接」页通过 BLE 5.0 连接 SG-DUCK',
+      );
     }
     if (!bleTx.hasBridgeChars) {
-      throw StateError('当前开发板固件未发现 BLE 透传通道 (6e400004/05)，请确认固件为 V12+');
+      throw StateError(
+        bridgeMode == 'ws'
+            ? 'Wi-Fi 透传通道未就绪，请检查开发板 IP 与密码'
+            : '当前开发板固件未发现 BLE 透传通道 (6e400004/05)，请确认固件为 V12+',
+      );
     }
     await disconnect(sendStop: false);
 
-    onLog('正在经 BLE 5.0 开启 SG-Drop 无线透传通道...');
-    final resp = await bleTx.send({'type': 'bridge_start', 'mode': 'ble'});
+    onLog('正在经 $channelLabel 开启 SG-Drop 无线透传通道...');
+    final resp = await bleTx.send({'type': 'bridge_start', 'mode': bridgeMode});
     if (resp['ok'] == false) {
-      throw StateError('开启 BLE 透传失败: ${resp['msg'] ?? resp}');
+      throw StateError('开启 $channelLabel 透传失败: ${resp['msg'] ?? resp}');
     }
     if (resp['usbCdcConnected'] == false) {
       onLog('提示：开发板检测到 USB OTG 串口未就绪，仍尝试握手...');
@@ -456,7 +472,7 @@ class SgDropBleClient {
       if (!_active || !bleTx.connected || bleTx.isBridgeWriteBusy) return;
       final now = DateTime.now();
       for (final entry in _txWindow.values) {
-        if (now.difference(entry.sentAt).inMilliseconds >= _retxMs) {
+        if (now.difference(entry.sentAt).inMilliseconds >= retxMs) {
           entry.sentAt = now;
           _rawWrite(entry.wire);
         }
@@ -475,7 +491,7 @@ class SgDropBleClient {
       await disconnect(sendStop: true);
       throw StateError('未收到目标机握手响应，请确认目标机已运行 sg-duck-bridge 且已开启 drop 服务');
     }
-    onLog('SG-Drop BLE 5.0 无线透传握手成功');
+    onLog('SG-Drop $channelLabel 无线透传握手成功');
   }
 
   Future<bool> _handshake({Duration timeout = const Duration(seconds: 6)}) async {
@@ -742,7 +758,7 @@ class SgDropBleClient {
 
     int offset = 0;
     while (offset < totalSize) {
-      final wantLen = math.min(_uploadChunkSize, totalSize - offset);
+      final wantLen = math.min(uploadChunkSize, totalSize - offset);
       final slice = await readSlice(offset, wantLen);
       if (slice.length != wantLen) {
         throw StateError('读取本地文件异常（文件长度变化或已截断）');

@@ -1,12 +1,20 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 import 'package:http/http.dart' as http;
+import 'ble_transport.dart';
 
-class WifiTransport {
+class WifiTransport implements SgBridgeTransport {
   final void Function(Map<String, dynamic> obj) onMessage;
   final void Function(String msg) onLog;
   final String Function() getEndpoint;
   final String Function() getToken;
+
+  WebSocket? _bridgeWs;
+  StreamController<List<int>>? _bridgeCtrl;
+  int _bridgeGen = 0;
+  String _lastWsToken = '';
 
   WifiTransport({
     required this.onMessage,
@@ -16,6 +24,26 @@ class WifiTransport {
   });
 
   bool get hasEndpoint => getEndpoint().trim().isNotEmpty;
+
+  @override
+  bool get connected => hasEndpoint;
+
+  @override
+  bool get hasBridgeChars => hasEndpoint;
+
+  @override
+  int get bridgeGeneration => _bridgeGen;
+
+  @override
+  bool get isBridgeWriteBusy => false;
+
+  String getBridgeWsUrl({String? overrideToken}) {
+    final uri = Uri.parse(getBaseUrl());
+    final tok = (overrideToken != null && overrideToken.isNotEmpty)
+        ? overrideToken
+        : getToken().trim();
+    return 'ws://${uri.host}:81/bridge?token=${Uri.encodeQueryComponent(tok)}';
+  }
 
   String getBaseUrl() {
     final raw = getEndpoint().trim();
@@ -28,6 +56,7 @@ class WifiTransport {
         : 'http://$cleaned';
   }
 
+  @override
   Future<Map<String, dynamic>> send(Map<String, dynamic> obj) async {
     final base = getBaseUrl();
     final token = getToken();
@@ -53,10 +82,75 @@ class WifiTransport {
     if (decoded is! Map<String, dynamic>) {
       throw FormatException('设备返回非 JSON 响应 (HTTP ${res.statusCode})');
     }
+    if (decoded['wsToken'] is String && (decoded['wsToken'] as String).isNotEmpty) {
+      _lastWsToken = decoded['wsToken'] as String;
+    }
     if (obj['silent'] != true) {
       onMessage(decoded);
     }
     return decoded;
+  }
+
+  @override
+  Future<StreamSubscription<List<int>>> subscribeBridge(
+    void Function(Uint8List data) onData,
+  ) async {
+    await unsubscribeBridge();
+    final url = getBridgeWsUrl(overrideToken: _lastWsToken);
+    final ws = await WebSocket.connect(url).timeout(const Duration(seconds: 6));
+    _bridgeWs = ws;
+    final ctrl = StreamController<List<int>>();
+    _bridgeCtrl = ctrl;
+    ws.listen(
+      (event) {
+        if (ctrl.isClosed) return;
+        if (event is Uint8List) {
+          ctrl.add(event);
+        } else if (event is List<int>) {
+          ctrl.add(event);
+        }
+      },
+      onError: (Object e) {
+        onLog('Wi-Fi WS 透传异常: $e');
+      },
+      onDone: () {
+        if (_bridgeWs == ws) _bridgeWs = null;
+        if (!ctrl.isClosed) ctrl.close();
+      },
+    );
+    return ctrl.stream.listen((bytes) {
+      if (bytes.isEmpty) return;
+      onData(bytes is Uint8List ? bytes : Uint8List.fromList(bytes));
+    });
+  }
+
+  @override
+  Future<void> unsubscribeBridge() async {
+    _bridgeGen++;
+    final ws = _bridgeWs;
+    _bridgeWs = null;
+    if (ws != null) {
+      try {
+        await ws.close();
+      } catch (_) {}
+    }
+    final ctrl = _bridgeCtrl;
+    _bridgeCtrl = null;
+    if (ctrl != null && !ctrl.isClosed) {
+      try {
+        await ctrl.close();
+      } catch (_) {}
+    }
+  }
+
+  @override
+  Future<void> writeBridgeRaw(Uint8List bytes, {int? generation}) async {
+    final expectedGen = generation ?? _bridgeGen;
+    final ws = _bridgeWs;
+    if (expectedGen != _bridgeGen || ws == null || ws.readyState != WebSocket.open) {
+      throw StateError('Wi-Fi WS 透传通道未就绪');
+    }
+    ws.add(bytes);
   }
 
   Future<Map<String, dynamic>> uploadMultipart({

@@ -48,15 +48,15 @@ class _DropScreenState extends State<DropScreen> {
     return (name: f.name, path: f.path, bytes: f.bytes, size: f.size);
   }
 
-  Future<void> _onToggleDrop() async {
+  Future<void> _onToggleDrop({String? preferredChannel}) async {
     final c = widget.ctrl;
     try {
-      if (c.isDropConnected) {
+      if (c.isDropConnected && preferredChannel == null) {
         await c.disconnectDropBridge();
         _snack('已断开 SG-Drop 无线互传通道');
       } else {
-        await c.connectDropBridge();
-        _snack('已连上 ${c.dropPeerName}，现在可以双向互传文件与文字');
+        await c.connectDropBridge(preferredChannel: preferredChannel);
+        _snack('已通过 ${c.dropChannelLabel} 连上 ${c.dropPeerName}，现在可以双向互传');
       }
     } catch (e) {
       _snack('$e', isErr: true);
@@ -269,8 +269,8 @@ class _DropScreenState extends State<DropScreen> {
                     Expanded(
                       child: Text(
                         connected
-                            ? '已连通：${c.dropPeerName} (${c.dropPeerOnline ? "对方网页在线" : "可离线投递"})'
-                            : 'SG-Drop 蓝牙双向互传（未开启）',
+                            ? '已连通 (${c.dropChannelLabel})：${c.dropPeerName} (${c.dropPeerOnline ? "对方在线" : "可离线投递"})'
+                            : 'SG-Drop 无线双向互传（未开启）',
                         style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
                       ),
                     ),
@@ -288,7 +288,7 @@ class _DropScreenState extends State<DropScreen> {
                 ),
                 const SizedBox(height: 6),
                 Text(
-                  '通过 BLE 5.0 无线直连目标机 sg_drop.py（约 20 KB/s，零新增网卡），收发大文件与文字。',
+                  '支持 BLE 5.0（~20 KB/s）与 Wi-Fi WebSocket（~200+ KB/s，需 FW v12.5+）双通道直连目标机 sg_drop.py，零新增网卡、与控板并发零冲突。',
                   style: TextStyle(fontSize: 12, color: cs.onSurface.withValues(alpha: 0.68)),
                 ),
                 const SizedBox(height: 12),
@@ -296,7 +296,7 @@ class _DropScreenState extends State<DropScreen> {
                   children: [
                     Expanded(
                       child: FilledButton.icon(
-                        onPressed: c.dropConnecting ? null : _onToggleDrop,
+                        onPressed: c.dropConnecting ? null : () => _onToggleDrop(),
                         style: connected
                             ? FilledButton.styleFrom(
                                 backgroundColor: const Color(0xFFDC2626),
@@ -309,14 +309,39 @@ class _DropScreenState extends State<DropScreen> {
                                 height: 16,
                                 child: CircularProgressIndicator(strokeWidth: 2),
                               )
-                            : Icon(connected ? Icons.link_off_rounded : Icons.bluetooth_connected),
+                            : Icon(
+                                connected
+                                    ? Icons.link_off_rounded
+                                    : (c.mode == ControlMode.wifi && c.wifiTx.hasEndpoint
+                                        ? Icons.wifi_rounded
+                                        : Icons.bluetooth_connected),
+                              ),
                         label: Text(
                           c.dropConnecting
                               ? '正在握手建立通道...'
-                              : (connected ? '断开无线互传' : '开启 BLE 无线互传'),
+                              : (connected
+                                  ? '断开 ${c.dropChannelLabel} 互传'
+                                  : (c.mode == ControlMode.wifi && c.wifiTx.hasEndpoint
+                                      ? '开启 Wi-Fi WS 高速互传'
+                                      : '开启 BLE 5.0 无线互传')),
                         ),
                       ),
                     ),
+                    if (!connected && c.bleTx.connected && c.wifiTx.hasEndpoint) ...[
+                      const SizedBox(width: 8),
+                      FilledButton.tonalIcon(
+                        onPressed: c.dropConnecting
+                            ? null
+                            : () => _onToggleDrop(
+                                  preferredChannel: c.mode == ControlMode.wifi ? 'ble' : 'ws',
+                                ),
+                        icon: Icon(
+                          c.mode == ControlMode.wifi ? Icons.bluetooth : Icons.wifi_rounded,
+                          size: 18,
+                        ),
+                        label: Text(c.mode == ControlMode.wifi ? '用 BLE' : '用 Wi-Fi'),
+                      ),
+                    ],
                   ],
                 ),
                 if (c.dropBusy) ...[

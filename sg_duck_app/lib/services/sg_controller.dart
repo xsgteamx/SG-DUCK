@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import '../models/sg_box_codec.dart';
 import '../models/sg_models.dart';
 import 'ble_transport.dart';
 import 'sg_drop_ble_client.dart';
@@ -19,8 +20,10 @@ class SgController extends ChangeNotifier {
 
   // 工作台状态
   String draftText = '';
-  String sendContentMode = 'text'; // text | base64
+  String sendContentMode = 'text'; // text | sgbox | base64
   String chineseMode = 'unicode'; // unicode | keep | skip
+  String sgboxProtectMode = 'plain'; // plain | aes
+  String encPassword = '';
   String speedPresetKey = 'extreme';
   String b64DecodeTarget = 'ps'; // ps | bash | transfer_txt | raw
   String b64TargetFile = 'sg_file.bin';
@@ -28,7 +31,7 @@ class SgController extends ChangeNotifier {
   bool b64IsGzipped = false;
   String? b64SourceName;
   Uint8List? b64SourceBytes;
-  String b64InfoText = '支持选择手机任意文件转 Base64（压缩后 ≤ 512 KB，原始 ≤ 2 MB）';
+  String b64InfoText = '支持输入文本或选择任意文件（压缩后 ≤ 512 KB，原始 ≤ 2 MB）';
 
   // 触控板
   double padSensitivity = 1.8;
@@ -63,7 +66,7 @@ class SgController extends ChangeNotifier {
   List<FsFileItem> mscFiles = [];
   final List<String> logs = [];
 
-  // SG-Drop 双向互传状态（BLE 5.0 无线透传）
+  // SG-Drop 双向互传状态（BLE 5.0 + Wi-Fi WebSocket 双通道）
   static const int maxMscFileBytes = 3900 * 1024;
   bool dropConnecting = false;
   bool dropBusy = false;
@@ -76,7 +79,12 @@ class SgController extends ChangeNotifier {
   bool dropPeerOnline = false;
   List<DropItem> dropItems = [];
   Timer? _dropPollTimer;
-  late final SgDropBleClient dropClient;
+  String activeDropChannel = ''; // ble | ws | ''
+  late final SgDropBleClient bleDropClient;
+  late final SgDropBleClient wifiDropClient;
+
+  SgDropBleClient get dropClient =>
+      activeDropChannel == 'ws' ? wifiDropClient : bleDropClient;
 
   // BLE 扫描状态
   bool isScanningBle = false;
@@ -104,13 +112,29 @@ class SgController extends ChangeNotifier {
       getEndpoint: () => wifiIp.trim(),
       getToken: () => authToken.trim(),
     );
-    dropClient = SgDropBleClient(
+    bleDropClient = SgDropBleClient(
       bleTx: bleTx,
       onLog: addLog,
+      bridgeMode: 'ble',
+    );
+    wifiDropClient = SgDropBleClient(
+      bleTx: wifiTx,
+      onLog: addLog,
+      bridgeMode: 'ws',
+      maxFramePayload: 768,
+      windowSize: 6,
+      retxMs: 260,
+      uploadChunkSize: 64 * 1024,
     );
   }
 
-  bool get isDropConnected => dropClient.isActive;
+  bool get isDropConnected =>
+      (activeDropChannel == 'ws' && wifiDropClient.isActive) ||
+      (activeDropChannel == 'ble' && bleDropClient.isActive);
+
+  String get dropChannelLabel => activeDropChannel == 'ws'
+      ? 'Wi-Fi WS'
+      : (activeDropChannel == 'ble' ? 'BLE 5.0' : '');
 
   bool get isBleConnected => bleTx.connected;
   bool get isCurrentConnected =>
@@ -129,7 +153,12 @@ class SgController extends ChangeNotifier {
     themeMode = savedTheme == 'light' ? ThemeMode.light : ThemeMode.dark;
     draftText = _prefs?.getString('draftText') ?? '';
     sendContentMode = _prefs?.getString('sendContentMode') ?? 'text';
+    if (!['text', 'sgbox', 'base64'].contains(sendContentMode)) {
+      sendContentMode = 'text';
+    }
     chineseMode = _prefs?.getString('chineseMode') ?? 'unicode';
+    sgboxProtectMode = _prefs?.getString('sgboxProtectMode') ?? 'plain';
+    encPassword = _prefs?.getString('encPassword') ?? '';
     speedPresetKey = _prefs?.getString('speedPresetKey') ?? 'extreme';
     b64DecodeTarget = _prefs?.getString('b64DecodeTarget') ?? 'ps';
     b64TargetFile = _prefs?.getString('b64TargetFile') ?? 'sg_file.bin';
@@ -140,7 +169,7 @@ class SgController extends ChangeNotifier {
     lastBleName = _prefs?.getString('lastBleName') ?? '';
 
     typingConfig.applyPreset(SpeedPreset.byKey(speedPresetKey));
-    addLog('SG-DUCK 移动端控制台已就绪 (V11 兼容版)');
+    addLog('SG-DUCK 移动端控制台已就绪 (v1.2.0 / FW V12.5)');
     notifyListeners();
     unawaited(_restoreLastConnection());
   }
@@ -177,6 +206,8 @@ class SgController extends ChangeNotifier {
     await p.setString('draftText', draftText);
     await p.setString('sendContentMode', sendContentMode);
     await p.setString('chineseMode', chineseMode);
+    await p.setString('sgboxProtectMode', sgboxProtectMode);
+    await p.setString('encPassword', encPassword);
     await p.setString('speedPresetKey', speedPresetKey);
     await p.setString('b64DecodeTarget', b64DecodeTarget);
     await p.setString('b64TargetFile', b64TargetFile);
@@ -258,9 +289,12 @@ class SgController extends ChangeNotifier {
       queryStatus().catchError((_) => <String, dynamic>{});
       loadMacros().catchError((_) {});
     } else {
-      _stopDropPoll();
-      dropPeerOnline = false;
-      unawaited(dropClient.disconnect(sendStop: false));
+      if (activeDropChannel == 'ble') {
+        _stopDropPoll();
+        dropPeerOnline = false;
+        activeDropChannel = '';
+        unawaited(bleDropClient.disconnect(sendStop: false));
+      }
       if (mode == ControlMode.ble) {
         isDeviceBusy = false;
         _stopTimers();
@@ -381,6 +415,41 @@ class SgController extends ChangeNotifier {
     notifyListeners();
   }
 
+  void setSgboxProtectMode(String v) {
+    sgboxProtectMode = v == 'aes' ? 'aes' : 'plain';
+    _savePrefs();
+    if (b64SourceBytes != null) _rebuildBase64FromFile();
+    notifyListeners();
+  }
+
+  void setEncPassword(String v) {
+    encPassword = v;
+    _savePrefs();
+    notifyListeners();
+  }
+
+  Future<void> saveEncPassToDevice() async {
+    final res = await sendMessage({'type': 'settings', 'encPass': encPassword.trim()});
+    if (res['ok'] == false) {
+      throw StateError(res['msg']?.toString() ?? '保存失败');
+    }
+    status.encPass = encPassword.trim();
+    addLog(encPassword.trim().isEmpty ? '已清空板载加密密码' : '已将加密密码同步保存到 SG-DUCK NVS');
+    notifyListeners();
+  }
+
+  Future<String> pullEncPassFromDevice() async {
+    final res = await sendMessage({'type': 'status'});
+    final ep = (res['encPass'] ?? '').toString();
+    if (ep.isNotEmpty) {
+      encPassword = ep;
+      _savePrefs();
+      addLog('已从 SG-DUCK NVS 拉取加密密码');
+      notifyListeners();
+    }
+    return ep;
+  }
+
   void setSpeedPreset(String key) {
     speedPresetKey = key;
     typingConfig.applyPreset(SpeedPreset.byKey(key));
@@ -422,7 +491,9 @@ class SgController extends ChangeNotifier {
       setAlert('err', '文件过大', b64InfoText);
       return;
     }
-    sendContentMode = 'base64';
+    if (sendContentMode == 'text') {
+      sendContentMode = 'sgbox';
+    }
     b64SourceName = SgCodec.sanitizeTargetFilename(name);
     b64SourceBytes = bytes;
     b64TargetFile = b64SourceName!;
@@ -433,8 +504,11 @@ class SgController extends ChangeNotifier {
   void _rebuildBase64FromFile() {
     final raw = b64SourceBytes;
     if (raw == null) return;
-    final wantGz = b64AutoGzip && b64DecodeTarget != 'transfer_txt';
-    final res = SgCodec.maybeGzip(raw, wantGz);
+    final wantGz = b64AutoGzip &&
+        (sendContentMode == 'sgbox' || (b64DecodeTarget != 'transfer_txt' && b64DecodeTarget != 'raw'));
+    final res = sendContentMode == 'sgbox'
+        ? (bytes: raw, gzipped: false)
+        : SgCodec.maybeGzip(raw, wantGz);
     if (res.bytes.length > SgCodec.maxB64FinalBytes) {
       b64InfoText =
           '${res.gzipped ? "gzip 压缩后仍" : "文件"}超过 512 KB 上限 (${SgCodec.formatBytes(res.bytes.length)})';
@@ -444,13 +518,19 @@ class SgController extends ChangeNotifier {
     }
     b64IsGzipped = res.gzipped;
     final b64 = SgCodec.normalizeBase64(base64Encode(res.bytes));
-    draftText = b64;
+    if (sendContentMode == 'sgbox') {
+      draftText = '[已载入待发送文件: $b64SourceName (${SgCodec.formatBytes(raw.length)})，直接点击发送或预览]';
+    } else {
+      draftText = b64;
+    }
     final est = SgCodec.estimateTypingSeconds(b64.length, typingConfig);
-    final note = b64DecodeTarget == 'transfer_txt'
-        ? 'TXT 原始字节 + SHA-256'
-        : (res.gzipped
-            ? 'gzip → ${SgCodec.formatBytes(res.bytes.length)} (省 ${((1 - res.bytes.length / raw.length) * 100).round()}%)'
-            : '未压缩');
+    final note = sendContentMode == 'sgbox'
+        ? (sgboxProtectMode == 'aes' ? 'SGBOX + AES-256-GCM 加密' : 'SGBOX 明文封包')
+        : (b64DecodeTarget == 'transfer_txt'
+            ? 'TXT 原始字节 + SHA-256'
+            : (res.gzipped
+                ? 'gzip → ${SgCodec.formatBytes(res.bytes.length)} (省 ${((1 - res.bytes.length / raw.length) * 100).round()}%)'
+                : '未压缩'));
     b64InfoText =
         '已载入 $b64SourceName (${SgCodec.formatBytes(raw.length)} · $note) · 预计 ${SgCodec.formatDuration(est)}';
     _savePrefs();
@@ -458,6 +538,30 @@ class SgController extends ChangeNotifier {
   }
 
   String getProcessedPayload() {
+    if (draftText.contains(SgBoxCodec.beginMarker) && draftText.contains(SgBoxCodec.endMarker)) {
+      return draftText.endsWith('\n') ? draftText : '$draftText\n';
+    }
+    if (sendContentMode == 'sgbox') {
+      final isFile = b64SourceBytes != null;
+      if (!isFile && draftText.isEmpty) return '';
+      final bytes = isFile
+          ? b64SourceBytes!
+          : Uint8List.fromList(utf8.encode(draftText));
+      final fn = isFile
+          ? b64TargetFile
+          : ((b64TargetFile.trim().isNotEmpty && b64TargetFile.trim() != 'sg_file.bin')
+              ? b64TargetFile.trim()
+              : 'message.txt');
+      final packed = SgBoxCodec.pack(
+        bytes: bytes,
+        name: fn,
+        kind: isFile ? 'file' : 'text',
+        autoGzip: b64AutoGzip,
+        encrypt: sgboxProtectMode == 'aes',
+        password: encPassword.trim(),
+      );
+      return packed.text;
+    }
     if (sendContentMode == 'base64') {
       final pure = SgCodec.normalizeBase64(draftText);
       if (pure.isEmpty) return '';
@@ -518,7 +622,13 @@ class SgController extends ChangeNotifier {
   }
 
   Future<void> sendWorkbenchText() async {
-    final text = getProcessedPayload();
+    final String text;
+    try {
+      text = getProcessedPayload();
+    } catch (e) {
+      setAlert('err', '内容处理 / 加密失败', '$e');
+      return;
+    }
     if (text.isEmpty) {
       setAlert('err', '内容为空', '处理后没有可发送的字符');
       return;
@@ -1022,21 +1132,43 @@ class SgController extends ChangeNotifier {
     });
   }
 
-  Future<void> connectDropBridge() async {
+  Future<void> connectDropBridge({String? preferredChannel}) async {
     if (dropConnecting) return;
     dropConnecting = true;
     notifyListeners();
     try {
-      await dropClient.connect();
+      String targetCh = preferredChannel ?? '';
+      if (targetCh.isEmpty) {
+        if (mode == ControlMode.wifi && wifiTx.hasEndpoint) {
+          targetCh = 'ws';
+        } else if (bleTx.connected) {
+          targetCh = 'ble';
+        } else if (wifiTx.hasEndpoint) {
+          targetCh = 'ws';
+        } else {
+          throw StateError('请先连接 BLE 5.0 或在「连接」页填写开发板 Wi-Fi IP');
+        }
+      }
+
+      if (activeDropChannel.isNotEmpty && activeDropChannel != targetCh) {
+        await disconnectDropBridge();
+      }
+      activeDropChannel = targetCh;
+      final client = dropClient;
+      await client.connect();
       try {
-        final info = await dropClient.fetchInfo();
+        final info = await client.fetchInfo();
         _applyDropSnapshot(info);
         _startDropPoll();
       } catch (_) {
         _stopDropPoll();
-        await dropClient.disconnect(sendStop: true);
+        await client.disconnect(sendStop: true);
+        activeDropChannel = '';
         rethrow;
       }
+    } catch (_) {
+      if (!isDropConnected) activeDropChannel = '';
+      rethrow;
     } finally {
       dropConnecting = false;
       notifyListeners();
@@ -1045,7 +1177,16 @@ class SgController extends ChangeNotifier {
 
   Future<void> disconnectDropBridge() async {
     _stopDropPoll();
-    await dropClient.disconnect(sendStop: true);
+    final ch = activeDropChannel;
+    activeDropChannel = '';
+    if (ch == 'ws') {
+      await wifiDropClient.disconnect(sendStop: true);
+    } else if (ch == 'ble') {
+      await bleDropClient.disconnect(sendStop: true);
+    } else {
+      await bleDropClient.disconnect(sendStop: false);
+      await wifiDropClient.disconnect(sendStop: false);
+    }
     dropPeerOnline = false;
     notifyListeners();
   }
@@ -1240,6 +1381,11 @@ class SgController extends ChangeNotifier {
         _savePrefs();
         addLog('已自动同步开发板 Wi-Fi IP: $wifiIp');
       }
+      if (status.encPass.isNotEmpty && encPassword.isEmpty) {
+        encPassword = status.encPass;
+        _savePrefs();
+        addLog('已从 SG-DUCK 自动同步加密密码');
+      }
 
       if (isDeviceBusy && (status.typingState == 'typing' || status.typingState == 'macro')) {
         _countdownTimer?.cancel();
@@ -1311,7 +1457,8 @@ class SgController extends ChangeNotifier {
   void dispose() {
     _stopTimers();
     _stopDropPoll();
-    unawaited(dropClient.disconnect(sendStop: false));
+    unawaited(bleDropClient.disconnect(sendStop: false));
+    unawaited(wifiDropClient.disconnect(sendStop: false));
     _wifiPollTimer?.cancel();
     _padFlushTimer?.cancel();
     bleTx.disconnect(silent: true);

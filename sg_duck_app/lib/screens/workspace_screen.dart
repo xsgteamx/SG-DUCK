@@ -1,6 +1,8 @@
 import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import '../models/sg_box_codec.dart';
 import '../models/sg_models.dart';
 import '../services/sg_controller.dart';
 
@@ -15,12 +17,15 @@ class WorkspaceScreen extends StatefulWidget {
 class _WorkspaceScreenState extends State<WorkspaceScreen> {
   late final TextEditingController _textCtrl;
   late final TextEditingController _targetFileCtrl;
+  late final TextEditingController _encPassCtrl;
+  bool _showEncPass = false;
 
   @override
   void initState() {
     super.initState();
     _textCtrl = TextEditingController(text: widget.ctrl.draftText);
     _targetFileCtrl = TextEditingController(text: widget.ctrl.b64TargetFile);
+    _encPassCtrl = TextEditingController(text: widget.ctrl.encPassword);
     widget.ctrl.addListener(_syncExternalChanges);
   }
 
@@ -34,6 +39,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
     if (_targetFileCtrl.text != widget.ctrl.b64TargetFile) {
       _targetFileCtrl.text = widget.ctrl.b64TargetFile;
     }
+    if (_encPassCtrl.text != widget.ctrl.encPassword) {
+      _encPassCtrl.text = widget.ctrl.encPassword;
+    }
   }
 
   @override
@@ -41,6 +49,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
     widget.ctrl.removeListener(_syncExternalChanges);
     _textCtrl.dispose();
     _targetFileCtrl.dispose();
+    _encPassCtrl.dispose();
     super.dispose();
   }
 
@@ -55,11 +64,16 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
   }
 
   void _showPreviewDialog() {
-    final out = widget.ctrl.getProcessedPayload();
+    String out;
+    try {
+      out = widget.ctrl.getProcessedPayload();
+    } catch (e) {
+      out = '预览错误: $e';
+    }
     final preview = out.length > 4000
         ? '${out.substring(0, 4000)}\n... (共 ${out.length} 字符，已截断预览)'
         : (out.isEmpty ? '(空)' : out);
-    showDialog(
+    showDialog<void>(
       context: context,
       builder: (_) => AlertDialog(
         title: const Text('实际发送内容预览'),
@@ -72,6 +86,111 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
         actions: [
           TextButton(onPressed: () => Navigator.pop(context), child: const Text('关闭')),
         ],
+      ),
+    );
+  }
+
+  void _showDecryptDialog() {
+    final inCtrl = TextEditingController();
+    final pwCtrl = TextEditingController(text: widget.ctrl.encPassword);
+    String status = '';
+    String decodedText = '';
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlgState) => AlertDialog(
+          title: const Text('SGBOX 离线解密'),
+          content: SizedBox(
+            width: 420,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  TextField(
+                    controller: inCtrl,
+                    minLines: 4,
+                    maxLines: 6,
+                    style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+                    decoration: const InputDecoration(
+                      labelText: '粘贴 SGBOX 密文 / Base64',
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: pwCtrl,
+                    obscureText: true,
+                    decoration: const InputDecoration(
+                      labelText: '解密密码（明文包留空）',
+                    ),
+                  ),
+                  if (status.isNotEmpty) ...[
+                    const SizedBox(height: 8),
+                    Text(status, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+                  ],
+                  if (decodedText.isNotEmpty) ...[
+                    const SizedBox(height: 8),
+                    Container(
+                      padding: const EdgeInsets.all(8),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(8),
+                        color: Theme.of(ctx).colorScheme.surfaceContainerHighest,
+                      ),
+                      child: SelectableText(
+                        decodedText,
+                        style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            if (decodedText.isNotEmpty)
+              TextButton(
+                onPressed: () {
+                  Clipboard.setData(ClipboardData(text: decodedText));
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('已复制明文到剪贴板')),
+                  );
+                },
+                child: const Text('复制明文'),
+              ),
+            FilledButton(
+              onPressed: () {
+                try {
+                  final res = SgBoxCodec.unpack(inCtrl.text, password: pwCtrl.text.trim());
+                  setDlgState(() {
+                    status =
+                        '✓ ${res.name} (${SgCodec.formatBytes(res.size)})${res.encrypted ? " · AES-256-GCM" : ""}${res.shaOk ? " · SHA256 OK" : " · 校验失败"}';
+                    decodedText = res.textPreview ?? '[二进制文件 ${SgCodec.formatBytes(res.size)}]';
+                  });
+                } catch (e) {
+                  setDlgState(() {
+                    status = '解密失败: $e';
+                    decodedText = '';
+                  });
+                }
+              },
+              child: const Text('解密'),
+            ),
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('关闭')),
+          ],
+        ),
+      ),
+    ).then((_) {
+      inCtrl.dispose();
+      pwCtrl.dispose();
+    });
+  }
+
+  void _snack(String msg, {bool isErr = false}) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(msg),
+        backgroundColor: isErr ? const Color(0xFFDC2626) : null,
       ),
     );
   }
@@ -112,7 +231,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                         decoration: const InputDecoration(labelText: '发送模式'),
                         items: const [
                           DropdownMenuItem(value: 'text', child: Text('普通文本')),
-                          DropdownMenuItem(value: 'base64', child: Text('Base64 / 文件')),
+                          DropdownMenuItem(value: 'sgbox', child: Text('SGBOX (L25解密页)')),
+                          DropdownMenuItem(value: 'base64', child: Text('Base64 / 脚本')),
                         ],
                         onChanged: (v) {
                           if (v != null) c.setSendContentMode(v);
@@ -148,7 +268,102 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                       if (v != null) c.setChineseMode(v);
                     },
                   )
-                else ...[
+                else if (c.sendContentMode == 'sgbox') ...[
+                  Row(
+                    children: [
+                      Expanded(
+                        child: DropdownButtonFormField<String>(
+                          value: c.sgboxProtectMode,
+                          decoration: const InputDecoration(labelText: 'SGBOX 保护方式'),
+                          items: const [
+                            DropdownMenuItem(value: 'plain', child: Text('明文封包（免密码）')),
+                            DropdownMenuItem(value: 'aes', child: Text('AES-256-GCM 加密')),
+                          ],
+                          onChanged: (v) {
+                            if (v != null) c.setSgboxProtectMode(v);
+                          },
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      FilledButton.tonalIcon(
+                        onPressed: _pickFileForBase64,
+                        icon: const Icon(Icons.upload_file, size: 18),
+                        label: const Text('选文件'),
+                      ),
+                    ],
+                  ),
+                  if (c.sgboxProtectMode == 'aes') ...[
+                    const SizedBox(height: 10),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            controller: _encPassCtrl,
+                            obscureText: !_showEncPass,
+                            decoration: InputDecoration(
+                              labelText: 'AES-256-GCM 加密密码',
+                              suffixIcon: IconButton(
+                                icon: Icon(_showEncPass ? Icons.visibility_off : Icons.visibility, size: 18),
+                                onPressed: () => setState(() => _showEncPass = !_showEncPass),
+                              ),
+                            ),
+                            onChanged: c.setEncPassword,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      children: [
+                        OutlinedButton.icon(
+                          onPressed: c.canSendNow
+                              ? () => c.saveEncPassToDevice().then(
+                                    (_) => _snack('已将加密密码存入 SG-DUCK NVS'),
+                                    onError: (Object e) => _snack('同步失败: $e', isErr: true),
+                                  )
+                              : null,
+                          icon: const Icon(Icons.save_outlined, size: 16),
+                          label: const Text('存到板子'),
+                        ),
+                        OutlinedButton.icon(
+                          onPressed: c.canSendNow
+                              ? () => c.pullEncPassFromDevice().then(
+                                    (p) => _snack(p.isEmpty ? '板载未保存密码' : '已从板子读取密码'),
+                                    onError: (Object e) => _snack('读取失败: $e', isErr: true),
+                                  )
+                              : null,
+                          icon: const Icon(Icons.download_outlined, size: 16),
+                          label: const Text('从板子读取'),
+                        ),
+                      ],
+                    ),
+                  ],
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: _targetFileCtrl,
+                          decoration: const InputDecoration(labelText: '目标文件名（纯文本可留默认）'),
+                          onChanged: c.setB64TargetFile,
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      FilterChip(
+                        selected: c.b64AutoGzip,
+                        label: const Text('gzip 压缩'),
+                        onSelected: c.setB64AutoGzip,
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    c.b64InfoText,
+                    style: TextStyle(fontSize: 12, color: cs.onSurface.withValues(alpha: 0.68)),
+                  ),
+                ] else ...[
                   Row(
                     children: [
                       Expanded(
@@ -229,10 +444,20 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                       '${c.draftText.length} 字符${estSec > 0 ? " · 约 ${SgCodec.formatDuration(estSec)}" : ""}',
                       style: TextStyle(fontSize: 12, color: cs.onSurface.withValues(alpha: 0.68)),
                     ),
-                    TextButton.icon(
-                      onPressed: _showPreviewDialog,
-                      icon: const Icon(Icons.visibility_outlined, size: 16),
-                      label: const Text('预览输出'),
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        TextButton.icon(
+                          onPressed: _showDecryptDialog,
+                          icon: const Icon(Icons.lock_open_rounded, size: 16),
+                          label: const Text('解密'),
+                        ),
+                        TextButton.icon(
+                          onPressed: _showPreviewDialog,
+                          icon: const Icon(Icons.visibility_outlined, size: 16),
+                          label: const Text('预览'),
+                        ),
+                      ],
                     ),
                   ],
                 ),

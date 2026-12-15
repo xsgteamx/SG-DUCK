@@ -6,6 +6,8 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:sg_duck_app/models/sg_box_codec.dart';
+import 'package:sg_duck_app/models/sg_models.dart';
 import 'package:sg_duck_app/services/ble_transport.dart';
 import 'package:sg_duck_app/services/json_framer.dart';
 import 'package:sg_duck_app/services/sg_drop_ble_client.dart';
@@ -730,6 +732,116 @@ void main() {
       await expectLater(client.connect(), throwsA(isA<StateError>()));
       expect(client.isActive, isFalse);
       expect(peer.controlSent.map((e) => e['type']), ['bridge_start', 'bridge_stop']);
+    });
+
+    test('supports Wi-Fi WebSocket bridgeMode=ws with bridge_start mode=ws', () async {
+      final peer = _FakeBridgePeer();
+      final client = SgDropBleClient(
+        bleTx: peer,
+        onLog: (_) {},
+        bridgeMode: 'ws',
+        maxFramePayload: 768,
+        windowSize: 6,
+        retxMs: 260,
+        uploadChunkSize: 64 * 1024,
+      );
+      addTearDown(() => client.disconnect(sendStop: false));
+
+      peer.onHttpRequest = (sid, reqBytes, p) {
+        final body = Uint8List.fromList(utf8.encode(jsonEncode({'rev': 9, 'items': []})));
+        p.sendHttpBytes(sid, _buildHttpResponse(200, 'OK', body));
+      };
+
+      await client.connect();
+      expect(peer.controlSent.first['mode'], 'ws');
+      final info = await client.fetchInfo();
+      expect(info['rev'], 9);
+    });
+  });
+
+  group('SgBoxCodec & v12.5 presets', () {
+    test('AES-256-GCM matches WebCrypto golden ciphertext bit-for-bit', () {
+      const pass = 'SgDuck#2026!中文';
+      final salt = Uint8List.fromList(List<int>.generate(16, (i) => (i * 17 + 3) & 0xff));
+      final iv = Uint8List.fromList(List<int>.generate(12, (i) => (i * 31 + 7) & 0xff));
+      final aad = Uint8List.fromList(utf8.encode('SGB1-GOLDEN-AAD'));
+      final pt = Uint8List.fromList(utf8.encode('Hello L25! 中文跨端加密测试'));
+
+      final ct = SgBoxCodec.aes256GcmEncrypt(
+        password: pass,
+        salt: salt,
+        iv12: iv,
+        iterations: 2000,
+        plaintext: pt,
+        aad: aad,
+      );
+      expect(base64Encode(ct), 'GtmuiS1beLiF4dS5rDP49hm7NMgZlUyYTPHRrSWVkzQhdTAXfNtqaJDQqQBSP68cVd1o');
+
+      final dec = SgBoxCodec.aes256GcmDecrypt(
+        password: pass,
+        salt: salt,
+        iv12: iv,
+        iterations: 2000,
+        ctWithTag: ct,
+        aad: aad,
+      );
+      expect(dec, pt);
+
+      expect(
+        () => SgBoxCodec.aes256GcmDecrypt(
+          password: 'wrong',
+          salt: salt,
+          iv12: iv,
+          iterations: 2000,
+          ctWithTag: ct,
+          aad: aad,
+        ),
+        throwsStateError,
+      );
+    });
+
+    test('SGBOX pack/unpack round-trips encrypted text, plain binary, and rejects tampering', () {
+      final text = '你好 L25！跨平台 SGBOX 加密传输验证。' * 10;
+      final packed = SgBoxCodec.pack(
+        bytes: Uint8List.fromList(utf8.encode(text)),
+        name: 'note.txt',
+        kind: 'text',
+        autoGzip: true,
+        encrypt: true,
+        password: 'MyPass#123',
+        iterations: 2000,
+      );
+      expect(packed.encrypted, isTrue);
+      expect(packed.gzipped, isTrue);
+      expect(packed.text.contains('note.txt'), isFalse);
+
+      expect(() => SgBoxCodec.unpack(packed.text), throwsStateError);
+      final unpacked = SgBoxCodec.unpack(packed.text, password: 'MyPass#123');
+      expect(unpacked.name, 'note.txt');
+      expect(unpacked.shaOk, isTrue);
+      expect(unpacked.textPreview, text);
+
+      final bin = Uint8List.fromList(List<int>.generate(256, (i) => i));
+      final plainPack = SgBoxCodec.pack(
+        bytes: bin,
+        name: 'data.bin',
+        kind: 'file',
+        autoGzip: false,
+        encrypt: false,
+      );
+      final plainUnpack = SgBoxCodec.unpack(plainPack.text);
+      expect(plainUnpack.encrypted, isFalse);
+      expect(plainUnpack.shaOk, isTrue);
+      expect(plainUnpack.bytes, bin);
+    });
+
+    test('anti_jitter speed preset and keyHold serialize in TypingConfig', () {
+      final p = SpeedPreset.byKey('anti_jitter');
+      expect(p.charDelay, 25);
+      expect(p.keyHold, 6);
+      final cfg = TypingConfig()..applyPreset(p);
+      expect(cfg.toJson()['keyHold'], 6);
+      expect(cfg.toJson()['lineStartDelay'], 20);
     });
   });
 }

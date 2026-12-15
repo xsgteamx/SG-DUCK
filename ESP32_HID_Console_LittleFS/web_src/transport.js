@@ -526,7 +526,6 @@ class WifiTransport {
     return ip.startsWith("http") ? ip.replace(/\/$/, "") : ("http://" + ip);
   }
   getWsUrl() {
-    if (window.location.protocol === "https:") return "";
     const rawTok = (this.getToken() || "").trim();
     if (!rawTok) return "";
     const host = this.isLocal ? window.location.hostname : this.getEndpoint().replace(/^https?:\/\//i, "").split(/[/:]/)[0];
@@ -534,7 +533,6 @@ class WifiTransport {
     return "ws://" + host + ":81/ws?token=" + encodeURIComponent(rawTok);
   }
   getBridgeWsUrl(overrideToken) {
-    if (window.location.protocol === "https:") return "";
     const rawTok = (overrideToken || this.getToken() || "").trim();
     if (!rawTok) return "";
     const host = this.isLocal ? window.location.hostname : this.getEndpoint().replace(/^https?:\/\//i, "").split(/[/:]/)[0];

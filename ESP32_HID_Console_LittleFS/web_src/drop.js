@@ -420,9 +420,6 @@ class SgDropClient {
       };
     } else if (mode === "ws") {
       if (!this.wifiTx.connected) throw new Error("请先在 Wi-Fi 模式配置开发板 IP 或打开设备内置页");
-      if (window.location.protocol === "https:") {
-        throw new Error("公网 HTTPS 页面无法直连局域网 ws:// 端口 81；请点「打开设备内置页」或改用 BLE 5.0 / USB 模式。");
-      }
       this.maxFramePayload = 768;
       this.windowSize = 6;
       this.retxMs = 260;
@@ -437,7 +434,16 @@ class SgDropClient {
       this.linkMode = "ws";
       this.active = true;
       await new Promise((resolve, reject) => {
-        const ws = new WebSocket(wsUrl);
+        let ws;
+        try {
+          ws = new WebSocket(wsUrl);
+        } catch (err) {
+          const httpsTip = window.location.protocol === "https:"
+            ? "浏览器拦截了 HTTPS → ws:// 混合内容：请在地址栏左侧「网站设置 → 不安全内容」设为允许并刷新，或点「打开设备内置页」。"
+            : ("创建 WebSocket 失败：" + err.message);
+          reject(new Error(httpsTip));
+          return;
+        }
         ws.binaryType = "arraybuffer";
         let settled = false;
         const timer = setTimeout(() => {
@@ -447,7 +453,14 @@ class SgDropClient {
           if (!settled) { settled = true; clearTimeout(timer); this.ws = ws; resolve(); }
         };
         ws.onerror = () => {
-          if (!settled) { settled = true; clearTimeout(timer); reject(new Error("连接 WS /bridge 失败，请确认固件为 v12.5+ 且端口 81 可达")); }
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            const tip = window.location.protocol === "https:"
+              ? "连接 WS /bridge 被拦截或失败：若在公网 HTTPS 页使用，请将地址栏左侧「网站设置 → 不安全内容」设为允许并刷新，或直接点「打开设备内置页」。"
+              : "连接 WS /bridge 失败，请确认固件为 v12.5+ 且开发板端口 81 可达";
+            reject(new Error(tip));
+          }
         };
         ws.onmessage = (ev) => {
           if (ev.data instanceof ArrayBuffer) this._onRawBytes(new Uint8Array(ev.data));
