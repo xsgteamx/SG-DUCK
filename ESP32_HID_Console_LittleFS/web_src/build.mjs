@@ -9,10 +9,11 @@ const template = fs.readFileSync(path.join(__dirname, "template.html"), "utf8");
 const style = fs.readFileSync(path.join(__dirname, "style.css"), "utf8");
 const codec = fs.readFileSync(path.join(__dirname, "codec.js"), "utf8");
 const transport = fs.readFileSync(path.join(__dirname, "transport.js"), "utf8");
+const drop = fs.readFileSync(path.join(__dirname, "drop.js"), "utf8");
 const app = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
 const logo = "data:image/png;base64," + fs.readFileSync(path.join(__dirname, "logo.png")).toString("base64");
 
-const combinedJs = [codec, transport, app].join("\n\n");
+const combinedJs = [codec, transport, drop, app].join("\n\n");
 
 function buildTarget({ outPath, webVersion, targetMode }) {
   const html = template
@@ -29,12 +30,18 @@ function buildTarget({ outPath, webVersion, targetMode }) {
 
 buildTarget({
   outPath: path.join(rootDir, "index.html"),
-  webVersion: "2026-12-15-ext-v12.4",
+  webVersion: "2026-12-15-ext-v12.5",
+  targetMode: "external"
+});
+
+buildTarget({
+  outPath: path.join(rootDir, "..", "index.html"),
+  webVersion: "2026-12-15-ext-v12.5",
   targetMode: "external"
 });
 
 buildTarget({
   outPath: path.join(rootDir, "data", "index.html"),
-  webVersion: "2026-12-15-local-v12.4",
+  webVersion: "2026-12-15-local-v12.5",
   targetMode: "local"
 });

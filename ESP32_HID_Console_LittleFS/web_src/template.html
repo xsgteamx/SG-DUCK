@@ -8,6 +8,7 @@
   <style>__STYLE__</style>
 </head>
 <body>
+  <div class="sticky-chrome">
   <header class="topbar">
     <div class="topbar-inner">
       <div class="brand">
@@ -49,12 +50,15 @@
   <nav class="nav-bar">
     <div class="nav-inner">
       <button class="nav-tab active" data-page="workspace" onclick="showPage('workspace')">输入工作台</button>
+      <button class="nav-tab" data-page="drop" onclick="showPage('drop')">SG-Drop 互传 <span class="tab-dot hidden" id="dropTabDot"></span></button>
+      <button class="nav-tab" data-page="decrypt" onclick="showPage('decrypt')">解密</button>
       <button class="nav-tab" data-page="macros" onclick="showPage('macros')">宏 & 快捷键</button>
       <button class="nav-tab" data-page="live" onclick="showPage('live')">触控板 & 实时键盘</button>
       <button class="nav-tab" data-page="network" onclick="showPage('network')">连接 & Wi-Fi</button>
       <button class="nav-tab" data-page="system" onclick="showPage('system')">设备 & OTA</button>
     </div>
   </nav>
+  </div>
 
   <main class="container">
     <!-- ==================== 1. 输入工作台 ==================== -->
@@ -77,16 +81,33 @@
               <div class="field">
                 <label>发送模式</label>
                 <select id="sendContentMode">
-                  <option value="text" selected>普通文本</option>
-                  <option value="base64">Base64 / 文件传输</option>
+                  <option value="text" selected>普通文本（直接敲字）</option>
+                  <option value="sgbox">SGBOX（L25 解密页接收）</option>
+                  <option value="base64">Base64 / 脚本还原</option>
                 </select>
               </div>
-              <div class="field">
+              <div class="field" id="chineseModeField">
                 <label>中文处理</label>
                 <select id="chineseMode">
                   <option value="unicode" selected>中文转 \uXXXX (Unicode)</option>
                   <option value="keep">保留中文</option>
                   <option value="skip">跳过中文</option>
+                </select>
+              </div>
+              <div class="field hidden" id="sgboxModeField">
+                <label>SGBOX 保护方式</label>
+                <select id="sgboxProtectMode">
+                  <option value="plain" selected>明文封包（免密码 · 自动还原文件名/校验）</option>
+                  <option value="aes">AES-256-GCM 加密（需密码 · 全密文）</option>
+                </select>
+              </div>
+              <div class="field hidden" id="b64TargetField">
+                <label>目标机解码方式</label>
+                <select id="b64DecodeTarget">
+                  <option value="ps" selected>Windows PowerShell 一键还原</option>
+                  <option value="bash">Linux / macOS (bash) 一键还原</option>
+                  <option value="transfer_txt">TXT 单文本格式（Java 脚本）</option>
+                  <option value="raw">仅纯 Base64（不包命令）</option>
                 </select>
               </div>
               <div class="field">
@@ -104,32 +125,39 @@
             </div>
 
             <div class="b64-box hidden" id="base64FileBox">
-              <div class="grid-3">
+              <div class="grid-2">
                 <div class="field">
-                  <label>选择或拖拽文件（压缩后 ≤ 512 KB，原始 ≤ 2 MB）</label>
+                  <label>选择或拖拽文件（可选；留空则直接发送下方文本）</label>
                   <input id="b64FileInput" type="file" onchange="handleBase64FileSelect(this.files[0])">
-                </div>
-                <div class="field">
-                  <label>目标机解码方式</label>
-                  <select id="b64DecodeTarget">
-                    <option value="ps" selected>Windows PowerShell 一键还原</option>
-                    <option value="bash">Linux / macOS (bash) 一键还原</option>
-                    <option value="transfer_txt">TXT 单文本格式（Java 脚本）</option>
-                    <option value="raw">仅纯 Base64（不包命令）</option>
-                  </select>
                 </div>
                 <div class="field">
                   <label>目标文件名</label>
                   <input id="b64TargetFile" value="sg_file.bin" placeholder="例如 payload.txt">
                 </div>
               </div>
+
+              <div class="enc-bar-body hidden" id="encConfigRow" style="margin-top:10px;padding-top:10px;border-top:1px dashed var(--border)">
+                <div class="enc-pass-wrap">
+                  <input id="encPasswordInput" name="sgbox_enc_pass" type="password" placeholder="输入 AES-256-GCM 加密密码" autocomplete="new-password" data-lpignore="true" readonly onfocus="this.removeAttribute('readonly')">
+                  <button class="btn btn-ghost btn-xs" type="button" onclick="togglePassVis('encPasswordInput', this)">显示</button>
+                </div>
+                <label class="switch-row" style="font-size:12px">
+                  <input id="encRememberLocal" type="checkbox" checked>
+                  <span>存浏览器</span>
+                </label>
+                <button class="btn btn-secondary btn-xs" type="button" id="encSaveBoardBtn" onclick="saveEncPassToDevice()">存到 SG-DUCK</button>
+                <button class="btn btn-ghost btn-xs" type="button" id="encPullBoardBtn" onclick="pullEncPassFromDevice()">读板子</button>
+                <span class="badge" id="encEngineBadge">AES-256-GCM</span>
+                <span class="muted" id="encSyncHint"></span>
+              </div>
+
               <div class="row-between" style="margin-top:9px">
                 <label class="switch-row">
                   <input id="b64AutoGzip" type="checkbox" checked>
-                  <span>发送前自动 gzip 压缩（文本提速 3~5 倍；TXT / 纯 Base64 模式自动关闭）</span>
+                  <span>发送前自动 gzip 压缩（文本提速 3~5 倍；TXT / 纯 Base64 自动关闭）</span>
                 </label>
+                <span class="muted" id="b64FileInfo">可直接输入/粘贴文本，或把文件拖到下方编辑器</span>
               </div>
-              <div class="muted" id="b64FileInfo" style="margin-top:6px">提示：纯浏览器本地转换，不经服务器；也可直接把文件拖到下方文本框。</div>
             </div>
 
             <div class="editor-wrap" id="editorWrap">
@@ -230,6 +258,158 @@
           </div>
         </div>
         <div class="log-box workbench-log" id="log"></div>
+      </div>
+    </section>
+
+    <!-- ==================== 1.5 SG-Drop 双向互传 ==================== -->
+    <section class="page" id="page-drop">
+      <div class="card">
+        <div class="card-head">
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+            <h2>SG-Drop 网页直连互传（仿 LocalSend · 零脚本零冲突）</h2>
+            <span class="badge" id="dropConnBadge">未连接</span>
+            <span class="badge" id="dropPeerBadge">对端未知</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <select id="dropUsbBaud" style="padding:5px 8px;border:1px solid var(--border);border-radius:8px;background:var(--bg-subtle);color:var(--text);font-size:12px" title="仅 USB 串口互传时生效">
+              <option value="921600" selected>USB 921600 bps</option>
+              <option value="1500000">USB 1500000 bps</option>
+              <option value="460800">USB 460800 bps</option>
+              <option value="115200">USB 115200 bps</option>
+            </select>
+            <button class="btn btn-primary btn-sm" id="dropConnectBtn" onclick="dropConnect()">连接互传通道</button>
+            <button class="btn btn-danger btn-sm hidden" id="dropDisconnectBtn" onclick="dropDisconnect()">断开互传</button>
+          </div>
+        </div>
+        <div class="alert hidden" id="dropAlert" style="margin-bottom:10px">
+          <div class="alert-title" id="dropAlertTitle"></div>
+          <div id="dropAlertText"></div>
+        </div>
+        <div class="muted" id="dropModeDesc">
+          直接复用当前页面的 BLE 5.0（独立特征值 6e400004/05，与控板并发零冲突）、Wi-Fi WebSocket（端口 81 /bridge，并发零冲突）或 USB Web Serial（同句柄自动切波特率，免开 SG-Drop.cmd），直连目标机 <code>sg_drop.py</code>。
+        </div>
+      </div>
+
+      <div class="grid-2" style="align-items:start">
+        <div class="card">
+          <div class="card-head">
+            <h2>发送给目标机</h2>
+            <span class="badge" id="dropTargetName">--</span>
+          </div>
+          <div class="drop-zone" id="dropZone" onclick="document.getElementById('dropFileInput').click()">
+            <div style="font-size:28px;margin-bottom:4px">📁</div>
+            <div style="font-weight:700;font-size:14.5px">点击选择文件，或将文件拖到这里</div>
+            <div class="muted" style="margin-top:4px">支持多文件发送、Ctrl+V 直接粘贴截图 · 分片校验传输</div>
+            <input id="dropFileInput" type="file" multiple style="display:none" onchange="dropUploadFiles(this.files); this.value='';">
+          </div>
+
+          <div class="alert hidden" id="dropProgBox" style="margin-top:12px;margin-bottom:0">
+            <div class="row-between">
+              <strong id="dropProgName" style="font-size:13px;word-break:break-all">传输中...</strong>
+              <button class="btn btn-danger btn-xs" type="button" onclick="dropCancelTransfer()">取消</button>
+            </div>
+            <div class="progress-track"><div class="progress-fill" id="dropProgFill"></div></div>
+            <div class="row-between" style="margin-top:5px">
+              <span class="muted" id="dropProgPct">0%</span>
+              <span class="muted" id="dropProgSpeed">--</span>
+            </div>
+          </div>
+
+          <div class="field" style="margin-top:14px">
+            <label>发送文字 / 剪贴板（Ctrl + Enter 快捷发送）</label>
+            <textarea id="dropTextInput" style="min-height:92px" placeholder="输入或粘贴要发给目标机的文字、命令或链接..."></textarea>
+          </div>
+          <div class="row-between" style="margin-top:8px">
+            <span class="muted" id="dropInboxHint">目标机收件箱：未连接</span>
+            <button class="btn btn-primary btn-sm" id="dropSendTextBtn" onclick="dropSendText()" disabled>发送文字</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div style="display:flex;align-items:center;gap:8px">
+              <h2>双向传输记录</h2>
+              <span class="badge" id="dropCountBadge">0</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <label class="switch-row" style="font-size:12px" title="收到目标机发来的新文件时自动触发浏览器下载">
+                <input id="dropAutoSaveChk" type="checkbox">
+                <span>自动下载新文件</span>
+              </label>
+              <button class="btn btn-ghost btn-xs" id="dropRefreshBtn" onclick="dropManualRefresh()" disabled>刷新</button>
+              <button class="btn btn-ghost btn-xs" id="dropClearBtn" onclick="dropClearAll()" disabled>清空</button>
+            </div>
+          </div>
+          <div class="drop-list" id="dropItemList">
+            <div class="muted" style="text-align:center;padding:36px 12px">点击上方「连接互传通道」建立连接；拖入文件或发文字后两端实时同步。</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== 1.8 离线解密 / L25 接收页 ==================== -->
+    <section class="page" id="page-decrypt">
+      <div class="l25-exit-bar hidden" id="l25ExitBar">
+        <span>L25 纯净接收模式（离线可用 · 聚焦下方输入框即可直接承接 SG-DUCK 敲字）</span>
+        <button class="btn btn-secondary btn-xs" type="button" onclick="toggleL25FocusMode(false)">退出纯净模式</button>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <h2>离线解密 & L25 接收</h2>
+            <span class="badge ok" id="decEngineBadge">离线可用</span>
+            <span class="badge" id="decStateBadge">等待输入</span>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button class="btn btn-secondary btn-sm" type="button" id="l25FocusBtn" onclick="toggleL25FocusMode()">纯净接收模式 (L25)</button>
+            <button class="btn btn-ghost btn-sm" type="button" onclick="clearDecryptBox()">清空</button>
+          </div>
+        </div>
+
+        <div class="alert hidden" id="decAlert" style="margin-bottom:10px">
+          <div class="alert-title" id="decAlertTitle"></div>
+          <div id="decAlertText"></div>
+        </div>
+
+        <div class="field">
+          <textarea id="decInput" class="main-textarea" style="min-height:230px;border:1px solid var(--border);border-radius:12px" spellcheck="false" placeholder="点此聚焦承接 SG-DUCK 键盘输入（也可粘贴或拖入密文 .txt 文件）...&#10;支持：SGBOX（明文或 AES-256-GCM 加密）/ transfer_txt / 纯 Base64"></textarea>
+        </div>
+
+        <div class="enc-bar-body" style="margin-top:10px">
+          <div class="enc-pass-wrap">
+            <input id="decPasswordInput" name="sgbox_dec_pass" type="password" placeholder="解密密码（仅 AES 加密的 SGBOX 需要，明文包留空）" autocomplete="new-password" data-lpignore="true" readonly onfocus="this.removeAttribute('readonly')">
+            <button class="btn btn-ghost btn-xs" type="button" onclick="togglePassVis('decPasswordInput', this)">显示</button>
+          </div>
+          <button class="btn btn-primary btn-sm" type="button" onclick="runDecrypt(false)">立即解密 / 解码</button>
+          <button class="btn btn-secondary btn-sm" type="button" onclick="encryptFromDecryptBox()">反向加密</button>
+          <label class="switch-row" style="font-size:12px"><input id="decAutoDecode" type="checkbox" checked><span>自动解密</span></label>
+          <label class="switch-row" style="font-size:12px"><input id="decAutoDownload" type="checkbox"><span>文件自动保存</span></label>
+        </div>
+
+        <div class="row-between" style="margin-top:8px">
+          <span class="muted" id="decInputMeta">0 字符 · 拷贝单文件 <code>index.html</code> 到 L25 即可离线打开（支持 <code>index.html#decrypt</code> 直达本页）</span>
+          <button class="btn btn-ghost btn-xs" type="button" onclick="focusDecryptInput()">聚焦接收框</button>
+        </div>
+      </div>
+
+      <div class="card hidden" id="decResultCard">
+        <div class="card-head">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <h2>还原结果</h2>
+            <span class="badge ok" id="decResName">--</span>
+            <span class="badge" id="decResSize">--</span>
+            <span class="badge" id="decResFlags">--</span>
+            <span class="badge" id="decResSha">--</span>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button class="btn btn-primary btn-sm" type="button" onclick="downloadDecodedFile()">保存原文件</button>
+            <button class="btn btn-secondary btn-sm hidden" type="button" id="decCopyTextBtn" onclick="copyDecodedText()">复制明文</button>
+            <button class="btn btn-ghost btn-sm hidden" type="button" id="decSendToWorkBtn" onclick="sendDecodedToWorkspace()">送到输入工作台</button>
+          </div>
+        </div>
+        <pre class="preview-box hidden" id="decTextPreview" style="max-height:360px;margin-top:0"></pre>
+        <div class="muted hidden" id="decBinaryNote" style="padding:8px 2px">该内容为二进制文件，请点击右上角「保存原文件」下载到本地。</div>
       </div>
     </section>
 
@@ -775,6 +955,13 @@
           </div>
           <p class="card-sub">支持三模上传新版 <code>index.html</code> 或资源覆盖板载存储（Wi-Fi 走极速 HTTP；BLE / USB 自动走分片临时文件校验后原子替换）。</p>
           <div class="alert warn hidden" id="fsModeHint" style="margin-bottom:10px"></div>
+          <div class="alert hidden" id="fsAlert" style="margin-bottom:10px">
+            <div class="row-between">
+              <div class="alert-title" id="fsAlertTitle"></div>
+              <button class="btn btn-primary btn-xs hidden" id="fsReloadBtn" type="button" onclick="location.reload()">立即刷新应用新版网页</button>
+            </div>
+            <div id="fsAlertText"></div>
+          </div>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
             <input id="fsUploadInput" type="file" style="flex:1;min-width:180px">
             <button class="btn btn-primary btn-sm" id="fsUploadBtn" onclick="uploadFsFile()">上传到 LittleFS</button>

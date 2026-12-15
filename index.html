@@ -64,9 +64,13 @@
 html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); font-family: var(--font-sans); font-size: 14px; line-height: 1.5; }
 button, input, select, textarea { font-family: inherit; }
 
-/* ===== Sticky Topbar ===== */
-.topbar {
+/* ===== Sticky Topbar & Nav Tabs ===== */
+.sticky-chrome {
   position: sticky; top: 0; z-index: 40;
+  background: var(--bg-elev);
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.06);
+}
+.topbar {
   background: var(--bg-elev); border-bottom: 1px solid var(--border);
   backdrop-filter: blur(10px);
 }
@@ -238,6 +242,47 @@ button, input, select, textarea { font-family: inherit; }
   background: var(--primary-soft); margin-bottom: 12px;
 }
 .b64-box.hidden { display: none; }
+.enc-bar {
+  border: 1px solid var(--border); border-radius: 11px; padding: 9px 12px;
+  background: var(--bg-subtle); margin-bottom: 12px;
+}
+.enc-bar.active { border-color: var(--primary); background: var(--primary-soft); }
+.enc-bar-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.enc-bar-body { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 9px; }
+.enc-pass-wrap { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 200px; }
+.enc-pass-wrap input {
+  flex: 1; min-width: 0; padding: 6px 10px; border: 1px solid var(--border);
+  border-radius: 8px; background: var(--bg-elev); color: var(--text); font-size: 13px;
+}
+.tab-dot {
+  display: inline-block; width: 7px; height: 7px; border-radius: 50%;
+  background: var(--success); margin-left: 5px; vertical-align: middle;
+  box-shadow: 0 0 0 3px var(--success-soft);
+}
+.drop-zone {
+  border: 2px dashed var(--border); border-radius: 13px; padding: 24px 16px;
+  text-align: center; cursor: pointer; background: var(--bg-subtle); transition: .18s ease;
+}
+.drop-zone:hover, .drop-zone.drag-over { border-color: var(--primary); background: var(--primary-soft); }
+.drop-list { display: flex; flex-direction: column; gap: 9px; max-height: 540px; overflow-y: auto; }
+.drop-item {
+  border: 1px solid var(--border); border-radius: 12px; padding: 11px 13px;
+  background: var(--bg-subtle);
+}
+.drop-item.in { border-left: 4px solid var(--primary); }
+.drop-item.out { border-left: 4px solid var(--muted); }
+.drop-item-text {
+  white-space: pre-wrap; word-break: break-word; background: var(--bg-elev);
+  border: 1px solid var(--border); border-radius: 9px; padding: 8px 10px;
+  margin: 8px 0; font-size: 13px; max-height: 180px; overflow: auto;
+}
+.l25-exit-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  padding: 9px 14px; border-radius: 11px; margin-bottom: 12px;
+  background: var(--primary-soft); border: 1px solid var(--primary); font-size: 13px; font-weight: 600;
+}
+body.l25-focus .sticky-chrome, body.l25-focus .topbar, body.l25-focus .nav-bar, body.l25-focus footer { display: none !important; }
+body.l25-focus .container { max-width: 1080px; padding-top: 12px; }
 .preview-box {
   margin-top: 10px; border: 1px solid var(--border); border-radius: 10px;
   background: var(--code-bg); color: var(--code-text);
@@ -330,6 +375,7 @@ button, input, select, textarea { font-family: inherit; }
 </style>
 </head>
 <body>
+  <div class="sticky-chrome">
   <header class="topbar">
     <div class="topbar-inner">
       <div class="brand">
@@ -371,12 +417,15 @@ button, input, select, textarea { font-family: inherit; }
   <nav class="nav-bar">
     <div class="nav-inner">
       <button class="nav-tab active" data-page="workspace" onclick="showPage('workspace')">输入工作台</button>
+      <button class="nav-tab" data-page="drop" onclick="showPage('drop')">SG-Drop 互传 <span class="tab-dot hidden" id="dropTabDot"></span></button>
+      <button class="nav-tab" data-page="decrypt" onclick="showPage('decrypt')">解密</button>
       <button class="nav-tab" data-page="macros" onclick="showPage('macros')">宏 & 快捷键</button>
       <button class="nav-tab" data-page="live" onclick="showPage('live')">触控板 & 实时键盘</button>
       <button class="nav-tab" data-page="network" onclick="showPage('network')">连接 & Wi-Fi</button>
       <button class="nav-tab" data-page="system" onclick="showPage('system')">设备 & OTA</button>
     </div>
   </nav>
+  </div>
 
   <main class="container">
     <!-- ==================== 1. 输入工作台 ==================== -->
@@ -399,16 +448,33 @@ button, input, select, textarea { font-family: inherit; }
               <div class="field">
                 <label>发送模式</label>
                 <select id="sendContentMode">
-                  <option value="text" selected>普通文本</option>
-                  <option value="base64">Base64 / 文件传输</option>
+                  <option value="text" selected>普通文本（直接敲字）</option>
+                  <option value="sgbox">SGBOX（L25 解密页接收）</option>
+                  <option value="base64">Base64 / 脚本还原</option>
                 </select>
               </div>
-              <div class="field">
+              <div class="field" id="chineseModeField">
                 <label>中文处理</label>
                 <select id="chineseMode">
                   <option value="unicode" selected>中文转 \uXXXX (Unicode)</option>
                   <option value="keep">保留中文</option>
                   <option value="skip">跳过中文</option>
+                </select>
+              </div>
+              <div class="field hidden" id="sgboxModeField">
+                <label>SGBOX 保护方式</label>
+                <select id="sgboxProtectMode">
+                  <option value="plain" selected>明文封包（免密码 · 自动还原文件名/校验）</option>
+                  <option value="aes">AES-256-GCM 加密（需密码 · 全密文）</option>
+                </select>
+              </div>
+              <div class="field hidden" id="b64TargetField">
+                <label>目标机解码方式</label>
+                <select id="b64DecodeTarget">
+                  <option value="ps" selected>Windows PowerShell 一键还原</option>
+                  <option value="bash">Linux / macOS (bash) 一键还原</option>
+                  <option value="transfer_txt">TXT 单文本格式（Java 脚本）</option>
+                  <option value="raw">仅纯 Base64（不包命令）</option>
                 </select>
               </div>
               <div class="field">
@@ -426,32 +492,39 @@ button, input, select, textarea { font-family: inherit; }
             </div>
 
             <div class="b64-box hidden" id="base64FileBox">
-              <div class="grid-3">
+              <div class="grid-2">
                 <div class="field">
-                  <label>选择或拖拽文件（压缩后 ≤ 512 KB，原始 ≤ 2 MB）</label>
+                  <label>选择或拖拽文件（可选；留空则直接发送下方文本）</label>
                   <input id="b64FileInput" type="file" onchange="handleBase64FileSelect(this.files[0])">
-                </div>
-                <div class="field">
-                  <label>目标机解码方式</label>
-                  <select id="b64DecodeTarget">
-                    <option value="ps" selected>Windows PowerShell 一键还原</option>
-                    <option value="bash">Linux / macOS (bash) 一键还原</option>
-                    <option value="transfer_txt">TXT 单文本格式（Java 脚本）</option>
-                    <option value="raw">仅纯 Base64（不包命令）</option>
-                  </select>
                 </div>
                 <div class="field">
                   <label>目标文件名</label>
                   <input id="b64TargetFile" value="sg_file.bin" placeholder="例如 payload.txt">
                 </div>
               </div>
+
+              <div class="enc-bar-body hidden" id="encConfigRow" style="margin-top:10px;padding-top:10px;border-top:1px dashed var(--border)">
+                <div class="enc-pass-wrap">
+                  <input id="encPasswordInput" name="sgbox_enc_pass" type="password" placeholder="输入 AES-256-GCM 加密密码" autocomplete="new-password" data-lpignore="true" readonly onfocus="this.removeAttribute('readonly')">
+                  <button class="btn btn-ghost btn-xs" type="button" onclick="togglePassVis('encPasswordInput', this)">显示</button>
+                </div>
+                <label class="switch-row" style="font-size:12px">
+                  <input id="encRememberLocal" type="checkbox" checked>
+                  <span>存浏览器</span>
+                </label>
+                <button class="btn btn-secondary btn-xs" type="button" id="encSaveBoardBtn" onclick="saveEncPassToDevice()">存到 SG-DUCK</button>
+                <button class="btn btn-ghost btn-xs" type="button" id="encPullBoardBtn" onclick="pullEncPassFromDevice()">读板子</button>
+                <span class="badge" id="encEngineBadge">AES-256-GCM</span>
+                <span class="muted" id="encSyncHint"></span>
+              </div>
+
               <div class="row-between" style="margin-top:9px">
                 <label class="switch-row">
                   <input id="b64AutoGzip" type="checkbox" checked>
-                  <span>发送前自动 gzip 压缩（文本提速 3~5 倍；TXT / 纯 Base64 模式自动关闭）</span>
+                  <span>发送前自动 gzip 压缩（文本提速 3~5 倍；TXT / 纯 Base64 自动关闭）</span>
                 </label>
+                <span class="muted" id="b64FileInfo">可直接输入/粘贴文本，或把文件拖到下方编辑器</span>
               </div>
-              <div class="muted" id="b64FileInfo" style="margin-top:6px">提示：纯浏览器本地转换，不经服务器；也可直接把文件拖到下方文本框。</div>
             </div>
 
             <div class="editor-wrap" id="editorWrap">
@@ -552,6 +625,158 @@ button, input, select, textarea { font-family: inherit; }
           </div>
         </div>
         <div class="log-box workbench-log" id="log"></div>
+      </div>
+    </section>
+
+    <!-- ==================== 1.5 SG-Drop 双向互传 ==================== -->
+    <section class="page" id="page-drop">
+      <div class="card">
+        <div class="card-head">
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+            <h2>SG-Drop 网页直连互传（仿 LocalSend · 零脚本零冲突）</h2>
+            <span class="badge" id="dropConnBadge">未连接</span>
+            <span class="badge" id="dropPeerBadge">对端未知</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <select id="dropUsbBaud" style="padding:5px 8px;border:1px solid var(--border);border-radius:8px;background:var(--bg-subtle);color:var(--text);font-size:12px" title="仅 USB 串口互传时生效">
+              <option value="921600" selected>USB 921600 bps</option>
+              <option value="1500000">USB 1500000 bps</option>
+              <option value="460800">USB 460800 bps</option>
+              <option value="115200">USB 115200 bps</option>
+            </select>
+            <button class="btn btn-primary btn-sm" id="dropConnectBtn" onclick="dropConnect()">连接互传通道</button>
+            <button class="btn btn-danger btn-sm hidden" id="dropDisconnectBtn" onclick="dropDisconnect()">断开互传</button>
+          </div>
+        </div>
+        <div class="alert hidden" id="dropAlert" style="margin-bottom:10px">
+          <div class="alert-title" id="dropAlertTitle"></div>
+          <div id="dropAlertText"></div>
+        </div>
+        <div class="muted" id="dropModeDesc">
+          直接复用当前页面的 BLE 5.0（独立特征值 6e400004/05，与控板并发零冲突）、Wi-Fi WebSocket（端口 81 /bridge，并发零冲突）或 USB Web Serial（同句柄自动切波特率，免开 SG-Drop.cmd），直连目标机 <code>sg_drop.py</code>。
+        </div>
+      </div>
+
+      <div class="grid-2" style="align-items:start">
+        <div class="card">
+          <div class="card-head">
+            <h2>发送给目标机</h2>
+            <span class="badge" id="dropTargetName">--</span>
+          </div>
+          <div class="drop-zone" id="dropZone" onclick="document.getElementById('dropFileInput').click()">
+            <div style="font-size:28px;margin-bottom:4px">📁</div>
+            <div style="font-weight:700;font-size:14.5px">点击选择文件，或将文件拖到这里</div>
+            <div class="muted" style="margin-top:4px">支持多文件发送、Ctrl+V 直接粘贴截图 · 分片校验传输</div>
+            <input id="dropFileInput" type="file" multiple style="display:none" onchange="dropUploadFiles(this.files); this.value='';">
+          </div>
+
+          <div class="alert hidden" id="dropProgBox" style="margin-top:12px;margin-bottom:0">
+            <div class="row-between">
+              <strong id="dropProgName" style="font-size:13px;word-break:break-all">传输中...</strong>
+              <button class="btn btn-danger btn-xs" type="button" onclick="dropCancelTransfer()">取消</button>
+            </div>
+            <div class="progress-track"><div class="progress-fill" id="dropProgFill"></div></div>
+            <div class="row-between" style="margin-top:5px">
+              <span class="muted" id="dropProgPct">0%</span>
+              <span class="muted" id="dropProgSpeed">--</span>
+            </div>
+          </div>
+
+          <div class="field" style="margin-top:14px">
+            <label>发送文字 / 剪贴板（Ctrl + Enter 快捷发送）</label>
+            <textarea id="dropTextInput" style="min-height:92px" placeholder="输入或粘贴要发给目标机的文字、命令或链接..."></textarea>
+          </div>
+          <div class="row-between" style="margin-top:8px">
+            <span class="muted" id="dropInboxHint">目标机收件箱：未连接</span>
+            <button class="btn btn-primary btn-sm" id="dropSendTextBtn" onclick="dropSendText()" disabled>发送文字</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div style="display:flex;align-items:center;gap:8px">
+              <h2>双向传输记录</h2>
+              <span class="badge" id="dropCountBadge">0</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <label class="switch-row" style="font-size:12px" title="收到目标机发来的新文件时自动触发浏览器下载">
+                <input id="dropAutoSaveChk" type="checkbox">
+                <span>自动下载新文件</span>
+              </label>
+              <button class="btn btn-ghost btn-xs" id="dropRefreshBtn" onclick="dropManualRefresh()" disabled>刷新</button>
+              <button class="btn btn-ghost btn-xs" id="dropClearBtn" onclick="dropClearAll()" disabled>清空</button>
+            </div>
+          </div>
+          <div class="drop-list" id="dropItemList">
+            <div class="muted" style="text-align:center;padding:36px 12px">点击上方「连接互传通道」建立连接；拖入文件或发文字后两端实时同步。</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== 1.8 离线解密 / L25 接收页 ==================== -->
+    <section class="page" id="page-decrypt">
+      <div class="l25-exit-bar hidden" id="l25ExitBar">
+        <span>L25 纯净接收模式（离线可用 · 聚焦下方输入框即可直接承接 SG-DUCK 敲字）</span>
+        <button class="btn btn-secondary btn-xs" type="button" onclick="toggleL25FocusMode(false)">退出纯净模式</button>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <h2>离线解密 & L25 接收</h2>
+            <span class="badge ok" id="decEngineBadge">离线可用</span>
+            <span class="badge" id="decStateBadge">等待输入</span>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button class="btn btn-secondary btn-sm" type="button" id="l25FocusBtn" onclick="toggleL25FocusMode()">纯净接收模式 (L25)</button>
+            <button class="btn btn-ghost btn-sm" type="button" onclick="clearDecryptBox()">清空</button>
+          </div>
+        </div>
+
+        <div class="alert hidden" id="decAlert" style="margin-bottom:10px">
+          <div class="alert-title" id="decAlertTitle"></div>
+          <div id="decAlertText"></div>
+        </div>
+
+        <div class="field">
+          <textarea id="decInput" class="main-textarea" style="min-height:230px;border:1px solid var(--border);border-radius:12px" spellcheck="false" placeholder="点此聚焦承接 SG-DUCK 键盘输入（也可粘贴或拖入密文 .txt 文件）...&#10;支持：SGBOX（明文或 AES-256-GCM 加密）/ transfer_txt / 纯 Base64"></textarea>
+        </div>
+
+        <div class="enc-bar-body" style="margin-top:10px">
+          <div class="enc-pass-wrap">
+            <input id="decPasswordInput" name="sgbox_dec_pass" type="password" placeholder="解密密码（仅 AES 加密的 SGBOX 需要，明文包留空）" autocomplete="new-password" data-lpignore="true" readonly onfocus="this.removeAttribute('readonly')">
+            <button class="btn btn-ghost btn-xs" type="button" onclick="togglePassVis('decPasswordInput', this)">显示</button>
+          </div>
+          <button class="btn btn-primary btn-sm" type="button" onclick="runDecrypt(false)">立即解密 / 解码</button>
+          <button class="btn btn-secondary btn-sm" type="button" onclick="encryptFromDecryptBox()">反向加密</button>
+          <label class="switch-row" style="font-size:12px"><input id="decAutoDecode" type="checkbox" checked><span>自动解密</span></label>
+          <label class="switch-row" style="font-size:12px"><input id="decAutoDownload" type="checkbox"><span>文件自动保存</span></label>
+        </div>
+
+        <div class="row-between" style="margin-top:8px">
+          <span class="muted" id="decInputMeta">0 字符 · 拷贝单文件 <code>index.html</code> 到 L25 即可离线打开（支持 <code>index.html#decrypt</code> 直达本页）</span>
+          <button class="btn btn-ghost btn-xs" type="button" onclick="focusDecryptInput()">聚焦接收框</button>
+        </div>
+      </div>
+
+      <div class="card hidden" id="decResultCard">
+        <div class="card-head">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <h2>还原结果</h2>
+            <span class="badge ok" id="decResName">--</span>
+            <span class="badge" id="decResSize">--</span>
+            <span class="badge" id="decResFlags">--</span>
+            <span class="badge" id="decResSha">--</span>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button class="btn btn-primary btn-sm" type="button" onclick="downloadDecodedFile()">保存原文件</button>
+            <button class="btn btn-secondary btn-sm hidden" type="button" id="decCopyTextBtn" onclick="copyDecodedText()">复制明文</button>
+            <button class="btn btn-ghost btn-sm hidden" type="button" id="decSendToWorkBtn" onclick="sendDecodedToWorkspace()">送到输入工作台</button>
+          </div>
+        </div>
+        <pre class="preview-box hidden" id="decTextPreview" style="max-height:360px;margin-top:0"></pre>
+        <div class="muted hidden" id="decBinaryNote" style="padding:8px 2px">该内容为二进制文件，请点击右上角「保存原文件」下载到本地。</div>
       </div>
     </section>
 
@@ -1097,6 +1322,13 @@ button, input, select, textarea { font-family: inherit; }
           </div>
           <p class="card-sub">支持三模上传新版 <code>index.html</code> 或资源覆盖板载存储（Wi-Fi 走极速 HTTP；BLE / USB 自动走分片临时文件校验后原子替换）。</p>
           <div class="alert warn hidden" id="fsModeHint" style="margin-bottom:10px"></div>
+          <div class="alert hidden" id="fsAlert" style="margin-bottom:10px">
+            <div class="row-between">
+              <div class="alert-title" id="fsAlertTitle"></div>
+              <button class="btn btn-primary btn-xs hidden" id="fsReloadBtn" type="button" onclick="location.reload()">立即刷新应用新版网页</button>
+            </div>
+            <div id="fsAlertText"></div>
+          </div>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
             <input id="fsUploadInput" type="file" style="flex:1;min-width:180px">
             <button class="btn btn-primary btn-sm" id="fsUploadBtn" onclick="uploadFsFile()">上传到 LittleFS</button>
@@ -1118,12 +1350,16 @@ button, input, select, textarea { font-family: inherit; }
   </footer>
 
   <script>
-    const WEB_VERSION = "2026-12-15-ext-v12.4";
+    const WEB_VERSION = "2026-12-15-ext-v12.5";
     const TARGET_MODE = "external";
-    // ===================== Shared Codec & Presets =====================
+    // ===================== Shared Codec, Presets & SGBOX (AES-256-GCM) =====================
 const MAX_B64_PICK_BYTES = 2 * 1024 * 1024;
 const MAX_B64_FINAL_BYTES = 512 * 1024;
 const MAX_SEND_PAYLOAD_CHARS = 950000;
+
+const SGBOX_BEGIN = "-----BEGIN SGBOX-----";
+const SGBOX_END = "-----END SGBOX-----";
+const SGBOX_PBKDF2_ITERS = 20000;
 
 const SPEED_PRESETS = {
   anti_jitter: { label: "特殊防抖动模式", charDelay: 25, riskDelay: 45, lineDelay: 140, lineStartDelay: 20, chunkSize: 64,  chunkDelay: 120, keyHold: 6 },
@@ -1168,17 +1404,18 @@ function convertChineseToUnicode(text) {
   return out;
 }
 
-function sha256Hex(bytes) {
-  const K = [
-    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
-    0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
-    0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
-    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
-    0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
-    0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
-    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
-    0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
-  ];
+const _SHA256_K = new Uint32Array([
+  0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+  0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+  0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+  0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+  0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+  0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+  0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+  0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+]);
+
+function sha256Bytes(bytes) {
   const H = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
   const len = bytes.length, bitLen = len * 8, padLen = ((len + 9 + 63) & ~63);
   const buf = new Uint8Array(padLen);
@@ -1199,7 +1436,7 @@ function sha256Hex(bytes) {
     for (let i = 0; i < 64; i++) {
       const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
       const ch = (e & f) ^ ((~e) & g);
-      const t1 = (h + S1 + ch + K[i] + w[i]) >>> 0;
+      const t1 = (h + S1 + ch + _SHA256_K[i] + w[i]) >>> 0;
       const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
       const maj = (a & b) ^ (a & c) ^ (b & c);
       const t2 = (S0 + maj) >>> 0;
@@ -1208,7 +1445,17 @@ function sha256Hex(bytes) {
     H[0] = (H[0] + a) >>> 0; H[1] = (H[1] + b) >>> 0; H[2] = (H[2] + c) >>> 0; H[3] = (H[3] + d) >>> 0;
     H[4] = (H[4] + e) >>> 0; H[5] = (H[5] + f) >>> 0; H[6] = (H[6] + g) >>> 0; H[7] = (H[7] + h) >>> 0;
   }
-  return H.map((x) => x.toString(16).padStart(8, "0")).join("");
+  const out = new Uint8Array(32);
+  const odv = new DataView(out.buffer);
+  for (let i = 0; i < 8; i++) odv.setUint32(i * 4, H[i], false);
+  return out;
+}
+
+function sha256Hex(bytes) {
+  const out = sha256Bytes(bytes);
+  let hex = "";
+  for (let i = 0; i < out.length; i++) hex += out[i].toString(16).padStart(2, "0");
+  return hex;
 }
 
 function bytesToBase64(bytes) {
@@ -1230,6 +1477,13 @@ function base64ToBytes(pureB64) {
 async function gzipBytes(bytes) {
   if (typeof CompressionStream === "undefined") return null;
   const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream("gzip"));
+  const buf = await new Response(stream).arrayBuffer();
+  return new Uint8Array(buf);
+}
+
+async function gunzipBytes(bytes) {
+  if (typeof DecompressionStream === "undefined") return null;
+  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
   const buf = await new Response(stream).arrayBuffer();
   return new Uint8Array(buf);
 }
@@ -1262,12 +1516,513 @@ function estimateTypingSeconds(len, cfg) {
   return Math.ceil((Number(cfg.startDelay || 2000) + len * c + lines * ld + chunks * cd) / 1000);
 }
 
+// ===================== Pure-JS + WebCrypto PBKDF2-SHA256 & AES-256-GCM =====================
+function _randomBytes(n) {
+  const out = new Uint8Array(n);
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    crypto.getRandomValues(out);
+  } else {
+    for (let i = 0; i < n; i++) out[i] = Math.floor(Math.random() * 256);
+  }
+  return out;
+}
+
+function _hmacSha256(keyBytes, msgBytes) {
+  let k = keyBytes;
+  if (k.length > 64) k = sha256Bytes(k);
+  const ipad = new Uint8Array(64 + msgBytes.length);
+  const opad = new Uint8Array(64 + 32);
+  for (let i = 0; i < 64; i++) {
+    const kb = i < k.length ? k[i] : 0;
+    ipad[i] = kb ^ 0x36;
+    opad[i] = kb ^ 0x5c;
+  }
+  ipad.set(msgBytes, 64);
+  opad.set(sha256Bytes(ipad), 64);
+  return sha256Bytes(opad);
+}
+
+function _pbkdf2Sha256Pure(passwordBytes, salt, iterations, dkLen = 32) {
+  const blocks = Math.ceil(dkLen / 32);
+  const out = new Uint8Array(blocks * 32);
+  const sb = new Uint8Array(salt.length + 4);
+  sb.set(salt, 0);
+  const sdv = new DataView(sb.buffer);
+  for (let b = 1; b <= blocks; b++) {
+    sdv.setUint32(salt.length, b, false);
+    let u = _hmacSha256(passwordBytes, sb);
+    const t = new Uint8Array(u);
+    for (let i = 1; i < iterations; i++) {
+      u = _hmacSha256(passwordBytes, u);
+      for (let j = 0; j < 32; j++) t[j] ^= u[j];
+    }
+    out.set(t, (b - 1) * 32);
+  }
+  return out.subarray(0, dkLen);
+}
+
+const _AES_SBOX = new Uint8Array([
+  0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
+  0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
+  0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
+  0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
+  0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
+  0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
+  0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
+  0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
+  0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
+  0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
+  0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
+  0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
+  0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
+  0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
+  0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
+  0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16
+]);
+const _AES_RCON = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40];
+
+function _aes256ExpandKey(key) {
+  const rk = new Uint8Array(240);
+  rk.set(key.subarray(0, 32), 0);
+  let rconIdx = 0;
+  for (let i = 32; i < 240; i += 4) {
+    let t0 = rk[i - 4], t1 = rk[i - 3], t2 = rk[i - 2], t3 = rk[i - 1];
+    if ((i & 31) === 0) {
+      const tmp = t0;
+      t0 = _AES_SBOX[t1] ^ _AES_RCON[rconIdx++];
+      t1 = _AES_SBOX[t2];
+      t2 = _AES_SBOX[t3];
+      t3 = _AES_SBOX[tmp];
+    } else if ((i & 31) === 16) {
+      t0 = _AES_SBOX[t0]; t1 = _AES_SBOX[t1]; t2 = _AES_SBOX[t2]; t3 = _AES_SBOX[t3];
+    }
+    rk[i]     = rk[i - 32] ^ t0;
+    rk[i + 1] = rk[i - 31] ^ t1;
+    rk[i + 2] = rk[i - 30] ^ t2;
+    rk[i + 3] = rk[i - 29] ^ t3;
+  }
+  return rk;
+}
+
+function _xtime(a) { return ((a << 1) ^ ((a & 0x80) ? 0x1b : 0)) & 0xff; }
+
+function _aes256EncryptBlock(rk, inp) {
+  const s = new Uint8Array(16);
+  for (let i = 0; i < 16; i++) s[i] = inp[i] ^ rk[i];
+  for (let r = 1; r <= 14; r++) {
+    // SubBytes + ShiftRows
+    const b0  = _AES_SBOX[s[0]],  b1  = _AES_SBOX[s[5]],  b2  = _AES_SBOX[s[10]], b3  = _AES_SBOX[s[15]];
+    const b4  = _AES_SBOX[s[4]],  b5  = _AES_SBOX[s[9]],  b6  = _AES_SBOX[s[14]], b7  = _AES_SBOX[s[3]];
+    const b8  = _AES_SBOX[s[8]],  b9  = _AES_SBOX[s[13]], b10 = _AES_SBOX[s[2]],  b11 = _AES_SBOX[s[7]];
+    const b12 = _AES_SBOX[s[12]], b13 = _AES_SBOX[s[1]],  b14 = _AES_SBOX[s[6]],  b15 = _AES_SBOX[s[11]];
+    const off = r * 16;
+    if (r < 14) {
+      // MixColumns + AddRoundKey
+      const cols = [[b0, b1, b2, b3], [b4, b5, b6, b7], [b8, b9, b10, b11], [b12, b13, b14, b15]];
+      for (let c = 0; c < 4; c++) {
+        const [a0, a1, a2, a3] = cols[c];
+        const t = a0 ^ a1 ^ a2 ^ a3;
+        const ci = c * 4;
+        s[ci]     = (a0 ^ t ^ _xtime(a0 ^ a1)) ^ rk[off + ci];
+        s[ci + 1] = (a1 ^ t ^ _xtime(a1 ^ a2)) ^ rk[off + ci + 1];
+        s[ci + 2] = (a2 ^ t ^ _xtime(a2 ^ a3)) ^ rk[off + ci + 2];
+        s[ci + 3] = (a3 ^ t ^ _xtime(a3 ^ a0)) ^ rk[off + ci + 3];
+      }
+    } else {
+      const fin = [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15];
+      for (let i = 0; i < 16; i++) s[i] = fin[i] ^ rk[off + i];
+    }
+  }
+  return s;
+}
+
+function _gcmMul(X, Y) {
+  const Z = new Uint8Array(16);
+  const V = new Uint8Array(Y);
+  for (let i = 0; i < 128; i++) {
+    if ((X[i >> 3] & (0x80 >>> (i & 7))) !== 0) {
+      for (let j = 0; j < 16; j++) Z[j] ^= V[j];
+    }
+    const lsb = V[15] & 1;
+    for (let j = 15; j > 0; j--) V[j] = (V[j] >>> 1) | ((V[j - 1] & 1) << 7);
+    V[0] >>>= 1;
+    if (lsb) V[0] ^= 0xe1;
+  }
+  return Z;
+}
+
+function _ghash(H, aad, ct) {
+  let Y = new Uint8Array(16);
+  const feed = (buf) => {
+    for (let off = 0; off < buf.length; off += 16) {
+      const blk = new Uint8Array(16);
+      blk.set(buf.subarray(off, Math.min(off + 16, buf.length)), 0);
+      for (let j = 0; j < 16; j++) Y[j] ^= blk[j];
+      Y = _gcmMul(Y, H);
+    }
+  };
+  if (aad && aad.length) feed(aad);
+  if (ct && ct.length) feed(ct);
+  const lenBlk = new Uint8Array(16);
+  const dv = new DataView(lenBlk.buffer);
+  const aadBits = (aad ? aad.length : 0) * 8;
+  const ctBits = (ct ? ct.length : 0) * 8;
+  dv.setUint32(0, Math.floor(aadBits / 0x100000000), false);
+  dv.setUint32(4, aadBits >>> 0, false);
+  dv.setUint32(8, Math.floor(ctBits / 0x100000000), false);
+  dv.setUint32(12, ctBits >>> 0, false);
+  for (let j = 0; j < 16; j++) Y[j] ^= lenBlk[j];
+  return _gcmMul(Y, H);
+}
+
+function _aes256GcmCtr(rk, iv12, input) {
+  const out = new Uint8Array(input.length);
+  const ctr = new Uint8Array(16);
+  ctr.set(iv12, 0);
+  const dv = new DataView(ctr.buffer);
+  let counter = 2;
+  for (let off = 0; off < input.length; off += 16) {
+    dv.setUint32(12, counter >>> 0, false);
+    counter = (counter + 1) >>> 0;
+    const ks = _aes256EncryptBlock(rk, ctr);
+    const end = Math.min(16, input.length - off);
+    for (let j = 0; j < end; j++) out[off + j] = input[off + j] ^ ks[j];
+  }
+  return out;
+}
+
+function _aes256GcmEncryptPure(key32, iv12, plaintext, aad) {
+  const rk = _aes256ExpandKey(key32);
+  const H = _aes256EncryptBlock(rk, new Uint8Array(16));
+  const j0 = new Uint8Array(16);
+  j0.set(iv12, 0); j0[15] = 1;
+  const s0 = _aes256EncryptBlock(rk, j0);
+  const ct = _aes256GcmCtr(rk, iv12, plaintext);
+  const tag = _ghash(H, aad, ct);
+  for (let i = 0; i < 16; i++) tag[i] ^= s0[i];
+  const res = new Uint8Array(ct.length + 16);
+  res.set(ct, 0);
+  res.set(tag, ct.length);
+  return res;
+}
+
+function _aes256GcmDecryptPure(key32, iv12, ctWithTag, aad) {
+  if (ctWithTag.length < 16) throw new Error("密文长度不合法");
+  const ct = ctWithTag.subarray(0, ctWithTag.length - 16);
+  const recvTag = ctWithTag.subarray(ctWithTag.length - 16);
+  const rk = _aes256ExpandKey(key32);
+  const H = _aes256EncryptBlock(rk, new Uint8Array(16));
+  const j0 = new Uint8Array(16);
+  j0.set(iv12, 0); j0[15] = 1;
+  const s0 = _aes256EncryptBlock(rk, j0);
+  const calcTag = _ghash(H, aad, ct);
+  let diff = 0;
+  for (let i = 0; i < 16; i++) diff |= (calcTag[i] ^ s0[i]) ^ recvTag[i];
+  if (diff !== 0) {
+    const err = new Error("解密认证失败：密码错误或密文已损坏");
+    err.code = "AUTH_FAILED";
+    throw err;
+  }
+  return _aes256GcmCtr(rk, iv12, ct);
+}
+
+function _hasWebCryptoSubtle() {
+  return typeof crypto !== "undefined" && !!crypto.subtle && typeof crypto.subtle.importKey === "function";
+}
+
+function sgCryptoEngineName() {
+  return _hasWebCryptoSubtle() ? "WebCrypto AES-256-GCM" : "PureJS AES-256-GCM";
+}
+
+async function sgAesGcmEncrypt(password, salt, iv12, iterations, plaintext, aad, forcePure = false) {
+  const passBytes = new TextEncoder().encode(String(password || ""));
+  if (!forcePure && _hasWebCryptoSubtle()) {
+    try {
+      const baseKey = await crypto.subtle.importKey("raw", passBytes, "PBKDF2", false, ["deriveKey"]);
+      const aesKey = await crypto.subtle.deriveKey(
+        { name: "PBKDF2", salt, iterations, hash: "SHA-256" },
+        baseKey,
+        { name: "AES-GCM", length: 256 },
+        false,
+        ["encrypt"]
+      );
+      const buf = await crypto.subtle.encrypt(
+        { name: "AES-GCM", iv: iv12, additionalData: aad, tagLength: 128 },
+        aesKey,
+        plaintext
+      );
+      return new Uint8Array(buf);
+    } catch (_) {
+      // Fallback to PureJS below
+    }
+  }
+  const key32 = _pbkdf2Sha256Pure(passBytes, salt, iterations, 32);
+  return _aes256GcmEncryptPure(key32, iv12, plaintext, aad);
+}
+
+async function sgAesGcmDecrypt(password, salt, iv12, iterations, ctWithTag, aad, forcePure = false) {
+  const passBytes = new TextEncoder().encode(String(password || ""));
+  if (!forcePure && _hasWebCryptoSubtle()) {
+    try {
+      const baseKey = await crypto.subtle.importKey("raw", passBytes, "PBKDF2", false, ["deriveKey"]);
+      const aesKey = await crypto.subtle.deriveKey(
+        { name: "PBKDF2", salt, iterations, hash: "SHA-256" },
+        baseKey,
+        { name: "AES-GCM", length: 256 },
+        false,
+        ["decrypt"]
+      );
+      const buf = await crypto.subtle.decrypt(
+        { name: "AES-GCM", iv: iv12, additionalData: aad, tagLength: 128 },
+        aesKey,
+        ctWithTag
+      );
+      return new Uint8Array(buf);
+    } catch (e) {
+      if (e && (e.name === "OperationError" || e.name === "InvalidAccessError")) {
+        const err = new Error("解密认证失败：密码错误或密文已损坏");
+        err.code = "AUTH_FAILED";
+        throw err;
+      }
+      // Other environment error -> fallback to PureJS
+    }
+  }
+  const key32 = _pbkdf2Sha256Pure(passBytes, salt, iterations, 32);
+  return _aes256GcmDecryptPure(key32, iv12, ctWithTag, aad);
+}
+
+// ===================== SGBOX v1 Envelope (Pack & Unpack) =====================
+async function sgboxPack({ bytes, name, kind = "file", autoGzip = true, encrypt = false, password = "" }) {
+  const rawBytes = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || 0);
+  const safeName = sanitizeTargetFilename(name || (kind === "text" ? "message.txt" : "sg_file.bin"));
+  const sha256 = sha256Hex(rawBytes);
+
+  let payload = rawBytes;
+  let usedGzip = false;
+  if (autoGzip && rawBytes.length >= 48 && typeof CompressionStream !== "undefined") {
+    const gz = await gzipBytes(rawBytes);
+    if (gz && gz.length < rawBytes.length * 0.95) {
+      payload = gz;
+      usedGzip = true;
+    }
+  }
+
+  const metaBytes = new TextEncoder().encode(JSON.stringify({
+    name: safeName,
+    size: rawBytes.length,
+    sha256,
+    kind: kind === "text" ? "text" : "file"
+  }));
+  if (metaBytes.length > 65535) throw new Error("元数据过长");
+
+  const inner = new Uint8Array(2 + metaBytes.length + payload.length);
+  inner[0] = (metaBytes.length >> 8) & 0xff;
+  inner[1] = metaBytes.length & 0xff;
+  inner.set(metaBytes, 2);
+  inner.set(payload, 2 + metaBytes.length);
+
+  let flags = 0;
+  if (encrypt) flags |= 0x01;
+  if (usedGzip) flags |= 0x02;
+  if (kind === "text") flags |= 0x04;
+
+  let packet;
+  if (encrypt) {
+    if (!password || !String(password).length) throw new Error("已勾选加密，请先填写加密密码");
+    const salt = _randomBytes(16);
+    const iv = _randomBytes(12);
+    const header = new Uint8Array(37);
+    header[0] = 0x53; header[1] = 0x47; header[2] = 0x42; header[3] = 0x31; // "SGB1"
+    header[4] = flags;
+    new DataView(header.buffer).setUint32(5, SGBOX_PBKDF2_ITERS, false);
+    header.set(salt, 9);
+    header.set(iv, 25);
+    const ct = await sgAesGcmEncrypt(password, salt, iv, SGBOX_PBKDF2_ITERS, inner, header);
+    packet = new Uint8Array(header.length + ct.length);
+    packet.set(header, 0);
+    packet.set(ct, header.length);
+  } else {
+    packet = new Uint8Array(5 + inner.length);
+    packet[0] = 0x53; packet[1] = 0x47; packet[2] = 0x42; packet[3] = 0x31; // "SGB1"
+    packet[4] = flags;
+    packet.set(inner, 5);
+  }
+
+  const b64 = normalizeBase64(bytesToBase64(packet), 76);
+  const text = SGBOX_BEGIN + "\n" + b64 + "\n" + SGBOX_END + "\n";
+  return {
+    text,
+    b64,
+    packetBytes: packet.length,
+    rawSize: rawBytes.length,
+    gzipped: usedGzip,
+    encrypted: !!encrypt,
+    sha256,
+    name: safeName
+  };
+}
+
+function sgboxDetect(rawText) {
+  const s = String(rawText || "");
+  const beginIdx = s.indexOf(SGBOX_BEGIN);
+  if (beginIdx >= 0) {
+    const endIdx = s.indexOf(SGBOX_END, beginIdx + SGBOX_BEGIN.length);
+    if (endIdx < 0) {
+      return { type: "sgbox", complete: false };
+    }
+    const body = s.slice(beginIdx + SGBOX_BEGIN.length, endIdx).replace(/[^A-Za-z0-9+/=]/g, "");
+    let encrypted = false, gzipped = false, isText = false, validHeader = false;
+    try {
+      const probe = base64ToBytes(body.slice(0, 12));
+      if (probe.length >= 5 && probe[0] === 0x53 && probe[1] === 0x47 && probe[2] === 0x42 && probe[3] === 0x31) {
+        validHeader = true;
+        encrypted = !!(probe[4] & 0x01);
+        gzipped = !!(probe[4] & 0x02);
+        isText = !!(probe[4] & 0x04);
+      }
+    } catch (_) {}
+    return { type: "sgbox", complete: true, validHeader, encrypted, gzipped, isText, b64: body };
+  }
+
+  const sepIdx = s.indexOf("--------------------------------");
+  if (sepIdx >= 0 && /FILE_NAME\s*=/.test(s.slice(0, sepIdx))) {
+    const head = s.slice(0, sepIdx);
+    const mName = head.match(/FILE_NAME\s*=\s*(.+)/);
+    const mSize = head.match(/FILE_SIZE\s*=\s*(\d+)/);
+    const mSha = head.match(/SHA256\s*=\s*([0-9a-fA-F]{64})/);
+    const afterSep = s.indexOf("\n", sepIdx);
+    const body = (afterSep >= 0 ? s.slice(afterSep + 1) : s.slice(sepIdx + 32)).replace(/[^A-Za-z0-9+/=]/g, "");
+    return {
+      type: "transfer_txt",
+      complete: body.length > 0,
+      name: mName ? sanitizeTargetFilename(mName[1].trim()) : "sg_file.bin",
+      size: mSize ? Number(mSize[1]) : 0,
+      sha256: mSha ? mSha[1].toLowerCase() : "",
+      b64: body
+    };
+  }
+
+  const cleaned = s.replace(/[^A-Za-z0-9+/=]/g, "");
+  return { type: "raw_b64", complete: cleaned.length >= 4, b64: cleaned };
+}
+
+function _looksLikeUtf8Text(bytes) {
+  if (!bytes || !bytes.length) return true;
+  let bad = 0;
+  const sample = Math.min(bytes.length, 4096);
+  for (let i = 0; i < sample; i++) {
+    const b = bytes[i];
+    if (b === 0) return false;
+    if (b < 0x09 || (b > 0x0d && b < 0x20 && b !== 0x1b)) bad++;
+  }
+  return bad / sample < 0.02;
+}
+
+async function sgboxUnpack(rawText, password = "") {
+  const det = sgboxDetect(rawText);
+  if (!det.complete) throw new Error("内容尚未接收完整（未检测到结束标记 " + SGBOX_END + "）");
+
+  if (det.type === "sgbox") {
+    const packet = base64ToBytes(det.b64);
+    if (packet.length < 7 || packet[0] !== 0x53 || packet[1] !== 0x47 || packet[2] !== 0x42 || packet[3] !== 0x31) {
+      throw new Error("无效的 SGBOX 数据头（可能存在漏字或字符错位）");
+    }
+    const flags = packet[4];
+    const encrypted = !!(flags & 0x01);
+    const gzipped = !!(flags & 0x02);
+    const isTextFlag = !!(flags & 0x04);
+
+    let inner;
+    if (encrypted) {
+      if (!password || !String(password).length) {
+        const err = new Error("该内容已使用 AES-256-GCM 加密，请输入解密密码");
+        err.code = "NEED_PASSWORD";
+        throw err;
+      }
+      if (packet.length < 37 + 16) throw new Error("加密数据包长度不完整");
+      const header = packet.subarray(0, 37);
+      const iters = new DataView(packet.buffer, packet.byteOffset + 5, 4).getUint32(0, false);
+      if (iters < 1000 || iters > 1000000) throw new Error("异常的密钥派生迭代参数：" + iters);
+      const salt = packet.subarray(9, 25);
+      const iv = packet.subarray(25, 37);
+      const ct = packet.subarray(37);
+      inner = await sgAesGcmDecrypt(password, salt, iv, iters, ct, header);
+    } else {
+      inner = packet.subarray(5);
+    }
+
+    if (inner.length < 2) throw new Error("SGBOX 内部帧损坏");
+    const metaLen = (inner[0] << 8) | inner[1];
+    if (inner.length < 2 + metaLen) throw new Error("SGBOX 元数据长度越界");
+    const meta = JSON.parse(new TextDecoder().decode(inner.subarray(2, 2 + metaLen)));
+    let payload = inner.subarray(2 + metaLen);
+    let gunzipped = false;
+    if (gzipped) {
+      const dec = await gunzipBytes(payload);
+      if (!dec) throw new Error("当前浏览器不支持 DecompressionStream(gzip)，无法自动解压");
+      payload = dec;
+      gunzipped = true;
+    }
+
+    const calcSha = sha256Hex(payload);
+    const expectSha = String(meta.sha256 || "").toLowerCase();
+    const shaOk = !expectSha || calcSha === expectSha;
+    const kind = meta.kind === "text" || isTextFlag ? "text" : "file";
+    const textPreview = (kind === "text" || _looksLikeUtf8Text(payload))
+      ? new TextDecoder("utf-8", { fatal: false }).decode(payload)
+      : null;
+
+    return {
+      format: "sgbox",
+      name: sanitizeTargetFilename(meta.name || (kind === "text" ? "message.txt" : "sg_file.bin")),
+      kind,
+      bytes: payload,
+      size: payload.length,
+      expectedSize: Number(meta.size || payload.length),
+      sha256: calcSha,
+      expectedSha256: expectSha,
+      shaOk,
+      encrypted,
+      gzipped: gunzipped,
+      textPreview
+    };
+  }
+
+  // Legacy transfer_txt or plain Base64
+  let payload = base64ToBytes(det.b64);
+  let gunzipped = false;
+  if (payload.length >= 18 && payload[0] === 0x1f && payload[1] === 0x8b && payload[2] === 0x08) {
+    const dec = await gunzipBytes(payload);
+    if (dec) { payload = dec; gunzipped = true; }
+  }
+  const calcSha = sha256Hex(payload);
+  const expectSha = det.type === "transfer_txt" ? (det.sha256 || "") : "";
+  const shaOk = !expectSha || calcSha === expectSha;
+  const isText = _looksLikeUtf8Text(payload);
+  return {
+    format: det.type,
+    name: det.type === "transfer_txt" ? det.name : (isText ? "decoded.txt" : "decoded.bin"),
+    kind: isText ? "text" : "file",
+    bytes: payload,
+    size: payload.length,
+    expectedSize: det.type === "transfer_txt" && det.size ? det.size : payload.length,
+    sha256: calcSha,
+    expectedSha256: expectSha,
+    shaOk,
+    encrypted: false,
+    gzipped: gunzipped,
+    textPreview: isText ? new TextDecoder("utf-8", { fatal: false }).decode(payload) : null
+  };
+}
+
 
 // ===================== Unified Tri-Mode Transport (USB / BLE 5.0 / Wi-Fi) =====================
 const PREFERRED_USB_VIDS = [0x1A86, 0x303A, 0x10C4, 0x0403];
 const BLE_SERVICE_UUID = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
 const BLE_CHAR_RX_UUID = "6e400002-b5a3-f393-e0a9-e50e24dcca9e";
 const BLE_CHAR_TX_UUID = "6e400003-b5a3-f393-e0a9-e50e24dcca9e";
+const BLE_BRIDGE_RX_UUID = "6e400004-b5a3-f393-e0a9-e50e24dcca9e";
+const BLE_BRIDGE_TX_UUID = "6e400005-b5a3-f393-e0a9-e50e24dcca9e";
 
 class JsonStreamFramer {
   constructor(onJson, onLog) {
@@ -1365,6 +2120,10 @@ class UsbTransport {
     this.writer = null;
     this.reader = null;
     this.reading = false;
+    this.rawBridgeMode = false;
+    this.onRawBridgeBytes = null;
+    this.onBridgeDisconnected = null;
+    this._rawWriteChain = Promise.resolve();
     this.onMessage = onMessage;
     this.onState = onState;
     this.onLog = onLog;
@@ -1375,10 +2134,12 @@ class UsbTransport {
     }, onLog);
     this._onDisconnect = () => {
       this.onLog("检测到 USB 串口物理断开");
+      if (this.rawBridgeMode && this.onBridgeDisconnected) this.onBridgeDisconnected();
       this.disconnect(true);
     };
   }
   get connected() { return !!this.writer; }
+  get bridgeActive() { return this.rawBridgeMode && !!this.writer; }
   async openPort(selected, label) {
     if (this.port) await this.disconnect(true);
     this.port = selected;
@@ -1436,6 +2197,9 @@ class UsbTransport {
   }
   async disconnect(silent) {
     this.reading = false;
+    this.rawBridgeMode = false;
+    this.onRawBridgeBytes = null;
+    this._rawWriteChain = Promise.resolve();
     this.queue.clear("USB 串口已断开");
     if (this.port) { try { this.port.removeEventListener("disconnect", this._onDisconnect); } catch (_) {} }
     if (this.reader) { try { await this.reader.cancel(); } catch (_) {} this.reader = null; }
@@ -1448,6 +2212,78 @@ class UsbTransport {
     this.framer.reset();
     this.onState(false, "usb");
     if (!silent) this.onLog("USB 串口已断开");
+  }
+  async enterRawBridge(baud, onBytes) {
+    if (!this.port || !this.writer) throw new Error("请先连接 USB 串口");
+    const savedPort = this.port;
+    this.reading = false;
+    this.queue.clear("已切换至 USB SG-Drop 透传");
+    if (this.reader) { try { await this.reader.cancel(); } catch (_) {} this.reader = null; }
+    if (this.writer) { try { this.writer.releaseLock(); } catch (_) {} this.writer = null; }
+    try { await savedPort.close(); } catch (_) {}
+    await new Promise((r) => setTimeout(r, 80));
+    await savedPort.open({ baudRate: Number(baud) || 921600 });
+    try { await savedPort.setSignals({ dataTerminalReady: false, requestToSend: false }); } catch (_) {}
+    this.port = savedPort;
+    this.rawBridgeMode = true;
+    this.onRawBridgeBytes = onBytes;
+    this._rawWriteChain = Promise.resolve();
+    this.writer = savedPort.writable.getWriter();
+    this.reading = true;
+    this._rawReadLoop();
+    this.onLog("USB 串口已无缝切换至 " + (Number(baud) || 921600) + " bps 透传模式");
+  }
+  async _rawReadLoop() {
+    try {
+      this.reader = this.port.readable.getReader();
+      while (this.reading && this.rawBridgeMode) {
+        const { value, done } = await this.reader.read();
+        if (done) break;
+        if (value && value.length && this.onRawBridgeBytes) {
+          this.onRawBridgeBytes(new Uint8Array(value));
+        }
+      }
+    } catch (e) {
+      if (this.reading && this.rawBridgeMode) this.onLog("USB 透传读取异常：" + e.message);
+    } finally {
+      try { if (this.reader) this.reader.releaseLock(); } catch (_) {}
+      this.reader = null;
+    }
+  }
+  writeRawBridge(bytes) {
+    if (!this.rawBridgeMode || !this.writer) return Promise.reject(new Error("USB 透传未就绪"));
+    const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    const op = this._rawWriteChain.then(() => {
+      if (!this.rawBridgeMode || !this.writer) return;
+      return this.writer.write(data);
+    });
+    this._rawWriteChain = op.catch(() => {});
+    return op;
+  }
+  async exitRawBridge(sendExitMagic = true) {
+    if (!this.rawBridgeMode) return;
+    const savedPort = this.port;
+    this.onRawBridgeBytes = null;
+    if (sendExitMagic && this.writer) {
+      try {
+        // 等待固件静默窗口 (BRIDGE_EXIT_QUIET_MS = 600ms) 后发送退出魔术字
+        await new Promise((r) => setTimeout(r, 650));
+        await this.writer.write(new TextEncoder().encode("SG_EXIT_BRIDGE_NOW!\n"));
+        await new Promise((r) => setTimeout(r, 150));
+      } catch (_) {}
+    }
+    this.reading = false;
+    this.rawBridgeMode = false;
+    this._rawWriteChain = Promise.resolve();
+    if (this.reader) { try { await this.reader.cancel(); } catch (_) {} this.reader = null; }
+    if (this.writer) { try { this.writer.releaseLock(); } catch (_) {} this.writer = null; }
+    if (savedPort) {
+      try { savedPort.removeEventListener("disconnect", this._onDisconnect); } catch (_) {}
+      try { await savedPort.close(); } catch (_) {}
+      this.port = null;
+      await new Promise((r) => setTimeout(r, 100));
+      await this.openPort(savedPort, "已退出透传并恢复 USB 115200 控制台");
+    }
   }
   async _readLoop() {
     const dec = new TextDecoder();
@@ -1466,6 +2302,7 @@ class UsbTransport {
     }
   }
   async send(obj) {
+    if (this.rawBridgeMode) throw new Error("USB 串口当前正用于 SG-Drop 透传，请先点击「断开互传」恢复控制台");
     if (!this.writer) throw new Error("请先连接 USB 串口");
     const pkt = buildFramedPacket(obj);
     const wait = obj.silent ? Promise.resolve({ ok: true }) : this.queue.wait(estimateFrameTimeout(obj, pkt.length, false), obj.type);
@@ -1488,7 +2325,13 @@ class BleTransport {
     this.server = null;
     this.rxChar = null;
     this.txChar = null;
+    this.bridgeRxChar = null;
+    this.bridgeTxChar = null;
     this.writeChain = Promise.resolve();
+    this.bridgeWriteChain = Promise.resolve();
+    this.bridgeWriting = false;
+    this._onBridgeBytes = null;
+    this.onBridgeDisconnected = null;
     this.onMessage = onMessage;
     this.onState = onState;
     this.onLog = onLog;
@@ -1503,9 +2346,15 @@ class BleTransport {
       this.onLog("BLE 蓝牙连接已断开");
       this.rxChar = null;
       this.txChar = null;
+      this.bridgeRxChar = null;
+      this.bridgeTxChar = null;
       this.server = null;
       this.writeChain = Promise.resolve();
+      this.bridgeWriteChain = Promise.resolve();
+      this.bridgeWriting = false;
+      this._onBridgeBytes = null;
       this.queue.clear("BLE 已断开");
+      if (this.onBridgeDisconnected) this.onBridgeDisconnected();
       this.onState(false, "ble");
     };
     this._onNotify = (ev) => {
@@ -1513,8 +2362,15 @@ class BleTransport {
       const chunk = this.decoder.decode(dv.buffer.slice(dv.byteOffset, dv.byteOffset + dv.byteLength), { stream: true });
       this.framer.push(chunk);
     };
+    this._onBridgeNotify = (ev) => {
+      if (!this._onBridgeBytes) return;
+      const dv = ev.target.value;
+      const bytes = new Uint8Array(dv.buffer.slice(dv.byteOffset, dv.byteOffset + dv.byteLength));
+      this._onBridgeBytes(bytes);
+    };
   }
   get connected() { return !!(this.server && this.server.connected && this.rxChar); }
+  get hasBridgeChars() { return !!(this.bridgeRxChar && this.bridgeTxChar); }
   async connect() {
     if (!navigator.bluetooth) {
       alert("当前浏览器不支持 Web Bluetooth。\n桌面端与安卓请使用 Chrome/Edge（HTTPS 或 localhost），iOS Safari 暂不支持。");
@@ -1535,6 +2391,13 @@ class BleTransport {
       const svc = await this.server.getPrimaryService(BLE_SERVICE_UUID);
       this.rxChar = await svc.getCharacteristic(BLE_CHAR_RX_UUID);
       this.txChar = await svc.getCharacteristic(BLE_CHAR_TX_UUID);
+      try {
+        this.bridgeRxChar = await svc.getCharacteristic(BLE_BRIDGE_RX_UUID);
+        this.bridgeTxChar = await svc.getCharacteristic(BLE_BRIDGE_TX_UUID);
+      } catch (_) {
+        this.bridgeRxChar = null;
+        this.bridgeTxChar = null;
+      }
       this.framer.reset();
       await this.txChar.startNotifications();
       this.txChar.addEventListener("characteristicvaluechanged", this._onNotify);
@@ -1547,8 +2410,61 @@ class BleTransport {
       return false;
     }
   }
+  async subscribeBridge(onBytes) {
+    if (!this.connected || !this.bridgeTxChar || !this.bridgeRxChar) {
+      throw new Error("当前 BLE 固件未开放 6e400004/05 透传特征值，请升级至 V12+ 固件");
+    }
+    this._onBridgeBytes = onBytes;
+    try { this.bridgeTxChar.removeEventListener("characteristicvaluechanged", this._onBridgeNotify); } catch (_) {}
+    await this.bridgeTxChar.startNotifications();
+    this.bridgeTxChar.addEventListener("characteristicvaluechanged", this._onBridgeNotify);
+  }
+  async unsubscribeBridge() {
+    this._onBridgeBytes = null;
+    if (this.bridgeTxChar) {
+      try { this.bridgeTxChar.removeEventListener("characteristicvaluechanged", this._onBridgeNotify); } catch (_) {}
+      try { await this.bridgeTxChar.stopNotifications(); } catch (_) {}
+    }
+  }
+  writeBridgeRaw(bytes) {
+    if (!this.connected || !this.bridgeRxChar) return Promise.reject(new Error("BLE 透传未就绪"));
+    const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    const op = this.bridgeWriteChain.then(async () => {
+      if (!this.connected || !this.bridgeRxChar) return;
+      this.bridgeWriting = true;
+      try {
+        const chunkSize = 180;
+        const canNoResp = typeof this.bridgeRxChar.writeValueWithoutResponse === "function" &&
+          (!this.bridgeRxChar.properties || this.bridgeRxChar.properties.writeWithoutResponse);
+        const canResp = typeof this.bridgeRxChar.writeValueWithResponse === "function";
+        for (let off = 0; off < data.length; off += chunkSize) {
+          const slice = data.subarray(off, Math.min(off + chunkSize, data.length));
+          let written = false;
+          for (let attempt = 0; attempt < 3 && !written; attempt++) {
+            try {
+              if (canNoResp) await this.bridgeRxChar.writeValueWithoutResponse(slice);
+              else if (canResp) await this.bridgeRxChar.writeValueWithResponse(slice);
+              else await this.bridgeRxChar.writeValue(slice);
+              written = true;
+            } catch (e) {
+              if (attempt === 2) throw e;
+              await new Promise((r) => setTimeout(r, 15 * (attempt + 1)));
+            }
+          }
+          if (off + chunkSize < data.length && canNoResp) {
+            await new Promise((r) => setTimeout(r, 3));
+          }
+        }
+      } finally {
+        this.bridgeWriting = false;
+      }
+    });
+    this.bridgeWriteChain = op.catch(() => {});
+    return op;
+  }
   async disconnect(silent) {
     this.queue.clear("BLE 已断开");
+    await this.unsubscribeBridge();
     if (this.txChar) {
       try { this.txChar.removeEventListener("characteristicvaluechanged", this._onNotify); } catch (_) {}
       try { await this.txChar.stopNotifications(); } catch (_) {}
@@ -1558,8 +2474,12 @@ class BleTransport {
     }
     this.rxChar = null;
     this.txChar = null;
+    this.bridgeRxChar = null;
+    this.bridgeTxChar = null;
     this.server = null;
     this.writeChain = Promise.resolve();
+    this.bridgeWriteChain = Promise.resolve();
+    this.bridgeWriting = false;
     this.framer.reset();
     this.onState(false, "ble");
     if (!silent) this.onLog("BLE 已断开");
@@ -1631,6 +2551,14 @@ class WifiTransport {
     if (!host) return "";
     return "ws://" + host + ":81/ws?token=" + encodeURIComponent(rawTok);
   }
+  getBridgeWsUrl(overrideToken) {
+    if (window.location.protocol === "https:") return "";
+    const rawTok = (overrideToken || this.getToken() || "").trim();
+    if (!rawTok) return "";
+    const host = this.isLocal ? window.location.hostname : this.getEndpoint().replace(/^https?:\/\//i, "").split(/[/:]/)[0];
+    if (!host) return "";
+    return "ws://" + host + ":81/bridge?token=" + encodeURIComponent(rawTok);
+  }
   ensureWs() {
     const url = this.getWsUrl();
     if (!url) {
@@ -1700,15 +2628,793 @@ class WifiTransport {
 }
 
 
+// ===================== Web-Native SG-Drop Client (USB / BLE 5.0 / Wi-Fi WS) =====================
+// 与 tools/sg_serial_bridge.py (COBS + CRC32 + 滑动窗口 + MuxTunnel) 及 tools/sg_drop.py 完全协议兼容
+
+const _DROP_CRC32_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    t[i] = c >>> 0;
+  }
+  return t;
+})();
+
+function dropCrc32(bytes) {
+  let crc = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) {
+    crc = _DROP_CRC32_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function dropCobsEncode(data) {
+  const out = [0];
+  let codeIdx = 0;
+  let code = 1;
+  for (let i = 0; i < data.length; i++) {
+    const b = data[i];
+    if (b === 0) {
+      out[codeIdx] = code;
+      codeIdx = out.length;
+      out.push(0);
+      code = 1;
+    } else {
+      out.push(b);
+      code++;
+      if (code === 0xff) {
+        out[codeIdx] = code;
+        codeIdx = out.length;
+        out.push(0);
+        code = 1;
+      }
+    }
+  }
+  out[codeIdx] = code;
+  return new Uint8Array(out);
+}
+
+function dropCobsDecode(data) {
+  const out = [];
+  let i = 0;
+  const n = data.length;
+  while (i < n) {
+    const code = data[i];
+    if (code === 0 || i + code > n) return null;
+    i++;
+    const end = i + code - 1;
+    for (let j = i; j < end; j++) out.push(data[j]);
+    i = end;
+    if (code < 0xff && i < n) out.push(0);
+  }
+  return new Uint8Array(out);
+}
+
+function _concatChunks(chunks) {
+  let total = 0;
+  for (let i = 0; i < chunks.length; i++) total += chunks[i].length;
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (let i = 0; i < chunks.length; i++) {
+    out.set(chunks[i], off);
+    off += chunks[i].length;
+  }
+  return out;
+}
+
+class SgDropClient {
+  constructor({ usbTx, bleTx, wifiTx, onLog, onStateChange }) {
+    this.usbTx = usbTx;
+    this.bleTx = bleTx;
+    this.wifiTx = wifiTx;
+    this.onLog = onLog || (() => {});
+    this.onStateChange = onStateChange || (() => {});
+
+    this.FT_DATA = 1;
+    this.FT_ACK = 2;
+    this.FT_RESET = 3;
+    this.FT_RESET_ACK = 4;
+    this.FT_PING = 5;
+    this.FT_PONG = 6;
+
+    this.MSG_OPEN = 1;
+    this.MSG_OPEN_OK = 2;
+    this.MSG_OPEN_ERR = 3;
+    this.MSG_DATA = 4;
+    this.MSG_CLOSE = 5;
+    this.MSG_EOF = 6;
+
+    this.active = false;
+    this.linkMode = ""; // "ble" | "usb" | "ws"
+    this.ws = null;
+
+    this.maxFramePayload = 460;
+    this.windowSize = 4;
+    this.retxMs = 650;
+    this.uploadChunkSize = 32 * 1024;
+    this.downloadChunkSize = 64 * 1024;
+
+    this.sessionId = 1;
+    this.peerSessionId = 0;
+    this.txNextSeq = 0;
+    this.txUnackedSeq = 0;
+    this.rxExpectedSeq = 0;
+    this.nextStreamId = 1;
+
+    this.txWindow = new Map();
+    this.windowWaiters = [];
+    this.resetWaiter = null;
+    this.rxBuf = [];
+    this.reasmChunks = [];
+    this.streams = new Map();
+    this.sendMsgChain = Promise.resolve();
+    this.retxTimer = null;
+    this.bytesTx = 0;
+    this.bytesRx = 0;
+  }
+
+  get connected() {
+    if (!this.active) return false;
+    if (this.linkMode === "ble") return this.bleTx.connected;
+    if (this.linkMode === "usb") return this.usbTx.bridgeActive;
+    if (this.linkMode === "ws") return !!(this.ws && this.ws.readyState === WebSocket.OPEN);
+    return false;
+  }
+
+  _packFrame(ftype, flags, seq, ack, sid, body) {
+    const b = body || new Uint8Array(0);
+    const raw = new Uint8Array(8 + b.length + 4);
+    const dv = new DataView(raw.buffer);
+    dv.setUint8(0, ftype);
+    dv.setUint8(1, flags);
+    dv.setUint16(2, seq & 0xffff, false);
+    dv.setUint16(4, ack & 0xffff, false);
+    dv.setUint16(6, sid & 0xffff, false);
+    if (b.length) raw.set(b, 8);
+    const crc = dropCrc32(raw.subarray(0, 8 + b.length));
+    dv.setUint32(8 + b.length, crc, false);
+    const enc = dropCobsEncode(raw);
+    const wire = new Uint8Array(enc.length + 1);
+    wire.set(enc, 0);
+    wire[enc.length] = 0;
+    return wire;
+  }
+
+  _rawWrite(wire) {
+    if (!this.active) return;
+    this.bytesTx += wire.length;
+    if (this.linkMode === "ble") {
+      this.bleTx.writeBridgeRaw(wire).catch((e) => {
+        if (this.active) this.onLog("SG-Drop BLE 写入异常：" + e.message);
+      });
+    } else if (this.linkMode === "usb") {
+      this.usbTx.writeRawBridge(wire).catch((e) => {
+        if (this.active) this.onLog("SG-Drop USB 写入异常：" + e.message);
+      });
+    } else if (this.linkMode === "ws") {
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        try { this.ws.send(wire); } catch (e) {
+          if (this.active) this.onLog("SG-Drop WS 写入异常：" + e.message);
+        }
+      }
+    }
+  }
+
+  _notifyWindowWaiters() {
+    if (!this.windowWaiters.length) return;
+    const list = this.windowWaiters.splice(0);
+    list.forEach((fn) => fn());
+  }
+
+  async _waitWindowSlot(deadlineMs) {
+    while (this.txWindow.size >= this.windowSize && this.connected) {
+      const rem = deadlineMs - Date.now();
+      if (rem <= 0) throw new Error("透传发送窗口超时（请确认目标机 sg-duck-bridge 运行中）");
+      await new Promise((resolve) => {
+        const t = setTimeout(() => {
+          this.windowWaiters = this.windowWaiters.filter((x) => x !== done);
+          resolve();
+        }, Math.min(rem, 180));
+        const done = () => { clearTimeout(t); resolve(); };
+        this.windowWaiters.push(done);
+      });
+    }
+    if (!this.connected) throw new Error("SG-Drop 透传通道已断开");
+  }
+
+  _sendReliable(payload, timeoutMs = 25000) {
+    const p = this.sendMsgChain.catch(() => {}).then(async () => {
+      const deadline = Date.now() + timeoutMs;
+      let offset = 0;
+      let first = true;
+      while (true) {
+        const end = Math.min(offset + this.maxFramePayload, payload.length);
+        const chunk = payload.subarray(offset, end);
+        offset = end;
+        const more = offset < payload.length ? 1 : 0;
+        const flags = more | (first ? 2 : 0);
+        first = false;
+
+        await this._waitWindowSlot(deadline);
+        const seq = this.txNextSeq;
+        this.txNextSeq = (this.txNextSeq + 1) & 0xffff;
+        const wire = this._packFrame(this.FT_DATA, flags, seq, this.rxExpectedSeq, this.sessionId, chunk);
+        this.txWindow.set(seq, { wire, sentAt: Date.now() });
+        this._rawWrite(wire);
+        if (!more) break;
+      }
+    });
+    this.sendMsgChain = p;
+    return p;
+  }
+
+  _sendMux(mtype, streamId, body) {
+    const b = body || new Uint8Array(0);
+    const msg = new Uint8Array(3 + b.length);
+    msg[0] = mtype;
+    msg[1] = (streamId >> 8) & 0xff;
+    msg[2] = streamId & 0xff;
+    if (b.length) msg.set(b, 3);
+    return this._sendReliable(msg);
+  }
+
+  _onRawBytes(data) {
+    if (!this.active || !data || !data.length) return;
+    this.bytesRx += data.length;
+    for (let i = 0; i < data.length; i++) {
+      const b = data[i];
+      if (b === 0) {
+        if (this.rxBuf.length > 0) {
+          const frame = new Uint8Array(this.rxBuf);
+          this.rxBuf.length = 0;
+          this._handleWireFrame(frame);
+        }
+      } else {
+        this.rxBuf.push(b);
+        if (this.rxBuf.length > 16384) this.rxBuf.length = 0;
+      }
+    }
+  }
+
+  _processAck(ack) {
+    if (!this.txWindow.size) return;
+    const inFlight = (this.txNextSeq - this.txUnackedSeq) & 0xffff;
+    const advance = (ack - this.txUnackedSeq) & 0xffff;
+    if (advance > 0 && advance <= inFlight) {
+      for (const s of Array.from(this.txWindow.keys())) {
+        if (((s - this.txUnackedSeq) & 0xffff) < advance) this.txWindow.delete(s);
+      }
+      this.txUnackedSeq = ack;
+      this._notifyWindowWaiters();
+    }
+  }
+
+  _handleWireFrame(encoded) {
+    const decoded = dropCobsDecode(encoded);
+    if (!decoded || decoded.length < 12) return;
+    const bodyEnd = decoded.length - 4;
+    const dv = new DataView(decoded.buffer, decoded.byteOffset, decoded.byteLength);
+    const recvCrc = dv.getUint32(bodyEnd, false);
+    const calcCrc = dropCrc32(decoded.subarray(0, bodyEnd));
+    if (recvCrc !== calcCrc) return;
+
+    const ftype = dv.getUint8(0);
+    const flags = dv.getUint8(1);
+    const seq = dv.getUint16(2, false);
+    const ack = dv.getUint16(4, false);
+    const sid = dv.getUint16(6, false);
+    const payload = decoded.subarray(8, bodyEnd);
+
+    if (ftype === this.FT_RESET) {
+      this.peerSessionId = sid;
+      this.rxExpectedSeq = 0;
+      this.txNextSeq = 0;
+      this.txUnackedSeq = 0;
+      this.txWindow.clear();
+      this.reasmChunks = [];
+      this._notifyWindowWaiters();
+      this._rawWrite(this._packFrame(this.FT_RESET_ACK, 0, 0, 0, this.sessionId, new Uint8Array(0)));
+      return;
+    }
+    if (ftype === this.FT_RESET_ACK) {
+      this.peerSessionId = sid;
+      if (this.resetWaiter) {
+        const fn = this.resetWaiter;
+        this.resetWaiter = null;
+        fn();
+      }
+      return;
+    }
+    if (ftype === this.FT_PING) {
+      this._rawWrite(this._packFrame(this.FT_PONG, 0, seq, 0, this.sessionId, payload));
+      return;
+    }
+    if (ftype === this.FT_ACK) {
+      this._processAck(ack);
+      return;
+    }
+    if (ftype === this.FT_DATA) {
+      this._processAck(ack);
+      let deliver = null;
+      if (this.peerSessionId === 0) {
+        this.peerSessionId = sid;
+      } else if (sid !== this.peerSessionId) {
+        this.peerSessionId = sid;
+        this.rxExpectedSeq = 0;
+        this.reasmChunks = [];
+      }
+      if (seq === this.rxExpectedSeq) {
+        this.rxExpectedSeq = (this.rxExpectedSeq + 1) & 0xffff;
+        if (flags & 2) this.reasmChunks = [];
+        this.reasmChunks.push(new Uint8Array(payload));
+        if ((flags & 1) === 0) {
+          deliver = _concatChunks(this.reasmChunks);
+          this.reasmChunks = [];
+        }
+      }
+      this._rawWrite(this._packFrame(this.FT_ACK, 0, 0, this.rxExpectedSeq, this.sessionId, new Uint8Array(0)));
+      if (deliver) this._onMuxMessage(deliver);
+    }
+  }
+
+  _onMuxMessage(raw) {
+    if (raw.length < 3) return;
+    const mtype = raw[0];
+    const streamId = (raw[1] << 8) | raw[2];
+    const body = raw.subarray(3);
+    const st = this.streams.get(streamId);
+    if (!st) return;
+
+    if (mtype === this.MSG_OPEN_OK) {
+      if (st.resolveOpen) { st.resolveOpen("OK"); st.resolveOpen = null; st.rejectOpen = null; }
+    } else if (mtype === this.MSG_OPEN_ERR) {
+      const err = new TextDecoder().decode(body) || "open_err";
+      if (st.resolveOpen) { st.resolveOpen(err); st.resolveOpen = null; st.rejectOpen = null; }
+    } else if (mtype === this.MSG_DATA) {
+      st.chunks.push(new Uint8Array(body));
+      st.received += body.length;
+      if (st.onBytes) st.onBytes(st.received);
+    } else if (mtype === this.MSG_EOF) {
+      st.remoteEof = true;
+      if (st.resolveDone) { st.resolveDone(); st.resolveDone = null; st.rejectDone = null; }
+    } else if (mtype === this.MSG_CLOSE) {
+      st.closed = true;
+      const err = new Error("目标机传输流已关闭 (MSG_CLOSE)");
+      if (st.rejectOpen) { st.rejectOpen(err); st.resolveOpen = null; st.rejectOpen = null; }
+      if (st.rejectDone) { st.rejectDone(err); st.resolveDone = null; st.rejectDone = null; }
+    }
+  }
+
+  _allocStreamId() {
+    const useParity = this.peerSessionId !== 0 && this.peerSessionId !== this.sessionId;
+    const wantOdd = this.sessionId > this.peerSessionId;
+    while (true) {
+      const sid = this.nextStreamId;
+      this.nextStreamId = (this.nextStreamId % 60000) + 1;
+      if (useParity && ((sid & 1) === 1) !== wantOdd) continue;
+      if (!this.streams.has(sid)) return sid;
+    }
+  }
+
+  async connect(mode, baud = 921600) {
+    await this.disconnect(false);
+    this.bytesTx = 0;
+    this.bytesRx = 0;
+    this.sessionId = Math.floor(Math.random() * 60000) + 1;
+    this.peerSessionId = 0;
+    this.txNextSeq = 0;
+    this.txUnackedSeq = 0;
+    this.rxExpectedSeq = 0;
+    this.txWindow.clear();
+    this.rxBuf = [];
+    this.reasmChunks = [];
+    this.sendMsgChain = Promise.resolve();
+
+    if (mode === "ble") {
+      if (!this.bleTx.connected) throw new Error("请先连接 BLE 5.0 设备");
+      if (!this.bleTx.hasBridgeChars) throw new Error("当前固件未发现 BLE 透传特征值 (6e400004/05)");
+      this.maxFramePayload = 460;
+      this.windowSize = 4;
+      this.retxMs = 650;
+      this.uploadChunkSize = 32 * 1024;
+      this.downloadChunkSize = 64 * 1024;
+
+      const resp = await this.bleTx.send({ type: "bridge_start", mode: "ble" });
+      if (resp && resp.ok === false) throw new Error("开启 BLE 透传失败：" + (resp.msg || "error"));
+
+      this.linkMode = "ble";
+      this.active = true;
+      await this.bleTx.subscribeBridge((b) => this._onRawBytes(b));
+      this.bleTx.onBridgeDisconnected = () => {
+        if (this.active && this.linkMode === "ble") this.disconnect(false);
+      };
+    } else if (mode === "usb") {
+      if (!this.usbTx.connected) throw new Error("请先连接 USB 串口");
+      const targetBaud = Number(baud) || 921600;
+      this.maxFramePayload = 768;
+      this.windowSize = 4;
+      this.retxMs = 260;
+      this.uploadChunkSize = 64 * 1024;
+      this.downloadChunkSize = 64 * 1024;
+
+      const resp = await this.usbTx.send({ type: "bridge_start", mode: "uart", baud: targetBaud, save: false });
+      if (resp && resp.ok === false) throw new Error("开启 USB 透传失败：" + (resp.msg || "error"));
+      // 等待固件 45ms 后完成波特率切换
+      await new Promise((r) => setTimeout(r, 90));
+      this.linkMode = "usb";
+      this.active = true;
+      await this.usbTx.enterRawBridge(targetBaud, (b) => this._onRawBytes(b));
+      this.usbTx.onBridgeDisconnected = () => {
+        if (this.active && this.linkMode === "usb") this.disconnect(false);
+      };
+    } else if (mode === "ws") {
+      if (!this.wifiTx.connected) throw new Error("请先在 Wi-Fi 模式配置开发板 IP 或打开设备内置页");
+      if (window.location.protocol === "https:") {
+        throw new Error("公网 HTTPS 页面无法直连局域网 ws:// 端口 81；请点「打开设备内置页」或改用 BLE 5.0 / USB 模式。");
+      }
+      this.maxFramePayload = 768;
+      this.windowSize = 6;
+      this.retxMs = 260;
+      this.uploadChunkSize = 64 * 1024;
+      this.downloadChunkSize = 96 * 1024;
+
+      const resp = await this.wifiTx.send({ type: "bridge_start", mode: "ws" });
+      if (resp && resp.ok === false) throw new Error("开启 Wi-Fi WS 透传失败：" + (resp.msg || "error"));
+      const wsUrl = this.wifiTx.getBridgeWsUrl(resp?.wsToken || "");
+      if (!wsUrl) throw new Error("无法构建 WebSocket 桥接地址，请先填写开发板 IP 与鉴权密码");
+
+      this.linkMode = "ws";
+      this.active = true;
+      await new Promise((resolve, reject) => {
+        const ws = new WebSocket(wsUrl);
+        ws.binaryType = "arraybuffer";
+        let settled = false;
+        const timer = setTimeout(() => {
+          if (!settled) { settled = true; try { ws.close(); } catch (_) {} reject(new Error("连接 WS /bridge 超时")); }
+        }, 6000);
+        ws.onopen = () => {
+          if (!settled) { settled = true; clearTimeout(timer); this.ws = ws; resolve(); }
+        };
+        ws.onerror = () => {
+          if (!settled) { settled = true; clearTimeout(timer); reject(new Error("连接 WS /bridge 失败，请确认固件为 v12.5+ 且端口 81 可达")); }
+        };
+        ws.onmessage = (ev) => {
+          if (ev.data instanceof ArrayBuffer) this._onRawBytes(new Uint8Array(ev.data));
+        };
+        ws.onclose = () => {
+          if (this.ws === ws) {
+            this.ws = null;
+            if (this.active && this.linkMode === "ws") this.disconnect(false);
+          }
+        };
+      });
+    } else {
+      throw new Error("未知透传通道：" + mode);
+    }
+
+    this.retxTimer = setInterval(() => {
+      if (!this.connected) return;
+      if (this.linkMode === "ble" && this.bleTx.bridgeWriting) return;
+      const now = Date.now();
+      for (const entry of this.txWindow.values()) {
+        if (now - entry.sentAt >= this.retxMs) {
+          entry.sentAt = now;
+          this._rawWrite(entry.wire);
+        }
+      }
+    }, 100);
+
+    const ok = await this._handshake(mode === "ble" ? 7500 : 5500);
+    if (!ok) {
+      await this.disconnect(true);
+      throw new Error("未收到目标机握手响应，请确认目标机（L25）已运行 sg-duck-bridge 且已开放 drop 服务");
+    }
+    this.onLog("SG-Drop (" + mode.toUpperCase() + ") 握手成功");
+    this.onStateChange(true, mode);
+  }
+
+  async _handshake(timeoutMs = 6000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline && this.connected) {
+      this.txNextSeq = 0;
+      this.txUnackedSeq = 0;
+      this.rxExpectedSeq = 0;
+      this.txWindow.clear();
+      const got = await new Promise((resolve) => {
+        const t = setTimeout(() => { this.resetWaiter = null; resolve(false); }, 650);
+        this.resetWaiter = () => { clearTimeout(t); resolve(true); };
+        this._rawWrite(this._packFrame(this.FT_RESET, 0, 0, 0, this.sessionId, new Uint8Array(0)));
+      });
+      if (got) return true;
+    }
+    return false;
+  }
+
+  async disconnect(sendStop = true) {
+    const wasActive = this.active;
+    const prevMode = this.linkMode;
+    this.active = false;
+    this.linkMode = "";
+    if (this.retxTimer) { clearInterval(this.retxTimer); this.retxTimer = null; }
+
+    this._notifyWindowWaiters();
+    for (const st of this.streams.values()) {
+      const err = new Error("SG-Drop 通道已断开");
+      if (st.rejectOpen) st.rejectOpen(err);
+      if (st.rejectDone) st.rejectDone(err);
+    }
+    this.streams.clear();
+    this.txWindow.clear();
+    this.rxBuf = [];
+    this.reasmChunks = [];
+
+    if (prevMode === "ble") {
+      await this.bleTx.unsubscribeBridge().catch(() => {});
+      if (sendStop && wasActive && this.bleTx.connected) {
+        await this.bleTx.send({ type: "bridge_stop" }).catch(() => {});
+      }
+    } else if (prevMode === "usb") {
+      if (this.usbTx.rawBridgeMode) {
+        await this.usbTx.exitRawBridge(sendStop).catch(() => {});
+      }
+    } else if (prevMode === "ws") {
+      if (this.ws) { try { this.ws.close(); } catch (_) {} this.ws = null; }
+      if (sendStop && wasActive && this.wifiTx.connected) {
+        await this.wifiTx.send({ type: "bridge_stop" }).catch(() => {});
+      }
+    }
+
+    if (wasActive) {
+      this.onLog("SG-Drop (" + (prevMode || "").toUpperCase() + ") 已断开");
+      this.onStateChange(false, prevMode);
+    }
+  }
+
+  async _httpRequest(method, path, { body = null, contentType = null, extraHeaders = null, timeoutMs = 45000, onReceiveBytes = null } = {}) {
+    if (!this.connected) throw new Error("SG-Drop 通道未连接");
+    const sid = this._allocStreamId();
+    const st = {
+      id: sid,
+      chunks: [],
+      received: 0,
+      onBytes: onReceiveBytes,
+      localEof: false,
+      remoteEof: false,
+      closed: false,
+      resolveOpen: null,
+      rejectOpen: null,
+      resolveDone: null,
+      rejectDone: null
+    };
+    const openPromise = new Promise((res, rej) => { st.resolveOpen = res; st.rejectOpen = rej; });
+    const donePromise = new Promise((res, rej) => { st.resolveDone = res; st.rejectDone = rej; });
+    this.streams.set(sid, st);
+
+    try {
+      await this._sendMux(this.MSG_OPEN, sid, new TextEncoder().encode("drop"));
+      const openRes = await Promise.race([
+        openPromise,
+        new Promise((res) => setTimeout(() => res("timeout"), 10000))
+      ]);
+      if (openRes !== "OK") {
+        throw new Error("目标机未开放 drop 通道 (" + openRes + ")，请确认目标机 sg_drop.py 正在运行");
+      }
+
+      const payload = body instanceof Uint8Array ? body : (body ? new Uint8Array(body) : new Uint8Array(0));
+      let hdr = method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: " + payload.length + "\r\n";
+      if (contentType) hdr += "Content-Type: " + contentType + "\r\n";
+      if (extraHeaders) {
+        for (const [k, v] of Object.entries(extraHeaders)) hdr += k + ": " + v + "\r\n";
+      }
+      hdr += "\r\n";
+      const hdrBytes = new TextEncoder().encode(hdr);
+      const fullReq = new Uint8Array(hdrBytes.length + payload.length);
+      fullReq.set(hdrBytes, 0);
+      if (payload.length) fullReq.set(payload, hdrBytes.length);
+
+      const sliceSize = 2048;
+      for (let off = 0; off < fullReq.length; off += sliceSize) {
+        await this._sendMux(this.MSG_DATA, sid, fullReq.subarray(off, Math.min(off + sliceSize, fullReq.length)));
+      }
+      await this._sendMux(this.MSG_EOF, sid);
+      st.localEof = true;
+
+      await Promise.race([
+        donePromise,
+        new Promise((_, rej) => setTimeout(() => rej(new Error("等待目标机 HTTP 响应超时")), timeoutMs))
+      ]);
+      const rawResp = _concatChunks(st.chunks);
+      return this._parseHttpResponse(rawResp);
+    } finally {
+      this.streams.delete(sid);
+      const cleanBothEof = st.localEof && st.remoteEof;
+      if (this.connected && !st.closed && !cleanBothEof) {
+        this._sendMux(this.MSG_CLOSE, sid).catch(() => {});
+      }
+    }
+  }
+
+  _parseHttpResponse(raw) {
+    let sepIdx = -1;
+    for (let i = 0; i <= raw.length - 4; i++) {
+      if (raw[i] === 13 && raw[i + 1] === 10 && raw[i + 2] === 13 && raw[i + 3] === 10) {
+        sepIdx = i;
+        break;
+      }
+    }
+    if (sepIdx < 0) throw new Error("收到不完整的 HTTP 响应 (" + raw.length + " B)");
+    const hdrText = new TextDecoder().decode(raw.subarray(0, sepIdx));
+    const lines = hdrText.split("\r\n");
+    const statusParts = (lines[0] || "").split(" ");
+    const statusCode = Number(statusParts[1] || 500);
+    const headers = {};
+    for (let i = 1; i < lines.length; i++) {
+      const idx = lines[i].indexOf(":");
+      if (idx > 0) headers[lines[i].slice(0, idx).trim().toLowerCase()] = lines[i].slice(idx + 1).trim();
+    }
+    let body = raw.subarray(sepIdx + 4);
+    if (headers["content-length"] !== undefined) {
+      const exp = Number(headers["content-length"]);
+      if (body.length < exp) throw new Error("HTTP 响应体截断 (" + body.length + "/" + exp + " B)");
+      if (body.length > exp) body = body.subarray(0, exp);
+    }
+    return { statusCode, headers, body };
+  }
+
+  async fetchInfo() {
+    const r = await this._httpRequest("GET", "/api/info", { timeoutMs: 15000 });
+    if (r.statusCode !== 200) throw new Error("获取 SG-Drop 信息失败 (HTTP " + r.statusCode + ")");
+    return JSON.parse(new TextDecoder().decode(r.body));
+  }
+
+  async poll(rev) {
+    const r = await this._httpRequest("GET", "/api/poll?rev=" + encodeURIComponent(String(rev || 0)), { timeoutMs: 15000 });
+    if (r.statusCode !== 200) throw new Error("轮询失败 (HTTP " + r.statusCode + ")");
+    return JSON.parse(new TextDecoder().decode(r.body));
+  }
+
+  async sendText(text) {
+    const body = new TextEncoder().encode(JSON.stringify({ text }));
+    const r = await this._httpRequest("POST", "/api/text", { body, contentType: "application/json", timeoutMs: 20000 });
+    if (r.statusCode !== 200) throw new Error("发送文字失败：" + new TextDecoder().decode(r.body));
+    return JSON.parse(new TextDecoder().decode(r.body));
+  }
+
+  async deleteItem(id) {
+    const r = await this._httpRequest("DELETE", "/api/items/" + encodeURIComponent(id), { timeoutMs: 15000 });
+    if (r.statusCode !== 200) throw new Error("删除失败 (HTTP " + r.statusCode + ")");
+  }
+
+  async clearItems() {
+    const r = await this._httpRequest("DELETE", "/api/items", { timeoutMs: 15000 });
+    if (r.statusCode !== 200) throw new Error("清空失败 (HTTP " + r.statusCode + ")");
+  }
+
+  async uploadFile(file, { onProgress = null, isCancelled = () => false } = {}) {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const total = bytes.length;
+    const sha256 = sha256Hex(bytes);
+    const startAt = Date.now();
+    if (onProgress) onProgress(0, "初始化传输...");
+
+    const initResp = await this._httpRequest("POST", "/api/upload/init", {
+      body: new TextEncoder().encode(JSON.stringify({ filename: file.name || "file.bin", size: total })),
+      contentType: "application/json",
+      timeoutMs: 20000
+    });
+    if (initResp.statusCode !== 200) throw new Error("初始化上传失败：" + new TextDecoder().decode(initResp.body));
+    const initJson = JSON.parse(new TextDecoder().decode(initResp.body));
+    const uploadId = initJson.uploadId;
+    if (!uploadId) throw new Error("未返回 uploadId");
+
+    let offset = 0;
+    try {
+      while (offset < total) {
+        if (isCancelled()) {
+          await this._httpRequest("POST", "/api/upload/cancel?id=" + encodeURIComponent(uploadId), { timeoutMs: 10000 }).catch(() => {});
+          throw new Error("已取消传输");
+        }
+        const slice = bytes.subarray(offset, Math.min(total, offset + this.uploadChunkSize));
+        let ok = false, lastErr = null;
+        for (let attempt = 1; attempt <= 3; attempt++) {
+          try {
+            const r = await this._httpRequest(
+              "POST",
+              "/api/upload/chunk?id=" + encodeURIComponent(uploadId) + "&offset=" + offset,
+              { body: slice, contentType: "application/octet-stream", timeoutMs: 60000 }
+            );
+            if (r.statusCode !== 200) throw new Error("HTTP " + r.statusCode);
+            ok = true;
+            break;
+          } catch (e) {
+            lastErr = e;
+            if (!this.connected || attempt === 3) break;
+            await new Promise((r) => setTimeout(r, 400 * attempt));
+          }
+        }
+        if (!ok) throw new Error("分片上传失败：" + (lastErr ? lastErr.message : "unknown"));
+        offset += slice.length;
+        const sec = Math.max(0.1, (Date.now() - startAt) / 1000);
+        const kbps = (offset / 1024 / sec).toFixed(1);
+        const pct = total ? Math.min(99, Math.round((offset / total) * 100)) : 100;
+        if (onProgress) onProgress(pct, kbps + " KB/s · " + formatBytes(offset) + " / " + formatBytes(total));
+      }
+
+      if (onProgress) onProgress(99, "SHA-256 校验落盘中...");
+      const finResp = await this._httpRequest("POST", "/api/upload/finish", {
+        body: new TextEncoder().encode(JSON.stringify({ uploadId, sha256 })),
+        contentType: "application/json",
+        timeoutMs: 30000
+      });
+      if (finResp.statusCode !== 200) throw new Error("校验落盘失败：" + new TextDecoder().decode(finResp.body));
+      if (onProgress) onProgress(100, "发送完成");
+      return JSON.parse(new TextDecoder().decode(finResp.body));
+    } catch (e) {
+      if (this.connected) {
+        this._httpRequest("POST", "/api/upload/cancel?id=" + encodeURIComponent(uploadId), { timeoutMs: 8000 }).catch(() => {});
+      }
+      throw e;
+    }
+  }
+
+  async downloadItem(item, { onProgress = null, isCancelled = () => false } = {}) {
+    const total = Number(item.size || 0);
+    const startAt = Date.now();
+    const parts = [];
+    let offset = 0;
+
+    if (total === 0) {
+      const r = await this._httpRequest("GET", "/api/download/" + encodeURIComponent(item.id), { timeoutMs: 30000 });
+      if (r.statusCode !== 200 && r.statusCode !== 206) throw new Error("下载失败 (HTTP " + r.statusCode + ")");
+      if (onProgress) onProgress(100, "下载完成");
+      return r.body;
+    }
+
+    while (offset < total) {
+      if (isCancelled()) throw new Error("已取消下载");
+      const end = Math.min(total - 1, offset + this.downloadChunkSize - 1);
+      let chunkBytes = null, lastErr = null;
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          const r = await this._httpRequest("GET", "/api/download/" + encodeURIComponent(item.id), {
+            extraHeaders: { Range: "bytes=" + offset + "-" + end },
+            timeoutMs: 60000
+          });
+          if (r.statusCode !== 206 && r.statusCode !== 200) throw new Error("HTTP " + r.statusCode);
+          chunkBytes = r.body;
+          break;
+        } catch (e) {
+          lastErr = e;
+          if (!this.connected || attempt === 3) break;
+          await new Promise((r) => setTimeout(r, 400 * attempt));
+        }
+      }
+      if (!chunkBytes || !chunkBytes.length) throw new Error("分片下载失败：" + (lastErr ? lastErr.message : "empty"));
+      parts.push(chunkBytes);
+      offset += chunkBytes.length;
+      const sec = Math.max(0.1, (Date.now() - startAt) / 1000);
+      const kbps = (offset / 1024 / sec).toFixed(1);
+      const pct = Math.min(100, Math.round((offset / total) * 100));
+      if (onProgress) onProgress(pct, kbps + " KB/s · " + formatBytes(offset) + " / " + formatBytes(total));
+    }
+    return _concatChunks(parts);
+  }
+}
+
+
 // ===================== App State & Initialization =====================
 const IS_LOCAL = TARGET_MODE === "local";
 const DRAFT_KEY = IS_LOCAL ? "sg_duck_draft_local_v10" : "sg_duck_draft_ext_v10";
 const MODE_KEY = "sg_duck_mode_v10";
 const IP_KEY = "sg_duck_wifi_ip";
 const THEME_KEY = "sg_duck_theme";
+const ENC_PASS_KEY = "sg_duck_enc_pass_v1";
+const ENC_REMEMBER_KEY = "sg_duck_enc_remember_v1";
+const DROP_AUTOSAVE_KEY = "sg_drop_auto_save";
 
 const DRAFT_IDS = [
-  "text", "sendContentMode", "chineseMode", "speedPreset",
+  "text", "sendContentMode", "chineseMode", "sgboxProtectMode", "speedPreset",
   "b64DecodeTarget", "b64TargetFile", "b64AutoGzip",
   "charDelay", "riskDelay", "lineDelay", "lineStartDelay", "chunkSize", "chunkDelay", "keyHold", "startDelay",
   "keepAliveEnabled", "keepAliveInterval", "keepAliveAction",
@@ -1917,8 +3623,11 @@ function syncChannelCapabilityGuards(connected) {
     if (showEcoHint) $("ecoWifiHint").innerText = "开发板当前未连接 Wi-Fi，WoL 与 Webhook 按钮已置灰。";
   }
 
-  // 5. HID 一键敲入初始化命令 & 手动关闭热点按钮
+  // 5. HID 一键敲入初始化命令 & 手动关闭热点 & 加密密码同步 & SG-Drop 通道状态
   if ($("bridgeHidTypeBtn")) $("bridgeHidTypeBtn").disabled = !connected;
+  if ($("encSaveBoardBtn")) $("encSaveBoardBtn").disabled = !connected || usbTx.bridgeActive;
+  if ($("encPullBoardBtn")) $("encPullBoardBtn").disabled = !connected || usbTx.bridgeActive;
+  if (typeof updateDropUiGuards === "function") updateDropUiGuards(connected);
   if ($("apStopBtn")) $("apStopBtn").disabled = !connected || !deviceSetupPortalActive;
   if ($("apStateBadge")) {
     $("apStateBadge").innerText = deviceSetupPortalActive ? "热点运行中 (SG_Duck)" : "热点已关闭";
@@ -2125,7 +3834,10 @@ function loadDraft(showMsg) {
       const el = $(id);
       if (!el || d[id] === undefined) return;
       if (el.type === "checkbox") el.checked = !!d[id];
-      else el.value = d[id];
+      else {
+        el.value = d[id];
+        if (el.tagName === "SELECT" && !el.value && el.options.length) el.value = el.options[0].value;
+      }
     });
     if ($("rgbBrightVal") && $("rgbBrightness")) $("rgbBrightVal").innerText = $("rgbBrightness").value;
     if (showMsg && $("draftStatus")) $("draftStatus").innerText = "已恢复暂存";
@@ -2133,6 +3845,7 @@ function loadDraft(showMsg) {
     if (showMsg && $("draftStatus")) $("draftStatus").innerText = "暂存损坏";
   }
   updateBase64BoxVisibility();
+  if (typeof updateEncBarUi === "function") updateEncBarUi();
   updateCounterAndPreview();
 }
 function setOriginPlainText(plain) {
@@ -2150,21 +3863,31 @@ function clearDraft() {
   if ($("draftStatus")) $("draftStatus").innerText = "已清空暂存";
 }
 
-// ===================== Base64 / File / Text Processing =====================
+// ===================== Base64 / SGBOX / File / Text Processing =====================
+function isSgboxEncryptedMode() {
+  return ($("sendContentMode")?.value || "text") === "sgbox" && ($("sgboxProtectMode")?.value || "plain") === "aes";
+}
+
 function updateBase64BoxVisibility() {
-  const isB64 = ($("sendContentMode")?.value || "text") === "base64";
-  $("base64FileBox")?.classList.toggle("hidden", !isB64);
+  const mode = $("sendContentMode")?.value || "text";
+  $("chineseModeField")?.classList.toggle("hidden", mode !== "text");
+  $("sgboxModeField")?.classList.toggle("hidden", mode !== "sgbox");
+  $("b64TargetField")?.classList.toggle("hidden", mode !== "base64");
+  $("base64FileBox")?.classList.toggle("hidden", mode === "text");
+  $("toBase64Btn")?.classList.toggle("hidden", mode === "sgbox");
+  updateEncBarUi();
 }
 
 async function refreshBase64FromSourceFile() {
   if (!b64SourceFile) return;
   const info = $("b64FileInfo");
+  const mode = $("sendContentMode")?.value || "text";
   const target = $("b64DecodeTarget")?.value || "ps";
   const rawBytes = b64SourceFile.rawBytes;
   let sendBytes = rawBytes;
   let usedGzip = false;
-  const wantGzip = !!$("b64AutoGzip")?.checked && target !== "transfer_txt" && target !== "raw";
-  if (wantGzip && typeof CompressionStream !== "undefined") {
+  const wantGzip = !!$("b64AutoGzip")?.checked && (mode === "sgbox" || (target !== "transfer_txt" && target !== "raw"));
+  if (wantGzip && mode !== "sgbox" && typeof CompressionStream !== "undefined") {
     const gz = await gzipBytes(rawBytes);
     if (gz && gz.length < rawBytes.length * 0.95) { sendBytes = gz; usedGzip = true; }
   }
@@ -2176,22 +3899,29 @@ async function refreshBase64FromSourceFile() {
   }
   b64IsGzipped = usedGzip;
   const b64 = normalizeBase64(bytesToBase64(sendBytes), 76);
-  $("text").value = b64;
+  if (mode === "base64") {
+    $("text").value = b64;
+  } else if (mode === "sgbox") {
+    $("text").value = "[已载入待发送文件：" + b64SourceFile.name + "，" + formatBytes(rawBytes.length) + "；直接点击发送或预览]";
+  }
   saveDraft(false);
   updateCounterAndPreview();
   const est = estimateTypingSeconds(b64.length, collectConfig());
-  const gzNote = target === "transfer_txt"
-    ? "（TXT 原始字节 + SHA-256）"
-    : target === "raw"
-      ? "（纯 Base64 原始字节，不套 gzip）"
-      : (usedGzip ? " → gzip " + formatBytes(sendBytes.length) + "（省 " + Math.round((1 - sendBytes.length / rawBytes.length) * 100) + "%）" : "（未压缩）");
-  if (info) info.innerText = "已载入：" + b64SourceFile.name + " (" + formatBytes(rawBytes.length) + gzNote + ") · Base64 " + b64.length + " 字符 · 预计 " + formatDurationText(est);
+  const gzNote = mode === "sgbox"
+    ? (isSgboxEncryptedMode() ? "（SGBOX + AES-256-GCM 加密）" : "（SGBOX 明文封包，免密码）")
+    : target === "transfer_txt"
+      ? "（TXT 原始字节 + SHA-256）"
+      : target === "raw"
+        ? "（纯 Base64 原始字节）"
+        : (usedGzip ? " → gzip " + formatBytes(sendBytes.length) + "（省 " + Math.round((1 - sendBytes.length / rawBytes.length) * 100) + "%）" : "（未压缩）");
+  if (info) info.innerText = "已载入：" + b64SourceFile.name + " (" + formatBytes(rawBytes.length) + gzNote + ") · 预计 " + formatDurationText(est);
 }
 
 async function handleBase64FileSelect(file) {
   if (!file) return;
-  if ($("sendContentMode").value !== "base64") {
-    $("sendContentMode").value = "base64";
+  const curMode = $("sendContentMode")?.value || "text";
+  if (curMode === "text") {
+    $("sendContentMode").value = "sgbox";
     updateBase64BoxVisibility();
   }
   const info = $("b64FileInfo");
@@ -2209,7 +3939,7 @@ async function handleBase64FileSelect(file) {
   b64SourceFile = { name: safeName, rawBytes, sha256 };
   if ($("b64TargetFile")) $("b64TargetFile").value = safeName;
   await refreshBase64FromSourceFile();
-  log("本地转换 Base64：" + safeName + " (" + formatBytes(file.size) + ", SHA256=" + sha256.slice(0, 12) + "...)");
+  log("本地载入文件：" + safeName + " (" + formatBytes(file.size) + ", SHA256=" + sha256.slice(0, 12) + "...)");
 }
 
 async function convertEditorTextToBase64() {
@@ -2288,6 +4018,36 @@ function getProcessedText(raw) {
   return String(raw || "");
 }
 
+async function getProcessedTextAsync(raw) {
+  const s = String(raw || "");
+  if (!s.length && !b64SourceFile) return "";
+  // 如果编辑器内容已经是完整 SGBOX 块，直接原样下发避免二次封包
+  if (s.includes(SGBOX_BEGIN) && s.includes(SGBOX_END)) {
+    return s.endsWith("\n") ? s : (s + "\n");
+  }
+  const mode = $("sendContentMode")?.value || "text";
+  if (mode === "sgbox") {
+    const encrypt = isSgboxEncryptedMode();
+    const password = encrypt ? getEncPassword() : "";
+    if (encrypt && !password) throw new Error("已选择 AES-256-GCM 加密，请先填写加密密码");
+    const autoGzip = !!$("b64AutoGzip")?.checked;
+    let bytes, name, kind;
+    if (b64SourceFile) {
+      bytes = b64SourceFile.rawBytes;
+      name = sanitizeTargetFilename($("b64TargetFile")?.value || b64SourceFile.name);
+      kind = b64OriginPlainText !== null ? "text" : "file";
+    } else {
+      bytes = new TextEncoder().encode(s);
+      const customFn = ($("b64TargetFile")?.value || "").trim();
+      name = sanitizeTargetFilename((customFn && customFn !== "sg_file.bin") ? customFn : "message.txt");
+      kind = "text";
+    }
+    const packed = await sgboxPack({ bytes, name, kind, autoGzip, encrypt, password });
+    return packed.text;
+  }
+  return getProcessedText(s);
+}
+
 function updateLineNumbers() {
   const ta = $("text"), gutter = $("lineGutter");
   const raw = ta?.value || "";
@@ -2343,6 +4103,7 @@ function resolveTypingPosition(doneBytes, obj) {
   };
 }
 
+let _previewReqSeq = 0;
 function updateCounterAndPreview() {
   const raw = $("text")?.value || "";
   const lineCount = updateLineNumbers();
@@ -2351,12 +4112,16 @@ function updateCounterAndPreview() {
   if ($("counter")) $("counter").innerText = lineCount + " 行 · " + raw.length + " 字符" + est;
   const pv = $("previewBox");
   if (pv && !pv.classList.contains("hidden")) {
-    try {
-      const out = getProcessedText(raw);
+    const mySeq = ++_previewReqSeq;
+    const isSgbox = ($("sendContentMode")?.value || "text") === "sgbox";
+    if (isSgbox) pv.textContent = "正在生成" + (isSgboxEncryptedMode() ? " AES-256-GCM 密文" : " SGBOX 明文封包") + "预览...";
+    getProcessedTextAsync(raw).then((out) => {
+      if (mySeq !== _previewReqSeq) return;
       pv.textContent = out.length > 4000 ? (out.slice(0, 4000) + "\n... (共 " + out.length + " 字符，已截断预览)") : (out || "(空)");
-    } catch (e) {
+    }).catch((e) => {
+      if (mySeq !== _previewReqSeq) return;
       pv.textContent = "预览错误：" + e.message;
-    }
+    });
   }
 }
 function togglePreview() {
@@ -2461,8 +4226,8 @@ async function restoreKeepAliveAfterInput() {
 async function sendText() {
   const raw = $("text").value || "";
   let text = "";
-  try { text = getProcessedText(raw); }
-  catch (e) { showSendAlert("err", "文本处理失败", e.message); return; }
+  try { text = await getProcessedTextAsync(raw); }
+  catch (e) { showSendAlert("err", "文本处理 / 加密失败", e.message); return; }
   if (!text.length) { showSendAlert("err", "内容为空", "处理后没有可发送的字符。"); return; }
   if (text.length > MAX_SEND_PAYLOAD_CHARS) {
     showSendAlert("err", "内容超限", "长度 " + text.length + " 超过单包上限 " + MAX_SEND_PAYLOAD_CHARS);
@@ -3489,12 +5254,14 @@ async function runFrameFsUpload(file) {
     const endRes = await sendMessage({ type: "fs_end" });
     if (!endRes || endRes.ok === false) throw new Error(endRes?.msg || "fs_end 原子替换失败");
     if (fill) fill.style.width = "100%";
-    if (st) st.innerText = "上传成功：" + endRes.path + " (" + formatBytes(endRes.size) + ")";
+    const costSec = ((Date.now() - startedAt) / 1000).toFixed(1);
+    const isIndex = String(endRes.path || file.name || "").toLowerCase().endsWith("index.html");
+    showFsAlert("ok", "上传成功：" + (endRes.path || file.name), "已原子替换写入 " + formatBytes(endRes.size || total) + "（耗时 " + costSec + "s · " + currentMode.toUpperCase() + "）。" + (isIndex ? "点击右侧按钮即可加载新版内置网页。" : ""), isIndex && IS_LOCAL);
     log("LittleFS 分片上传成功（" + currentMode.toUpperCase() + "）：" + endRes.path + " (" + formatBytes(endRes.size) + ")");
     refreshFsList();
   } catch (e) {
     await sendMessage({ type: "fs_abort" }).catch(() => {});
-    if (st) st.innerText = "分片上传失败（已清理临时文件）：" + e.message;
+    showFsAlert("err", "分片上传失败（已清理临时文件）", e.message, false);
     log("LittleFS 分片上传失败：" + e.message);
   } finally {
     frameXferRunning = false;
@@ -3584,31 +5351,74 @@ async function deleteFsFile(path) {
   refreshFsList();
 }
 
+function showFsAlert(cls, title, text, showReload = false) {
+  const box = $("fsAlert");
+  if (!box) return;
+  if (!cls) { box.classList.add("hidden"); return; }
+  box.className = "alert " + cls;
+  if ($("fsAlertTitle")) $("fsAlertTitle").innerText = title || "";
+  if ($("fsAlertText")) $("fsAlertText").innerText = text || "";
+  $("fsReloadBtn")?.classList.toggle("hidden", !showReload);
+}
+
 function uploadFsFile() {
   const file = $("fsUploadInput")?.files?.[0];
   if (!file) { alert("请先选择要上传的文件（如 index.html）"); return; }
   if (!isCurrentConnected()) { alert("请先连接开发板"); return; }
   if (!IS_LOCAL && currentMode !== "wifi") {
+    showFsAlert("warn", "正在经 " + currentMode.toUpperCase() + " 分片上传 " + file.name, "请保持连接，传输完成前不会覆盖原文件...", false);
     runFrameFsUpload(file);
     return;
   }
   let base = "";
   try { base = getHttpBaseForUpload(); } catch (e) { alert(e.message); return; }
-  const st = $("fsStatus");
-  if (st) st.innerText = "正在上传 " + file.name + "...";
-  const fd = new FormData();
-  fd.append("file", file, file.name);
-  fetch(base + "/api/fs/upload?token=" + encodeURIComponent(getToken()), { method: "POST", body: fd })
-    .then((r) => r.json())
-    .then((d) => {
-      if (d.ok) {
+
+  const wrap = $("fsProgressWrap"), fill = $("fsProgressFill"), btn = $("fsUploadBtn");
+  const startedAt = Date.now();
+  wrap?.classList.remove("hidden");
+  if (fill) fill.style.width = "0%";
+  if (btn) { btn.disabled = true; btn.innerText = "上传中..."; }
+  showFsAlert("warn", "正在上传 " + file.name + " (" + formatBytes(file.size) + ")", "正在写入 LittleFS，请稍候...", false);
+
+  const xhr = new XMLHttpRequest();
+  xhr.open("POST", base + "/api/fs/upload?token=" + encodeURIComponent(getToken()), true);
+  xhr.upload.onprogress = (ev) => {
+    if (ev.lengthComputable) {
+      const pct = Math.min(99, Math.round((ev.loaded / ev.total) * 100));
+      if (fill) fill.style.width = pct + "%";
+      showFsAlert("warn", "正在上传 " + file.name + " · " + pct + "%", formatBytes(ev.loaded) + " / " + formatBytes(ev.total), false);
+    }
+  };
+  xhr.onload = () => {
+    if (btn) { btn.disabled = false; btn.innerText = "上传到 LittleFS"; }
+    try {
+      const d = JSON.parse(xhr.responseText);
+      if (xhr.status === 200 && d.ok) {
+        if (fill) fill.style.width = "100%";
+        const costSec = ((Date.now() - startedAt) / 1000).toFixed(2);
+        const isIndex = String(d.path || file.name || "").toLowerCase().endsWith("index.html");
+        showFsAlert(
+          "ok",
+          "✓ 上传成功：" + (d.path || file.name),
+          "已写入 " + formatBytes(d.size || file.size) + "（耗时 " + costSec + "s · " + new Date().toLocaleTimeString() + "）。" + (isIndex ? (IS_LOCAL ? "点击右侧按钮立即刷新生效。" : "刷新设备内置页即可生效。") : ""),
+          isIndex && IS_LOCAL
+        );
         log("LittleFS 上传成功：" + d.path + " (" + formatBytes(d.size) + ")");
         refreshFsList();
       } else {
-        if (st) st.innerText = "上传失败：" + d.msg;
+        showFsAlert("err", "上传失败", d.msg || ("HTTP " + xhr.status), false);
       }
-    })
-    .catch((e) => { if (st) st.innerText = "上传网络错误：" + e.message; });
+    } catch (_) {
+      showFsAlert("err", "上传响应异常", "HTTP " + xhr.status, false);
+    }
+  };
+  xhr.onerror = () => {
+    if (btn) { btn.disabled = false; btn.innerText = "上传到 LittleFS"; }
+    showFsAlert("err", "上传网络错误", "请确认与开发板在同一局域网（公网 HTTPS 需在网站设置放行不安全内容或改用内置页）。", false);
+  };
+  const fd = new FormData();
+  fd.append("file", file, file.name);
+  xhr.send(fd);
 }
 
 // ===================== Incoming Device JSON Handler =====================
@@ -3705,6 +5515,10 @@ function onDeviceMessage(obj) {
     if (obj.webhookUrl !== undefined) setValIdle("webhookUrl", obj.webhookUrl);
     if (obj.webhookBody !== undefined) setValIdle("webhookBody", obj.webhookBody);
     if (obj.buttonShortAction) setValIdle("buttonShortAction", obj.buttonShortAction);
+    if (obj.encPass && !getEncPassword()) {
+      setEncPassword(obj.encPass, true);
+      if ($("encSyncHint")) $("encSyncHint").innerText = "已从板子自动同步密码";
+    }
     syncSpeedPresetFromInputs();
 
     if (isDeviceBusy && (obj.typingState === "typing" || obj.typingState === "macro")) {
@@ -3788,9 +5602,16 @@ window.addEventListener("DOMContentLoaded", () => {
   }
 
   loadDraft(false);
+  initEncAndDecryptUi();
+  initDropUi();
   const savedIp = localStorage.getItem(IP_KEY);
   if (savedIp && $("wifiDeviceIp") && !$("wifiDeviceIp").value.trim()) $("wifiDeviceIp").value = savedIp;
   initTouchpad();
+
+  if (window.location.hash === "#decrypt" || window.location.search.includes("decrypt")) {
+    showPage("decrypt");
+    setTimeout(() => focusDecryptInput(), 60);
+  }
 
   const taEl = $("text");
   if (taEl) {
@@ -3812,7 +5633,8 @@ window.addEventListener("DOMContentLoaded", () => {
       if (id === "speedPreset") { applySpeedPreset(); if (b64SourceFile) refreshBase64FromSourceFile(); }
       else {
         if (id === "sendContentMode") updateBase64BoxVisibility();
-        if ((id === "b64DecodeTarget" || id === "b64AutoGzip") && b64SourceFile) refreshBase64FromSourceFile();
+        if (id === "sgboxProtectMode") updateEncBarUi();
+        if ((id === "sendContentMode" || id === "sgboxProtectMode" || id === "b64DecodeTarget" || id === "b64AutoGzip") && b64SourceFile) refreshBase64FromSourceFile();
         saveDraft(false);
         updateCounterAndPreview();
       }
@@ -3852,7 +5674,688 @@ window.addEventListener("DOMContentLoaded", () => {
   }
 });
 
-window.addEventListener("beforeunload", () => saveDraft(false));
+window.addEventListener("beforeunload", () => {
+  saveDraft(false);
+  if (dropClient && dropClient.active && dropClient.linkMode === "ws" && dropClient.ws) {
+    try { dropClient.ws.close(); } catch (_) {}
+  }
+});
+
+// ===================== AES-256-GCM Encryption Password Sync & Offline Decrypt Tab =====================
+let lastDecodedResult = null;
+let decAutoTimer = null;
+
+function togglePassVis(inputId, btn) {
+  const el = $(inputId);
+  if (!el) return;
+  const show = el.type === "password";
+  el.type = show ? "text" : "password";
+  if (btn) btn.innerText = show ? "隐藏" : "显示";
+}
+
+function getEncPassword() {
+  return ($("encPasswordInput")?.value || "").trim();
+}
+
+function setEncPassword(val, syncStorage = true) {
+  const v = String(val || "");
+  if ($("encPasswordInput") && $("encPasswordInput").value !== v) $("encPasswordInput").value = v;
+  if ($("decPasswordInput") && $("decPasswordInput").value !== v) $("decPasswordInput").value = v;
+  if (syncStorage) {
+    const remember = $("encRememberLocal") ? $("encRememberLocal").checked : true;
+    if (remember && v) localStorage.setItem(ENC_PASS_KEY, v);
+    else if (!remember || !v) localStorage.removeItem(ENC_PASS_KEY);
+  }
+}
+
+function updateEncBarUi() {
+  const showEncRow = isSgboxEncryptedMode();
+  $("encConfigRow")?.classList.toggle("hidden", !showEncRow);
+  const eng = sgCryptoEngineName();
+  if ($("encEngineBadge")) $("encEngineBadge").innerText = eng;
+  if ($("decEngineBadge")) $("decEngineBadge").innerText = "离线可用 · " + eng;
+}
+
+async function saveEncPassToDevice() {
+  const pass = getEncPassword();
+  if (!isCurrentConnected()) { alert("请先连接开发板（USB / BLE / Wi-Fi）"); return; }
+  if (!pass && !confirm("密码为空，确认清空保存在 SG-DUCK 板子里的加密密码？")) return;
+  try {
+    const res = await sendMessage({ type: "settings", encPass: pass });
+    if (res && res.ok === false) throw new Error(res.msg || "error");
+    if ($("encSyncHint")) $("encSyncHint").innerText = pass ? "已存入 SG-DUCK NVS" : "已清空板载密码";
+    log(pass ? "已将 SGBOX 加密密码同步保存到 SG-DUCK NVS" : "已清空 SG-DUCK 板载加密密码");
+  } catch (e) {
+    if ($("encSyncHint")) $("encSyncHint").innerText = "同步失败：" + e.message;
+    log("保存加密密码到板子失败：" + e.message);
+  }
+}
+
+async function pullEncPassFromDevice() {
+  if (!isCurrentConnected()) { alert("请先连接开发板（USB / BLE / Wi-Fi）"); return; }
+  try {
+    const res = await sendMessage({ type: "status" });
+    if (res && typeof res.encPass === "string" && res.encPass.length > 0) {
+      setEncPassword(res.encPass, true);
+      if ($("encSyncHint")) $("encSyncHint").innerText = "已从板子拉取密码";
+      log("已从 SG-DUCK NVS 读取加密密码");
+      updateCounterAndPreview();
+    } else {
+      if ($("encSyncHint")) $("encSyncHint").innerText = "板子上尚未保存密码";
+      log("SG-DUCK NVS 中未保存加密密码");
+    }
+  } catch (e) {
+    if ($("encSyncHint")) $("encSyncHint").innerText = "读取失败：" + e.message;
+    log("读取板载加密密码失败：" + e.message);
+  }
+}
+
+function showDecAlert(cls, title, text) {
+  const box = $("decAlert");
+  if (!box) return;
+  if (!cls) { box.classList.add("hidden"); return; }
+  box.className = "alert " + cls;
+  if ($("decAlertTitle")) $("decAlertTitle").innerText = title || "";
+  if ($("decAlertText")) $("decAlertText").innerText = text || "";
+}
+
+function toggleL25FocusMode(force) {
+  const next = typeof force === "boolean" ? force : !document.body.classList.contains("l25-focus");
+  document.body.classList.toggle("l25-focus", next);
+  $("l25ExitBar")?.classList.toggle("hidden", !next);
+  if ($("l25FocusBtn")) $("l25FocusBtn").innerText = next ? "退出纯净模式" : "纯净接收模式 (L25)";
+  if (next) {
+    showPage("decrypt");
+    focusDecryptInput();
+  }
+}
+
+function focusDecryptInput() {
+  const el = $("decInput");
+  if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+}
+
+function clearDecryptBox() {
+  if ($("decInput")) $("decInput").value = "";
+  lastDecodedResult = null;
+  $("decResultCard")?.classList.add("hidden");
+  showDecAlert("", "", "");
+  if ($("decStateBadge")) { $("decStateBadge").innerText = "等待输入"; $("decStateBadge").className = "badge"; }
+  if ($("decInputMeta")) $("decInputMeta").innerText = "0 字符 · 拷贝本页面 index.html 到 L25 后可直接离线打开（支持 index.html#decrypt 直达本页）";
+  focusDecryptInput();
+}
+
+function handleDecryptInputChange() {
+  const raw = $("decInput")?.value || "";
+  const det = sgboxDetect(raw);
+  let stateText = "等待输入";
+  let stateCls = "badge";
+  if (raw.trim().length > 0) {
+    if (det.type === "sgbox") {
+      if (!det.complete) {
+        stateText = "正在接收 SGBOX...";
+        stateCls = "badge warn";
+      } else {
+        stateText = det.encrypted ? "完整 SGBOX 密文" : "完整 SGBOX 明文包";
+        stateCls = "badge ok";
+      }
+    } else if (det.type === "transfer_txt") {
+      stateText = "检测到 transfer_txt";
+      stateCls = "badge ok";
+    } else {
+      stateText = "Base64 内容";
+      stateCls = "badge";
+    }
+  }
+  if ($("decStateBadge")) { $("decStateBadge").innerText = stateText; $("decStateBadge").className = stateCls; }
+  if ($("decInputMeta")) $("decInputMeta").innerText = raw.length + " 字符 · " + stateText;
+
+  if (decAutoTimer) { clearTimeout(decAutoTimer); decAutoTimer = null; }
+  if ($("decAutoDecode")?.checked && det.type === "sgbox" && det.complete) {
+    decAutoTimer = setTimeout(() => runDecrypt(true), 180);
+  }
+}
+
+async function runDecrypt(isAuto = false) {
+  const raw = $("decInput")?.value || "";
+  if (!raw.trim()) {
+    if (!isAuto) showDecAlert("warn", "接收区为空", "请先敲入或粘贴 SGBOX 密文 / Base64 内容。");
+    return;
+  }
+  const pass = ($("decPasswordInput")?.value || "").trim();
+  try {
+    if ($("decStateBadge")) { $("decStateBadge").innerText = "正在解密..."; $("decStateBadge").className = "badge warn"; }
+    const res = await sgboxUnpack(raw, pass);
+    lastDecodedResult = res;
+
+    $("decResultCard")?.classList.remove("hidden");
+    if ($("decResName")) $("decResName").innerText = res.name;
+    if ($("decResSize")) $("decResSize").innerText = formatBytes(res.size);
+    const flagParts = [];
+    if (res.encrypted) flagParts.push("AES-256-GCM 已认证");
+    if (res.gzipped) flagParts.push("gzip 已解压");
+    if (!flagParts.length) flagParts.push(res.format.toUpperCase());
+    if ($("decResFlags")) {
+      $("decResFlags").innerText = flagParts.join(" · ");
+      $("decResFlags").className = "badge " + (res.encrypted ? "ok" : "");
+    }
+    if ($("decResSha")) {
+      $("decResSha").innerText = res.shaOk ? ("SHA256 OK · " + res.sha256.slice(0, 10)) : "SHA256 校验失败!";
+      $("decResSha").className = "badge " + (res.shaOk ? "ok" : "warn");
+    }
+
+    const isTextView = res.textPreview !== null;
+    $("decTextPreview")?.classList.toggle("hidden", !isTextView);
+    $("decCopyTextBtn")?.classList.toggle("hidden", !isTextView);
+    $("decSendToWorkBtn")?.classList.toggle("hidden", !isTextView);
+    $("decBinaryNote")?.classList.toggle("hidden", isTextView);
+    if (isTextView && $("decTextPreview")) $("decTextPreview").textContent = res.textPreview;
+
+    if ($("decStateBadge")) { $("decStateBadge").innerText = res.shaOk ? "解密还原成功" : "校验异常"; $("decStateBadge").className = "badge " + (res.shaOk ? "ok" : "warn"); }
+    if (!res.shaOk) {
+      showDecAlert("warn", "SHA-256 校验不一致", "期望 " + res.expectedSha256.slice(0, 16) + "...，实际 " + res.sha256.slice(0, 16) + "...（可能敲字漏字符）。");
+    } else {
+      showDecAlert("ok", (res.encrypted ? "AES-256-GCM 解密成功" : "解码成功"), "已还原：" + res.name + " (" + formatBytes(res.size) + ")" + (res.gzipped ? "，已自动解压 gzip" : "") + "。");
+    }
+
+    if (isAuto && $("decAutoDownload")?.checked && res.shaOk && res.kind === "file") {
+      downloadDecodedFile();
+    }
+  } catch (e) {
+    lastDecodedResult = null;
+    $("decResultCard")?.classList.add("hidden");
+    if ($("decStateBadge")) { $("decStateBadge").innerText = e.code === "NEED_PASSWORD" ? "需要密码" : "解密失败"; $("decStateBadge").className = "badge warn"; }
+    if (e.code === "NEED_PASSWORD") {
+      showDecAlert("warn", "需要输入解密密码", "已接收到完整 AES-256-GCM 密文，请在上方填入密码后点击「立即解密 / 解码」。");
+      $("decPasswordInput")?.focus();
+    } else {
+      showDecAlert("err", "解密 / 解码失败", e.message);
+    }
+  }
+}
+
+function downloadDecodedFile() {
+  if (!lastDecodedResult) return;
+  const blob = new Blob([lastDecodedResult.bytes], { type: "application/octet-stream" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = lastDecodedResult.name || "sg_decoded.bin";
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1500);
+}
+
+async function copyDecodedText() {
+  if (!lastDecodedResult || lastDecodedResult.textPreview === null) return;
+  try {
+    await navigator.clipboard.writeText(lastDecodedResult.textPreview);
+    showDecAlert("ok", "已复制明文", "明文内容已复制到剪贴板。");
+  } catch (e) {
+    showDecAlert("err", "复制失败", e.message);
+  }
+}
+
+function sendDecodedToWorkspace() {
+  if (!lastDecodedResult || lastDecodedResult.textPreview === null) return;
+  $("text").value = lastDecodedResult.textPreview;
+  if ($("sendContentMode")) $("sendContentMode").value = "text";
+  updateBase64BoxVisibility();
+  saveDraft(false);
+  updateCounterAndPreview();
+  toggleL25FocusMode(false);
+  showPage("workspace");
+}
+
+async function encryptFromDecryptBox() {
+  const raw = $("decInput")?.value || "";
+  if (!raw.length) { showDecAlert("warn", "内容为空", "请先在下方输入要加密的文本。"); return; }
+  const pass = ($("decPasswordInput")?.value || "").trim();
+  if (!pass) {
+    showDecAlert("warn", "缺少密码", "请先在上方密码框输入加密密码。");
+    $("decPasswordInput")?.focus();
+    return;
+  }
+  try {
+    const bytes = new TextEncoder().encode(raw);
+    const packed = await sgboxPack({ bytes, name: "message.txt", kind: "text", autoGzip: true, encrypt: true, password: pass });
+    $("decInput").value = packed.text;
+    handleDecryptInputChange();
+    showDecAlert("ok", "已生成 AES-256-GCM 密文", "SGBOX 密文长度 " + packed.text.length + " 字符（原文 " + formatBytes(packed.rawSize) + (packed.gzipped ? "，已 gzip 压缩" : "") + "）。");
+  } catch (e) {
+    showDecAlert("err", "加密失败", e.message);
+  }
+}
+
+function initEncAndDecryptUi() {
+  const savedRemember = localStorage.getItem(ENC_REMEMBER_KEY);
+  const remember = savedRemember === null ? true : savedRemember === "1";
+  if ($("encRememberLocal")) $("encRememberLocal").checked = remember;
+  const savedPass = remember ? (localStorage.getItem(ENC_PASS_KEY) || "") : "";
+  if (savedPass) setEncPassword(savedPass, false);
+
+  $("encPasswordInput")?.addEventListener("input", () => {
+    setEncPassword($("encPasswordInput").value, true);
+    updateCounterAndPreview();
+  });
+  $("decPasswordInput")?.addEventListener("input", () => {
+    setEncPassword($("decPasswordInput").value, true);
+  });
+  $("decPasswordInput")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); runDecrypt(false); }
+  });
+  $("encRememberLocal")?.addEventListener("change", () => {
+    const chk = !!$("encRememberLocal").checked;
+    localStorage.setItem(ENC_REMEMBER_KEY, chk ? "1" : "0");
+    if (chk) {
+      const p = getEncPassword();
+      if (p) localStorage.setItem(ENC_PASS_KEY, p);
+    } else {
+      localStorage.removeItem(ENC_PASS_KEY);
+    }
+  });
+
+  const decEl = $("decInput");
+  if (decEl) {
+    decEl.addEventListener("input", handleDecryptInputChange);
+    ["dragenter", "dragover"].forEach((ev) => decEl.addEventListener(ev, (e) => { e.preventDefault(); decEl.style.borderColor = "var(--primary)"; }));
+    ["dragleave", "drop"].forEach((ev) => decEl.addEventListener(ev, (e) => { e.preventDefault(); decEl.style.borderColor = "var(--border)"; }));
+    decEl.addEventListener("drop", async (e) => {
+      const f = e.dataTransfer?.files?.[0];
+      if (!f) return;
+      if (f.size <= 2 * 1024 * 1024) {
+        decEl.value = await f.text();
+        handleDecryptInputChange();
+        if ($("decAutoDecode")?.checked) runDecrypt(true);
+      }
+    });
+  }
+  updateEncBarUi();
+}
+
+// ===================== Web-Native SG-Drop Tab Controller =====================
+let dropClient = null;
+let dropPollTimer = null;
+let dropState = { rev: 0, me: null, peer: null, inboxDir: "", items: [] };
+let dropTransferring = false;
+let dropCancelFlag = false;
+let dropSeenIncoming = new Set();
+let dropInitializedList = false;
+
+function showDropAlert(cls, title, text) {
+  const box = $("dropAlert");
+  if (!box) return;
+  if (!cls) { box.classList.add("hidden"); return; }
+  box.className = "alert " + cls;
+  if ($("dropAlertTitle")) $("dropAlertTitle").innerText = title || "";
+  if ($("dropAlertText")) $("dropAlertText").innerText = text || "";
+}
+
+function setDropProgress(visible, name, pct, speedText) {
+  const box = $("dropProgBox");
+  if (!box) return;
+  box.classList.toggle("hidden", !visible);
+  if (!visible) return;
+  if ($("dropProgName")) $("dropProgName").innerText = name || "传输中...";
+  if ($("dropProgFill")) $("dropProgFill").style.width = Math.max(0, Math.min(100, pct || 0)) + "%";
+  if ($("dropProgPct")) $("dropProgPct").innerText = Math.round(pct || 0) + "%";
+  if ($("dropProgSpeed")) $("dropProgSpeed").innerText = speedText || "";
+}
+
+function onDropStateChange(connected, mode) {
+  $("dropTabDot")?.classList.toggle("hidden", !connected);
+  $("dropConnectBtn")?.classList.toggle("hidden", connected);
+  $("dropDisconnectBtn")?.classList.toggle("hidden", !connected);
+  if ($("dropSendTextBtn")) $("dropSendTextBtn").disabled = !connected;
+  if ($("dropRefreshBtn")) $("dropRefreshBtn").disabled = !connected;
+  if ($("dropClearBtn")) $("dropClearBtn").disabled = !connected;
+  if ($("dropConnBadge")) {
+    $("dropConnBadge").innerText = connected ? ("已连接 · " + String(mode || "").toUpperCase()) : "未连接";
+    $("dropConnBadge").className = "badge " + (connected ? "ok" : "");
+  }
+  if (!connected) {
+    if (dropPollTimer) { clearInterval(dropPollTimer); dropPollTimer = null; }
+    if ($("dropPeerBadge")) { $("dropPeerBadge").innerText = "对端离线"; $("dropPeerBadge").className = "badge"; }
+    if ($("dropInboxHint")) $("dropInboxHint").innerText = "目标机收件箱：未连接";
+    setDropProgress(false);
+  }
+  refreshUiState();
+}
+
+function updateDropUiGuards(connected) {
+  const mode = IS_LOCAL ? "wifi" : currentMode;
+  if ($("dropUsbBaud")) $("dropUsbBaud").classList.toggle("hidden", mode !== "usb");
+  if ($("dropConnectBtn") && !(dropClient && dropClient.connected)) {
+    const labelMap = { ble: "经 BLE 5.0 连接互传（并发）", usb: "经 USB 串口连接互传（免脚本）", wifi: "经 Wi-Fi WS 连接互传（并发）" };
+    $("dropConnectBtn").innerText = labelMap[mode] || "连接互传通道";
+    $("dropConnectBtn").disabled = !connected;
+  }
+  if ($("dropDisconnectBtn") && dropClient && dropClient.connected) {
+    $("dropDisconnectBtn").innerText = dropClient.linkMode === "usb" ? "断开并恢复 USB 控板" : "断开互传";
+  }
+}
+
+async function dropConnect() {
+  if (!isCurrentConnected()) {
+    showDropAlert("warn", "请先连接开发板", "请先在顶部连接 USB 串口、BLE 5.0 或 Wi-Fi 开发板。");
+    return;
+  }
+  const mode = (IS_LOCAL || currentMode === "wifi") ? "ws" : currentMode;
+  const baud = Number($("dropUsbBaud")?.value || 921600);
+  if ($("dropConnectBtn")) $("dropConnectBtn").disabled = true;
+  showDropAlert("warn", "正在建立 SG-Drop 通道 (" + mode.toUpperCase() + ")", "正在通知开发板进入透传并与目标机握手...");
+  try {
+    await dropClient.connect(mode, baud);
+    const info = await dropClient.fetchInfo();
+    dropState.rev = info.rev || 0;
+    dropState.me = info.me || null;
+    dropState.peer = info.peer || null;
+    dropState.inboxDir = info.inboxDir || "";
+    dropState.items = Array.isArray(info.items) ? info.items : [];
+    dropInitializedList = false;
+    dropSeenIncoming.clear();
+    renderDropItems();
+    dropInitializedList = true;
+
+    const note = mode === "usb"
+      ? "USB 串口已切换 921600 bps 透传（互传完毕点「断开并恢复 USB 控板」即可秒回控制模式）。"
+      : (mode === "ble" ? "BLE 5.0 独立特征值并发运行中，可同时切回工作台使用 HID 键鼠/宏。" : "Wi-Fi WebSocket /bridge 并发运行中，可同时切回工作台使用 HID 键鼠/宏。");
+    showDropAlert("ok", "SG-Drop 已就绪 (" + mode.toUpperCase() + ")", note);
+    dropStartPoll();
+  } catch (e) {
+    showDropAlert("err", "连接 SG-Drop 失败", e.message);
+    onDropStateChange(false, mode);
+  }
+}
+
+async function dropDisconnect() {
+  if (!dropClient) return;
+  showDropAlert("warn", "正在断开 SG-Drop...", "正在释放透传通道...");
+  await dropClient.disconnect(true);
+  showDropAlert("ok", "已断开 SG-Drop", "透传通道已安全关闭。");
+}
+
+function dropStartPoll() {
+  if (dropPollTimer) clearInterval(dropPollTimer);
+  let busy = false;
+  dropPollTimer = setInterval(async () => {
+    if (busy || dropTransferring || !dropClient || !dropClient.connected) return;
+    busy = true;
+    try {
+      const p = await dropClient.poll(dropState.rev);
+      if (dropState.peer) dropState.peer.online = !!p.peerOnline;
+      if ($("dropPeerBadge")) {
+        const pn = dropState.peer?.name || "目标机";
+        $("dropPeerBadge").innerText = p.peerOnline ? (pn + " · 在线") : (pn + " · 待机");
+        $("dropPeerBadge").className = "badge " + (p.peerOnline ? "ok" : "");
+      }
+      if (p.changed) {
+        dropState.rev = p.rev || dropState.rev;
+        dropState.items = Array.isArray(p.items) ? p.items : [];
+        renderDropItems();
+      }
+    } catch (_) {
+    } finally {
+      busy = false;
+    }
+  }, 2200);
+}
+
+async function dropManualRefresh() {
+  if (!dropClient || !dropClient.connected) return;
+  try {
+    const info = await dropClient.fetchInfo();
+    dropState.rev = info.rev || 0;
+    dropState.me = info.me || null;
+    dropState.peer = info.peer || null;
+    dropState.inboxDir = info.inboxDir || "";
+    dropState.items = Array.isArray(info.items) ? info.items : [];
+    renderDropItems();
+  } catch (e) {
+    showDropAlert("err", "刷新失败", e.message);
+  }
+}
+
+function renderDropItems() {
+  const peerName = dropState.peer?.name || "目标机";
+  if ($("dropTargetName")) $("dropTargetName").innerText = "目标：" + peerName;
+  if ($("dropPeerBadge")) {
+    const on = !!dropState.peer?.online;
+    $("dropPeerBadge").innerText = on ? (peerName + " · 在线") : (peerName + " · 待机");
+    $("dropPeerBadge").className = "badge " + (on ? "ok" : "");
+  }
+  if ($("dropInboxHint")) $("dropInboxHint").innerText = "目标机收件箱：" + (dropState.inboxDir || "--");
+  const items = dropState.items || [];
+  if ($("dropCountBadge")) $("dropCountBadge").innerText = String(items.length);
+
+  const list = $("dropItemList");
+  if (!list) return;
+  if (!items.length) {
+    list.innerHTML = '<div class="muted" style="text-align:center;padding:36px 12px">暂无传输记录。拖入文件或发送文字，目标机网页将同步收到。</div>';
+    return;
+  }
+
+  const myRole = dropState.me?.role || "remote";
+  const autoSave = !!$("dropAutoSaveChk")?.checked;
+  const toAutoDownload = [];
+
+  list.innerHTML = items.map((it) => {
+    const incoming = it.fromRole !== myRole;
+    if (incoming && it.kind === "file") {
+      if (!dropSeenIncoming.has(it.id)) {
+        dropSeenIncoming.add(it.id);
+        if (dropInitializedList && autoSave) toAutoDownload.push(it);
+      }
+    }
+    const dirLabel = incoming ? ("来自 " + (it.fromName || peerName)) : ("发往 " + (it.toName || peerName));
+    const ts = it.createdAt ? new Date(it.createdAt * 1000).toLocaleTimeString() : "";
+    if (it.kind === "text") {
+      return `
+        <div class="drop-item ${incoming ? "in" : "out"}">
+          <div class="row-between">
+            <span class="badge ${incoming ? "ok" : ""}">${escapeHtml(dirLabel)} · 文字</span>
+            <span class="muted">${escapeHtml(ts)}</span>
+          </div>
+          <div class="drop-item-text">${escapeHtml(it.text || "")}</div>
+          <div class="actions" style="margin-top:6px">
+            <button class="btn btn-secondary btn-xs" onclick="dropCopyText('${escapeHtml(it.id)}')">复制文字</button>
+            <button class="btn btn-ghost btn-xs" onclick="dropDeleteItem('${escapeHtml(it.id)}')">删除</button>
+          </div>
+        </div>`;
+    }
+    return `
+      <div class="drop-item ${incoming ? "in" : "out"}">
+        <div class="row-between">
+          <span class="badge ${incoming ? "ok" : ""}">${escapeHtml(dirLabel)} · 文件</span>
+          <span class="muted">${escapeHtml(ts)}</span>
+        </div>
+        <div style="font-weight:700;margin-top:5px;word-break:break-all">📄 ${escapeHtml(it.filename || "file.bin")}</div>
+        <div class="muted" style="margin-top:2px">${formatBytes(Number(it.size || 0))}${it.sha256 ? (" · SHA256 " + escapeHtml(String(it.sha256).slice(0, 12))) : ""}</div>
+        <div class="actions" style="margin-top:8px">
+          <button class="btn btn-primary btn-xs" onclick="dropDownloadItem('${escapeHtml(it.id)}')">保存到本机</button>
+          <button class="btn btn-ghost btn-xs" onclick="dropDeleteItem('${escapeHtml(it.id)}')">删除</button>
+        </div>
+      </div>`;
+  }).join("");
+
+  if (toAutoDownload.length && !dropTransferring) {
+    (async () => {
+      for (const item of toAutoDownload) {
+        if (!dropClient || !dropClient.connected) break;
+        await dropDownloadItem(item.id);
+      }
+    })();
+  }
+}
+
+function dropCancelTransfer() {
+  dropCancelFlag = true;
+}
+
+async function dropUploadFiles(fileList) {
+  if (!dropClient || !dropClient.connected) {
+    showDropAlert("warn", "请先连接 SG-Drop", "点击上方「连接互传通道」后再拖入或选择文件。");
+    return;
+  }
+  const files = Array.from(fileList || []).filter((f) => f && f.size >= 0);
+  if (!files.length) return;
+  if (dropTransferring) { showDropAlert("warn", "正在传输中", "请等待当前任务完成或先点击取消。"); return; }
+
+  dropTransferring = true;
+  dropCancelFlag = false;
+  try {
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i];
+      if (dropCancelFlag) break;
+      const prefix = files.length > 1 ? ("[" + (i + 1) + "/" + files.length + "] ") : "";
+      setDropProgress(true, "发送 " + prefix + f.name, 0, "准备中...");
+      await dropClient.uploadFile(f, {
+        onProgress: (pct, speed) => setDropProgress(true, "发送 " + prefix + f.name, pct, speed),
+        isCancelled: () => dropCancelFlag
+      });
+      log("SG-Drop 已发送文件：" + f.name + " (" + formatBytes(f.size) + ")");
+    }
+    setDropProgress(false);
+    await dropManualRefresh();
+    showDropAlert("ok", "文件发送完成", "目标机已接收并完成 SHA-256 校验落盘。");
+  } catch (e) {
+    setDropProgress(false);
+    showDropAlert(e.message.includes("取消") ? "warn" : "err", "文件发送中止", e.message);
+  } finally {
+    dropTransferring = false;
+    dropCancelFlag = false;
+  }
+}
+
+async function dropDownloadItem(id) {
+  if (!dropClient || !dropClient.connected) return;
+  const it = (dropState.items || []).find((x) => x.id === id);
+  if (!it) return;
+  if (dropTransferring) { showDropAlert("warn", "正在传输中", "请等待当前传输完成后再下载。"); return; }
+
+  dropTransferring = true;
+  dropCancelFlag = false;
+  setDropProgress(true, "下载 " + (it.filename || "file.bin"), 0, "连接目标机...");
+  try {
+    const bytes = await dropClient.downloadItem(it, {
+      onProgress: (pct, speed) => setDropProgress(true, "下载 " + (it.filename || "file.bin"), pct, speed),
+      isCancelled: () => dropCancelFlag
+    });
+    const blob = new Blob([bytes], { type: "application/octet-stream" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = it.filename || "sg_drop_file.bin";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+    setDropProgress(false);
+    log("SG-Drop 已下载文件：" + (it.filename || "file.bin") + " (" + formatBytes(bytes.length) + ")");
+  } catch (e) {
+    setDropProgress(false);
+    showDropAlert(e.message.includes("取消") ? "warn" : "err", "下载失败", e.message);
+  } finally {
+    dropTransferring = false;
+    dropCancelFlag = false;
+  }
+}
+
+async function dropSendText() {
+  if (!dropClient || !dropClient.connected) return;
+  const el = $("dropTextInput");
+  const txt = (el?.value || "").trim();
+  if (!txt) return;
+  try {
+    await dropClient.sendText(txt);
+    if (el) el.value = "";
+    await dropManualRefresh();
+    log("SG-Drop 已发送文字 (" + txt.length + " 字符)");
+  } catch (e) {
+    showDropAlert("err", "发送文字失败", e.message);
+  }
+}
+
+async function dropCopyText(id) {
+  const it = (dropState.items || []).find((x) => x.id === id);
+  if (!it || !it.text) return;
+  try {
+    await navigator.clipboard.writeText(it.text);
+    showDropAlert("ok", "已复制", "已复制到剪贴板。");
+  } catch (e) {
+    showDropAlert("err", "复制失败", e.message);
+  }
+}
+
+async function dropDeleteItem(id) {
+  if (!dropClient || !dropClient.connected) return;
+  try {
+    await dropClient.deleteItem(id);
+    await dropManualRefresh();
+  } catch (e) {
+    showDropAlert("err", "删除失败", e.message);
+  }
+}
+
+async function dropClearAll() {
+  if (!dropClient || !dropClient.connected) return;
+  if (!confirm("确认清空双方互传记录？")) return;
+  try {
+    await dropClient.clearItems();
+    await dropManualRefresh();
+  } catch (e) {
+    showDropAlert("err", "清空失败", e.message);
+  }
+}
+
+function initDropUi() {
+  dropClient = new SgDropClient({
+    usbTx,
+    bleTx,
+    wifiTx,
+    onLog: log,
+    onStateChange: onDropStateChange
+  });
+  if ($("dropAutoSaveChk")) {
+    $("dropAutoSaveChk").checked = localStorage.getItem(DROP_AUTOSAVE_KEY) === "1";
+    $("dropAutoSaveChk").addEventListener("change", () => {
+      localStorage.setItem(DROP_AUTOSAVE_KEY, $("dropAutoSaveChk").checked ? "1" : "0");
+    });
+  }
+  const dz = $("dropZone");
+  if (dz) {
+    ["dragenter", "dragover"].forEach((ev) => dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.add("drag-over"); }));
+    ["dragleave", "drop"].forEach((ev) => dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.remove("drag-over"); }));
+    dz.addEventListener("drop", (e) => {
+      if (e.dataTransfer?.files?.length) dropUploadFiles(e.dataTransfer.files);
+    });
+  }
+  $("dropTextInput")?.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+      e.preventDefault();
+      dropSendText();
+    }
+  });
+  window.addEventListener("paste", (e) => {
+    if (!$("page-drop")?.classList.contains("active")) return;
+    if (!dropClient || !dropClient.connected) return;
+    const files = [];
+    for (const item of (e.clipboardData?.items || [])) {
+      if (item.kind === "file") {
+        const f = item.getAsFile();
+        if (f) {
+          const name = f.name && f.name !== "image.png" ? f.name : ("screenshot_" + Date.now() + ".png");
+          files.push(new File([f], name, { type: f.type || "application/octet-stream" }));
+        }
+      }
+    }
+    if (files.length) {
+      e.preventDefault();
+      dropUploadFiles(files);
+    }
+  });
+}
 
   </script>
 </body>

@@ -3,6 +3,8 @@ const PREFERRED_USB_VIDS = [0x1A86, 0x303A, 0x10C4, 0x0403];
 const BLE_SERVICE_UUID = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
 const BLE_CHAR_RX_UUID = "6e400002-b5a3-f393-e0a9-e50e24dcca9e";
 const BLE_CHAR_TX_UUID = "6e400003-b5a3-f393-e0a9-e50e24dcca9e";
+const BLE_BRIDGE_RX_UUID = "6e400004-b5a3-f393-e0a9-e50e24dcca9e";
+const BLE_BRIDGE_TX_UUID = "6e400005-b5a3-f393-e0a9-e50e24dcca9e";
 
 class JsonStreamFramer {
   constructor(onJson, onLog) {
@@ -100,6 +102,10 @@ class UsbTransport {
     this.writer = null;
     this.reader = null;
     this.reading = false;
+    this.rawBridgeMode = false;
+    this.onRawBridgeBytes = null;
+    this.onBridgeDisconnected = null;
+    this._rawWriteChain = Promise.resolve();
     this.onMessage = onMessage;
     this.onState = onState;
     this.onLog = onLog;
@@ -110,10 +116,12 @@ class UsbTransport {
     }, onLog);
     this._onDisconnect = () => {
       this.onLog("检测到 USB 串口物理断开");
+      if (this.rawBridgeMode && this.onBridgeDisconnected) this.onBridgeDisconnected();
       this.disconnect(true);
     };
   }
   get connected() { return !!this.writer; }
+  get bridgeActive() { return this.rawBridgeMode && !!this.writer; }
   async openPort(selected, label) {
     if (this.port) await this.disconnect(true);
     this.port = selected;
@@ -171,6 +179,9 @@ class UsbTransport {
   }
   async disconnect(silent) {
     this.reading = false;
+    this.rawBridgeMode = false;
+    this.onRawBridgeBytes = null;
+    this._rawWriteChain = Promise.resolve();
     this.queue.clear("USB 串口已断开");
     if (this.port) { try { this.port.removeEventListener("disconnect", this._onDisconnect); } catch (_) {} }
     if (this.reader) { try { await this.reader.cancel(); } catch (_) {} this.reader = null; }
@@ -183,6 +194,78 @@ class UsbTransport {
     this.framer.reset();
     this.onState(false, "usb");
     if (!silent) this.onLog("USB 串口已断开");
+  }
+  async enterRawBridge(baud, onBytes) {
+    if (!this.port || !this.writer) throw new Error("请先连接 USB 串口");
+    const savedPort = this.port;
+    this.reading = false;
+    this.queue.clear("已切换至 USB SG-Drop 透传");
+    if (this.reader) { try { await this.reader.cancel(); } catch (_) {} this.reader = null; }
+    if (this.writer) { try { this.writer.releaseLock(); } catch (_) {} this.writer = null; }
+    try { await savedPort.close(); } catch (_) {}
+    await new Promise((r) => setTimeout(r, 80));
+    await savedPort.open({ baudRate: Number(baud) || 921600 });
+    try { await savedPort.setSignals({ dataTerminalReady: false, requestToSend: false }); } catch (_) {}
+    this.port = savedPort;
+    this.rawBridgeMode = true;
+    this.onRawBridgeBytes = onBytes;
+    this._rawWriteChain = Promise.resolve();
+    this.writer = savedPort.writable.getWriter();
+    this.reading = true;
+    this._rawReadLoop();
+    this.onLog("USB 串口已无缝切换至 " + (Number(baud) || 921600) + " bps 透传模式");
+  }
+  async _rawReadLoop() {
+    try {
+      this.reader = this.port.readable.getReader();
+      while (this.reading && this.rawBridgeMode) {
+        const { value, done } = await this.reader.read();
+        if (done) break;
+        if (value && value.length && this.onRawBridgeBytes) {
+          this.onRawBridgeBytes(new Uint8Array(value));
+        }
+      }
+    } catch (e) {
+      if (this.reading && this.rawBridgeMode) this.onLog("USB 透传读取异常：" + e.message);
+    } finally {
+      try { if (this.reader) this.reader.releaseLock(); } catch (_) {}
+      this.reader = null;
+    }
+  }
+  writeRawBridge(bytes) {
+    if (!this.rawBridgeMode || !this.writer) return Promise.reject(new Error("USB 透传未就绪"));
+    const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    const op = this._rawWriteChain.then(() => {
+      if (!this.rawBridgeMode || !this.writer) return;
+      return this.writer.write(data);
+    });
+    this._rawWriteChain = op.catch(() => {});
+    return op;
+  }
+  async exitRawBridge(sendExitMagic = true) {
+    if (!this.rawBridgeMode) return;
+    const savedPort = this.port;
+    this.onRawBridgeBytes = null;
+    if (sendExitMagic && this.writer) {
+      try {
+        // 等待固件静默窗口 (BRIDGE_EXIT_QUIET_MS = 600ms) 后发送退出魔术字
+        await new Promise((r) => setTimeout(r, 650));
+        await this.writer.write(new TextEncoder().encode("SG_EXIT_BRIDGE_NOW!\n"));
+        await new Promise((r) => setTimeout(r, 150));
+      } catch (_) {}
+    }
+    this.reading = false;
+    this.rawBridgeMode = false;
+    this._rawWriteChain = Promise.resolve();
+    if (this.reader) { try { await this.reader.cancel(); } catch (_) {} this.reader = null; }
+    if (this.writer) { try { this.writer.releaseLock(); } catch (_) {} this.writer = null; }
+    if (savedPort) {
+      try { savedPort.removeEventListener("disconnect", this._onDisconnect); } catch (_) {}
+      try { await savedPort.close(); } catch (_) {}
+      this.port = null;
+      await new Promise((r) => setTimeout(r, 100));
+      await this.openPort(savedPort, "已退出透传并恢复 USB 115200 控制台");
+    }
   }
   async _readLoop() {
     const dec = new TextDecoder();
@@ -201,6 +284,7 @@ class UsbTransport {
     }
   }
   async send(obj) {
+    if (this.rawBridgeMode) throw new Error("USB 串口当前正用于 SG-Drop 透传，请先点击「断开互传」恢复控制台");
     if (!this.writer) throw new Error("请先连接 USB 串口");
     const pkt = buildFramedPacket(obj);
     const wait = obj.silent ? Promise.resolve({ ok: true }) : this.queue.wait(estimateFrameTimeout(obj, pkt.length, false), obj.type);
@@ -223,7 +307,13 @@ class BleTransport {
     this.server = null;
     this.rxChar = null;
     this.txChar = null;
+    this.bridgeRxChar = null;
+    this.bridgeTxChar = null;
     this.writeChain = Promise.resolve();
+    this.bridgeWriteChain = Promise.resolve();
+    this.bridgeWriting = false;
+    this._onBridgeBytes = null;
+    this.onBridgeDisconnected = null;
     this.onMessage = onMessage;
     this.onState = onState;
     this.onLog = onLog;
@@ -238,9 +328,15 @@ class BleTransport {
       this.onLog("BLE 蓝牙连接已断开");
       this.rxChar = null;
       this.txChar = null;
+      this.bridgeRxChar = null;
+      this.bridgeTxChar = null;
       this.server = null;
       this.writeChain = Promise.resolve();
+      this.bridgeWriteChain = Promise.resolve();
+      this.bridgeWriting = false;
+      this._onBridgeBytes = null;
       this.queue.clear("BLE 已断开");
+      if (this.onBridgeDisconnected) this.onBridgeDisconnected();
       this.onState(false, "ble");
     };
     this._onNotify = (ev) => {
@@ -248,8 +344,15 @@ class BleTransport {
       const chunk = this.decoder.decode(dv.buffer.slice(dv.byteOffset, dv.byteOffset + dv.byteLength), { stream: true });
       this.framer.push(chunk);
     };
+    this._onBridgeNotify = (ev) => {
+      if (!this._onBridgeBytes) return;
+      const dv = ev.target.value;
+      const bytes = new Uint8Array(dv.buffer.slice(dv.byteOffset, dv.byteOffset + dv.byteLength));
+      this._onBridgeBytes(bytes);
+    };
   }
   get connected() { return !!(this.server && this.server.connected && this.rxChar); }
+  get hasBridgeChars() { return !!(this.bridgeRxChar && this.bridgeTxChar); }
   async connect() {
     if (!navigator.bluetooth) {
       alert("当前浏览器不支持 Web Bluetooth。\n桌面端与安卓请使用 Chrome/Edge（HTTPS 或 localhost），iOS Safari 暂不支持。");
@@ -270,6 +373,13 @@ class BleTransport {
       const svc = await this.server.getPrimaryService(BLE_SERVICE_UUID);
       this.rxChar = await svc.getCharacteristic(BLE_CHAR_RX_UUID);
       this.txChar = await svc.getCharacteristic(BLE_CHAR_TX_UUID);
+      try {
+        this.bridgeRxChar = await svc.getCharacteristic(BLE_BRIDGE_RX_UUID);
+        this.bridgeTxChar = await svc.getCharacteristic(BLE_BRIDGE_TX_UUID);
+      } catch (_) {
+        this.bridgeRxChar = null;
+        this.bridgeTxChar = null;
+      }
       this.framer.reset();
       await this.txChar.startNotifications();
       this.txChar.addEventListener("characteristicvaluechanged", this._onNotify);
@@ -282,8 +392,61 @@ class BleTransport {
       return false;
     }
   }
+  async subscribeBridge(onBytes) {
+    if (!this.connected || !this.bridgeTxChar || !this.bridgeRxChar) {
+      throw new Error("当前 BLE 固件未开放 6e400004/05 透传特征值，请升级至 V12+ 固件");
+    }
+    this._onBridgeBytes = onBytes;
+    try { this.bridgeTxChar.removeEventListener("characteristicvaluechanged", this._onBridgeNotify); } catch (_) {}
+    await this.bridgeTxChar.startNotifications();
+    this.bridgeTxChar.addEventListener("characteristicvaluechanged", this._onBridgeNotify);
+  }
+  async unsubscribeBridge() {
+    this._onBridgeBytes = null;
+    if (this.bridgeTxChar) {
+      try { this.bridgeTxChar.removeEventListener("characteristicvaluechanged", this._onBridgeNotify); } catch (_) {}
+      try { await this.bridgeTxChar.stopNotifications(); } catch (_) {}
+    }
+  }
+  writeBridgeRaw(bytes) {
+    if (!this.connected || !this.bridgeRxChar) return Promise.reject(new Error("BLE 透传未就绪"));
+    const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    const op = this.bridgeWriteChain.then(async () => {
+      if (!this.connected || !this.bridgeRxChar) return;
+      this.bridgeWriting = true;
+      try {
+        const chunkSize = 180;
+        const canNoResp = typeof this.bridgeRxChar.writeValueWithoutResponse === "function" &&
+          (!this.bridgeRxChar.properties || this.bridgeRxChar.properties.writeWithoutResponse);
+        const canResp = typeof this.bridgeRxChar.writeValueWithResponse === "function";
+        for (let off = 0; off < data.length; off += chunkSize) {
+          const slice = data.subarray(off, Math.min(off + chunkSize, data.length));
+          let written = false;
+          for (let attempt = 0; attempt < 3 && !written; attempt++) {
+            try {
+              if (canNoResp) await this.bridgeRxChar.writeValueWithoutResponse(slice);
+              else if (canResp) await this.bridgeRxChar.writeValueWithResponse(slice);
+              else await this.bridgeRxChar.writeValue(slice);
+              written = true;
+            } catch (e) {
+              if (attempt === 2) throw e;
+              await new Promise((r) => setTimeout(r, 15 * (attempt + 1)));
+            }
+          }
+          if (off + chunkSize < data.length && canNoResp) {
+            await new Promise((r) => setTimeout(r, 3));
+          }
+        }
+      } finally {
+        this.bridgeWriting = false;
+      }
+    });
+    this.bridgeWriteChain = op.catch(() => {});
+    return op;
+  }
   async disconnect(silent) {
     this.queue.clear("BLE 已断开");
+    await this.unsubscribeBridge();
     if (this.txChar) {
       try { this.txChar.removeEventListener("characteristicvaluechanged", this._onNotify); } catch (_) {}
       try { await this.txChar.stopNotifications(); } catch (_) {}
@@ -293,8 +456,12 @@ class BleTransport {
     }
     this.rxChar = null;
     this.txChar = null;
+    this.bridgeRxChar = null;
+    this.bridgeTxChar = null;
     this.server = null;
     this.writeChain = Promise.resolve();
+    this.bridgeWriteChain = Promise.resolve();
+    this.bridgeWriting = false;
     this.framer.reset();
     this.onState(false, "ble");
     if (!silent) this.onLog("BLE 已断开");
@@ -365,6 +532,14 @@ class WifiTransport {
     const host = this.isLocal ? window.location.hostname : this.getEndpoint().replace(/^https?:\/\//i, "").split(/[/:]/)[0];
     if (!host) return "";
     return "ws://" + host + ":81/ws?token=" + encodeURIComponent(rawTok);
+  }
+  getBridgeWsUrl(overrideToken) {
+    if (window.location.protocol === "https:") return "";
+    const rawTok = (overrideToken || this.getToken() || "").trim();
+    if (!rawTok) return "";
+    const host = this.isLocal ? window.location.hostname : this.getEndpoint().replace(/^https?:\/\//i, "").split(/[/:]/)[0];
+    if (!host) return "";
+    return "ws://" + host + ":81/bridge?token=" + encodeURIComponent(rawTok);
   }
   ensureWs() {
     const url = this.getWsUrl();

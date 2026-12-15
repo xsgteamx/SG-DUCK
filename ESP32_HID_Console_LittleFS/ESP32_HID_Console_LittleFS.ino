@@ -32,7 +32,7 @@
 #include "secrets.example.h"
 #endif
 
-const char* FIRMWARE_VERSION = "2026-12-15-v12.4";
+const char* FIRMWARE_VERSION = "2026-12-15-v12.5";
 const char* REPO_URL = "https://github.com/xsgteamx/SG-DUCK";
 const char* ONLINE_CONSOLE_URL = "https://xsgteamx.github.io/SG-DUCK/";
 
@@ -189,6 +189,7 @@ String webhookUrl = "";
 String webhookMethod = "POST";
 String webhookBody = "{\"source\":\"sg_duck\",\"event\":\"trigger\"}";
 String buttonShortAction = "keepalive";  // "keepalive" | "wol" | "webhook"
+String encPassword = "";                 // SGBOX 端到端加密密码（存入 NVS，跨设备同步）
 
 // 统一 HID 输出路由（支持 USB / BLE HID / Both 多设备切换）
 inline bool hidUseUsb() { return hidTarget == "usb" || hidTarget == "both" || !sgBleHidActive; }
@@ -282,10 +283,11 @@ static void onUsbKeyboardLedEvent(void* arg, esp_event_base_t event_base, int32_
   portEXIT_CRITICAL(&hidLedMux);
 }
 
-// ===================== Dual-Serial & BLE Bridge (CH343/BLE <-> USB OTG CDC) =====================
+// ===================== Dual-Serial / BLE / Wi-Fi WS Bridge (CH343/BLE/WS <-> USB OTG CDC) =====================
 static const uint8_t BRIDGE_MODE_NONE = 0;
 static const uint8_t BRIDGE_MODE_UART = 1;
 static const uint8_t BRIDGE_MODE_BLE  = 2;
+static const uint8_t BRIDGE_MODE_WS   = 3;
 
 const uint32_t CONSOLE_UART_BAUD = 115200;
 const uint32_t DEFAULT_BRIDGE_BAUD = 921600;
@@ -299,6 +301,7 @@ const unsigned long BRIDGE_EXIT_MATCH_TIMEOUT_MS = 250;
 volatile bool bridgeActive = false;
 volatile uint8_t bridgeMode = BRIDGE_MODE_NONE;
 volatile uint32_t bridgeBleSessionGen = 0;
+bool wsBridgeHadClient = false;
 uint8_t bridgePendingMode = BRIDGE_MODE_NONE;
 bool bridgeAutoStart = false;
 uint32_t bridgeBaud = DEFAULT_BRIDGE_BAUD;
@@ -325,6 +328,7 @@ static unsigned long bleBridgeCoalesceStartMs = 0;
 inline const char* bridgeModeName(uint8_t m) {
   if (m == BRIDGE_MODE_UART) return "uart";
   if (m == BRIDGE_MODE_BLE) return "ble";
+  if (m == BRIDGE_MODE_WS) return "ws";
   return "none";
 }
 
@@ -774,10 +778,10 @@ void processStatusLed() {
     return;
   }
 
-  // 2.5) 串口/蓝牙透传模式：有线翠绿呼吸 / BLE 青蓝呼吸，数据流动时亮闪
+  // 2.5) 串口/蓝牙/Wi-Fi 透传模式：有线翠绿呼吸 / BLE 或 WS 青蓝呼吸，数据流动时亮闪
   if (bridgeActive) {
     bool activeFlow = (now - bridgeLastActivityMs) < 140;
-    if (bridgeMode == BRIDGE_MODE_BLE) {
+    if (bridgeMode == BRIDGE_MODE_BLE || bridgeMode == BRIDGE_MODE_WS) {
       if (activeFlow) {
         applyRgbColor(140, 220, 255);
       } else {
@@ -1219,6 +1223,7 @@ void setRuntimeDefaults() {
   webhookMethod = "POST";
   webhookBody = "{\"source\":\"sg_duck\",\"event\":\"trigger\"}";
   buttonShortAction = "keepalive";
+  encPassword = "";
 }
 
 void loadAppSettings() {
@@ -1266,6 +1271,7 @@ void loadAppSettings() {
   if (buttonShortAction != "keepalive" && buttonShortAction != "wol" && buttonShortAction != "webhook") {
     buttonShortAction = "keepalive";
   }
+  encPassword = prefs.getString("encPass", "");
   prefs.end();
   if (!isValidKeepAliveAction(keepAliveAction)) keepAliveAction = DEFAULT_KEEP_ALIVE_ACTION;
 }
@@ -1306,6 +1312,7 @@ void saveAppSettings() {
   prefs.putString("whMeth", webhookMethod);
   prefs.putString("whBody", webhookBody);
   prefs.putString("btnAct", buttonShortAction);
+  prefs.putString("encPass", encPassword);
   prefs.end();
 }
 
@@ -1452,12 +1459,12 @@ void enterSerialBridgeNow(uint8_t mode, bool notifyBleEvent) {
     return;
   }
 
-  if (isTypingBusy()) stopTypingTask(false, true, nullptr, nullptr);
-  if (isMacroBusy()) stopMacroTask(false, true, nullptr, nullptr);
-  hidOutKeyReleaseAll();
-  hidOutMouseRelease(MOUSE_ALL);
-
   if (mode == BRIDGE_MODE_UART) {
+    if (isTypingBusy()) stopTypingTask(false, true, nullptr, nullptr);
+    if (isMacroBusy()) stopMacroTask(false, true, nullptr, nullptr);
+    hidOutKeyReleaseAll();
+    hidOutMouseRelease(MOUSE_ALL);
+
     resetFrameReceiver(serialRx);
     Serial.flush();
     delay(5);
@@ -1466,6 +1473,9 @@ void enterSerialBridgeNow(uint8_t mode, bool notifyBleEvent) {
     }
     while (Serial.available() > 0) Serial.read();
   } else {
+    if (!bleBridgeRingBuf) {
+      bleBridgeRingBuf = (uint8_t*)allocBigBuffer(BLE_BRIDGE_RING_SIZE);
+    }
     bleBridgeClearRx();
     bleBridgeTxPendingLen = 0;
     bleBridgeTxRetryAtMs = 0;
@@ -1478,6 +1488,7 @@ void enterSerialBridgeNow(uint8_t mode, bool notifyBleEvent) {
   bridgeUsbTxPendingLen = 0;
   bridgeUsbTxPendingOff = 0;
   bridgeBleSessionGen = (mode == BRIDGE_MODE_BLE) ? bleSessionGen : 0;
+  wsBridgeHadClient = (mode == BRIDGE_MODE_WS) ? sgWsHasActiveBridge() : false;
   bridgeMode = mode;
   bridgeActive = true;
   bridgeUartToUsbBytes = 0;
@@ -1489,7 +1500,8 @@ void enterSerialBridgeNow(uint8_t mode, bool notifyBleEvent) {
   bridgeExitMatchStartMs = 0;
 
   if (notifyBleEvent && bleConnected) {
-    sendBleLine(buildBridgeStatusJson(mode == BRIDGE_MODE_BLE ? "ble_bridge_started" : "bridge_started"));
+    const char* ev = (mode == BRIDGE_MODE_BLE) ? "ble_bridge_started" : ((mode == BRIDGE_MODE_WS) ? "ws_bridge_started" : "bridge_started");
+    sendBleLine(buildBridgeStatusJson(ev));
   }
 }
 
@@ -1503,9 +1515,12 @@ void stopSerialBridge(const char* reason) {
   if (!bridgeActive && !bridgePendingStart && bridgeMode == BRIDGE_MODE_NONE) return;
   bool wasUart = (bridgeMode == BRIDGE_MODE_UART) ||
                  (bridgePendingStart && bridgePendingMode == BRIDGE_MODE_UART);
+  bool wasWs = (bridgeMode == BRIDGE_MODE_WS) ||
+               (bridgePendingStart && bridgePendingMode == BRIDGE_MODE_WS);
   bridgeActive = false;
   bridgeMode = BRIDGE_MODE_NONE;
   bridgeBleSessionGen = 0;
+  wsBridgeHadClient = false;
   bridgePendingStart = false;
   bridgePendingMode = BRIDGE_MODE_NONE;
   bridgeExitMatchLen = 0;
@@ -1516,6 +1531,9 @@ void stopSerialBridge(const char* reason) {
   bleBridgeTxRetryAtMs = 0;
   bleBridgeCoalesceStartMs = 0;
 
+  if (wasWs) {
+    sgWsCloseBridgeClients();
+  }
   if (wasUart) {
     Serial.flush();
     delay(5);
@@ -1603,6 +1621,15 @@ void syncBleSessionCleanup() {
   }
 }
 
+// WebSocket /bridge 二进制下行回调 -> 写入透传环形缓冲
+void handleWsBridgeBinary(const uint8_t* data, size_t len) {
+  if (!data || len == 0) return;
+  if (!bridgeActive || bridgeMode != BRIDGE_MODE_WS) return;
+  wsBridgeHadClient = true;
+  bleBridgePushRxBytes(data, len);
+  bridgeLastActivityMs = millis();
+}
+
 void processSerialBridge() {
   unsigned long now = millis();
   syncBleSessionCleanup();
@@ -1617,6 +1644,53 @@ void processSerialBridge() {
       int drain = 256;
       while (drain-- > 0 && USBSerial.available() > 0) {
         USBSerial.read();
+      }
+    }
+    return;
+  }
+
+  // ===== 模式 C：Wi-Fi WebSocket 透传 (WS /bridge <-> USB OTG CDC，可与控板并发) =====
+  if (bridgeMode == BRIDGE_MODE_WS) {
+    bool hasClient = sgWsHasActiveBridge();
+    if (hasClient) {
+      wsBridgeHadClient = true;
+    } else if (wsBridgeHadClient) {
+      stopSerialBridge("ws_disconnected");
+      return;
+    } else if ((now - bridgeStartedAtMs) > 12000UL) {
+      stopSerialBridge("ws_connect_timeout");
+      return;
+    }
+
+    // 1) WS RX (控制机) -> USB OTG CDC (目标机)
+    if (usbCdcRuntimeEnabled && (bool)USBSerial) {
+      for (int round = 0; round < 16; round++) {
+        if (!bridgeFlushUsbTxPending(millis())) break;
+        int usbTxFree = USBSerial.availableForWrite();
+        size_t maxPop = (usbTxFree > 0) ? (size_t)usbTxFree : sizeof(bridgeIoBuf);
+        if (maxPop > sizeof(bridgeIoBuf)) maxPop = sizeof(bridgeIoBuf);
+        size_t got = bleBridgePopRxBytes(bridgeIoBuf, maxPop);
+        if (got == 0) break;
+        bridgeWriteToUsb(bridgeIoBuf, got, millis());
+        if (bridgeUsbTxPendingLen > 0) break;
+      }
+    }
+
+    // 2) USB OTG CDC (目标机) -> WS Binary Frame (控制机)
+    if (hasClient && usbCdcRuntimeEnabled) {
+      for (int pkt = 0; pkt < 8; pkt++) {
+        int usbAvail = USBSerial.available();
+        if (usbAvail <= 0) break;
+        size_t toRead = (size_t)usbAvail;
+        if (toRead > sizeof(bridgeIoBuf)) toRead = sizeof(bridgeIoBuf);
+        size_t got = USBSerial.read(bridgeIoBuf, toRead);
+        if (got == 0) break;
+        if (sgWsSendBridgeBinary(bridgeIoBuf, got)) {
+          bridgeUsbToUartBytes += got;
+          bridgeLastActivityMs = millis();
+        } else {
+          break;
+        }
       }
     }
     return;
@@ -2414,8 +2488,9 @@ void processTypingTask() {
   if (typingState == TYPING_COUNTDOWN) {
     CONSOLE_LOG_PRINTLN("Typing start...");
     if (hidUseUsb()) {
-      // 稳健/防抖动档位启用独立 Shift 报文，避免修饰键与主键同帧翻转乱序
-      Keyboard.setShiftKeyReports(charDelayMs >= 10 || keyHoldMs > 0);
+      // 严禁启用 setShiftKeyReports(true)：arduino-esp32 3.3.8 的 USBHIDKeyboard::release()
+      // 会将 HID_KEY_SHIFT_LEFT(0xE1) 误判命中 ALT_GR(0x40) 并掩码成 0xA1，导致左 Shift 无法释放、大小写全部错乱。
+      Keyboard.setShiftKeyReports(false);
     }
     if (autoFixCapsLock && hidUseUsb() && (hidLedMask & LED_CAPSLOCK)) {
       CONSOLE_LOG_PRINTLN("CapsLock ON detected before typing -> auto toggling OFF.");
@@ -3232,6 +3307,7 @@ String handleJsonCommand(JsonDocument& doc, bool fromSerial, bool fromBle) {
     res["webhookMethod"] = webhookMethod;
     res["webhookBody"] = webhookBody;
     res["buttonShortAction"] = buttonShortAction;
+    res["encPass"] = encPassword;
     res["wsPort"] = 81;
     res["wsClients"] = sgWsActiveCount();
     res["mscUsbEnabled"] = sgMscUsbRegistered;
@@ -3336,6 +3412,11 @@ String handleJsonCommand(JsonDocument& doc, bool fromSerial, bool fromBle) {
       ba.toLowerCase();
       if (ba == "keepalive" || ba == "wol" || ba == "webhook") buttonShortAction = ba;
     }
+    if (!doc["encPass"].isNull()) {
+      String ep = doc["encPass"].as<String>();
+      if (ep.length() > 128) ep = ep.substring(0, 128);
+      encPassword = ep;
+    }
     if (!doc["config"].isNull()) {
       applyTypingConfigFromJson(doc["config"].as<JsonObject>());
     }
@@ -3373,6 +3454,7 @@ String handleJsonCommand(JsonDocument& doc, bool fromSerial, bool fromBle) {
     res["webhookMethod"] = webhookMethod;
     res["webhookBody"] = webhookBody;
     res["buttonShortAction"] = buttonShortAction;
+    res["encPass"] = encPassword;
     return serializeResponse(res);
   }
 
@@ -3386,7 +3468,29 @@ String handleJsonCommand(JsonDocument& doc, bool fromSerial, bool fromBle) {
     }
     String modeStr = doc["mode"] | "uart";
     modeStr.toLowerCase();
-    uint8_t reqMode = (modeStr == "ble") ? BRIDGE_MODE_BLE : BRIDGE_MODE_UART;
+    uint8_t reqMode = BRIDGE_MODE_UART;
+    if (modeStr == "ble") reqMode = BRIDGE_MODE_BLE;
+    else if (modeStr == "ws" || modeStr == "wifi") reqMode = BRIDGE_MODE_WS;
+
+    if (reqMode == BRIDGE_MODE_WS) {
+      if (bridgeActive && bridgeMode != BRIDGE_MODE_WS) {
+        stopSerialBridge("switch_to_ws");
+      }
+      if (!bridgeActive || bridgeMode != BRIDGE_MODE_WS) {
+        enterSerialBridgeNow(BRIDGE_MODE_WS, false);
+      }
+      JsonDocument res;
+      res["ok"] = true;
+      res["type"] = "bridge_start";
+      res["msg"] = "ws_bridge_started";
+      res["bridgeActive"] = true;
+      res["bridgeMode"] = "ws";
+      res["wsPort"] = 81;
+      res["wsPath"] = "/bridge";
+      res["wsToken"] = sessionToken;
+      res["usbCdcConnected"] = usbCdcRuntimeEnabled ? (bool)USBSerial : false;
+      return serializeResponse(res);
+    }
 
     if (reqMode == BRIDGE_MODE_BLE) {
       if (!bleEnabled || !bleInitialized) {
@@ -3398,7 +3502,7 @@ String handleJsonCommand(JsonDocument& doc, bool fromSerial, bool fromBle) {
       if (!bleConnected) {
         return makeJsonError("ble_not_connected");
       }
-      if (bridgeActive && bridgeMode == BRIDGE_MODE_UART) {
+      if (bridgeActive && bridgeMode != BRIDGE_MODE_BLE) {
         stopSerialBridge("switch_to_ble");
       }
       if (bridgeActive && bridgeMode == BRIDGE_MODE_BLE) {
@@ -3427,7 +3531,7 @@ String handleJsonCommand(JsonDocument& doc, bool fromSerial, bool fromBle) {
     if (doc["save"] | false) {
       saveAppSettings();
     }
-    if (bridgeActive && bridgeMode == BRIDGE_MODE_BLE) {
+    if (bridgeActive && bridgeMode != BRIDGE_MODE_UART) {
       stopSerialBridge("switch_to_uart");
     }
     if (bridgeActive && bridgeMode == BRIDGE_MODE_UART) {
@@ -4602,7 +4706,7 @@ void loop() {
   processSerialBridge();
   processWifiConnection();
   server.handleClient();
-  sgWsProcess(WEB_PASSWORD, handleWsJsonMessage);
+  sgWsProcess(WEB_PASSWORD, handleWsJsonMessage, handleWsBridgeBinary, sessionToken.c_str());
   if (!isUartBridgeClaimed()) {
     handleSerialInput();
   }

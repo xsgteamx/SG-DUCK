@@ -86,8 +86,8 @@ static int sgTriggerWebhook(const String& url, const String& method, const Strin
 }
 
 // ===================== 零依赖轻量 RFC 6455 WebSocket 服务器（端口 81） =====================
-// 支持同时连接最多 2 个低延迟客户端（Web 触控板 / 手机飞鼠 / 软件 KVM）
-static const int SG_WS_MAX_CLIENTS = 2;
+// 支持同时连接最多 3 个低延迟客户端（控制通道 /ws + 二进制透传桥 /bridge）
+static const int SG_WS_MAX_CLIENTS = 3;
 static WiFiServer sgWsServer(81);
 static bool sgWsStarted = false;
 
@@ -95,6 +95,7 @@ struct SgWsClient {
   WiFiClient sock;
   bool handshakeDone = false;
   bool authorized = false;
+  bool isBridge = false;
   String hsBuf = "";
   unsigned long connectedAt = 0;
 };
@@ -102,6 +103,7 @@ struct SgWsClient {
 static SgWsClient sgWsClients[SG_WS_MAX_CLIENTS];
 
 typedef String (*SgWsMessageHandler)(const String& payload, bool& authorized);
+typedef void (*SgWsBinaryHandler)(const uint8_t* data, size_t len);
 
 static void sgWsBegin() {
   if (sgWsStarted) return;
@@ -121,12 +123,11 @@ static String sgWsComputeAccept(const String& clientKey) {
   return String(reinterpret_cast<const char*>(b64));
 }
 
-static void sgWsSendText(WiFiClient& sock, const String& text) {
+static void sgWsSendFrame(WiFiClient& sock, uint8_t firstByte, const uint8_t* data, size_t len) {
   if (!sock.connected()) return;
-  size_t len = text.length();
   uint8_t hdr[10];
   size_t hdrLen = 0;
-  hdr[0] = 0x81; // FIN + Text
+  hdr[0] = firstByte;
   if (len < 126) {
     hdr[1] = (uint8_t)len;
     hdrLen = 2;
@@ -139,7 +140,49 @@ static void sgWsSendText(WiFiClient& sock, const String& text) {
     return;
   }
   sock.write(hdr, hdrLen);
-  sock.write(reinterpret_cast<const uint8_t*>(text.c_str()), len);
+  if (len > 0 && data) sock.write(data, len);
+}
+
+static void sgWsSendText(WiFiClient& sock, const String& text) {
+  sgWsSendFrame(sock, 0x81, reinterpret_cast<const uint8_t*>(text.c_str()), text.length());
+}
+
+static bool sgWsHasActiveBridge() {
+  for (int i = 0; i < SG_WS_MAX_CLIENTS; i++) {
+    SgWsClient& c = sgWsClients[i];
+    if (c.sock && c.sock.connected() && c.handshakeDone && c.authorized && c.isBridge) return true;
+  }
+  return false;
+}
+
+static bool sgWsSendBridgeBinary(const uint8_t* data, size_t len) {
+  if (!data || len == 0) return false;
+  bool sent = false;
+  for (int i = 0; i < SG_WS_MAX_CLIENTS; i++) {
+    SgWsClient& c = sgWsClients[i];
+    if (c.sock && c.sock.connected() && c.handshakeDone && c.authorized && c.isBridge) {
+      sgWsSendFrame(c.sock, 0x82, data, len);
+      sent = true;
+    }
+  }
+  return sent;
+}
+
+static void sgWsCloseBridgeClients() {
+  for (int i = 0; i < SG_WS_MAX_CLIENTS; i++) {
+    SgWsClient& c = sgWsClients[i];
+    if (c.isBridge) {
+      if (c.sock && c.sock.connected()) {
+        uint8_t closeFrame[2] = {0x88, 0x00};
+        c.sock.write(closeFrame, 2);
+      }
+      c.sock.stop();
+      c.handshakeDone = false;
+      c.authorized = false;
+      c.isBridge = false;
+      c.hsBuf = "";
+    }
+  }
 }
 
 static int sgWsActiveCount() {
@@ -165,8 +208,45 @@ static bool sgWsReadExact(WiFiClient& sock, uint8_t* dst, size_t len, unsigned l
   return got == len;
 }
 
-static bool sgWsCheckQueryToken(const String& reqLine, const char* expectedToken) {
-  if (!expectedToken || !expectedToken[0]) return false;
+static String sgWsUrlDecode(const String& s) {
+  String out;
+  out.reserve(s.length());
+  for (size_t i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (c == '%' && i + 2 < s.length()) {
+      char h1 = s[i + 1], h2 = s[i + 2];
+      auto hexVal = [](char h) -> int {
+        if (h >= '0' && h <= '9') return h - '0';
+        if (h >= 'a' && h <= 'f') return h - 'a' + 10;
+        if (h >= 'A' && h <= 'F') return h - 'A' + 10;
+        return -1;
+      };
+      int v1 = hexVal(h1), v2 = hexVal(h2);
+      if (v1 >= 0 && v2 >= 0) {
+        out += (char)((v1 << 4) | v2);
+        i += 2;
+        continue;
+      }
+    } else if (c == '+') {
+      out += ' ';
+      continue;
+    }
+    out += c;
+  }
+  return out;
+}
+
+static bool sgWsIsBridgePath(const String& reqLine) {
+  int sp1 = reqLine.indexOf(' ');
+  if (sp1 < 0) return false;
+  int sp2 = reqLine.indexOf(' ', sp1 + 1);
+  String target = (sp2 > sp1) ? reqLine.substring(sp1 + 1, sp2) : reqLine.substring(sp1 + 1);
+  int qPos = target.indexOf('?');
+  String path = (qPos >= 0) ? target.substring(0, qPos) : target;
+  return path == "/bridge";
+}
+
+static bool sgWsCheckQueryToken(const String& reqLine, const char* expectedToken, const char* altToken = nullptr) {
   int sp1 = reqLine.indexOf(' ');
   if (sp1 < 0) return false;
   int sp2 = reqLine.indexOf(' ', sp1 + 1);
@@ -179,7 +259,10 @@ static bool sgWsCheckQueryToken(const String& reqLine, const char* expectedToken
     int amp = query.indexOf('&', start);
     String part = (amp < 0) ? query.substring(start) : query.substring(start, amp);
     if (part.startsWith("token=")) {
-      if (part.substring(6) == expectedToken) return true;
+      String raw = part.substring(6);
+      String dec = sgWsUrlDecode(raw);
+      if (expectedToken && expectedToken[0] && (raw == expectedToken || dec == expectedToken)) return true;
+      if (altToken && altToken[0] && (raw == altToken || dec == altToken)) return true;
     }
     if (amp < 0) break;
     start = amp + 1;
@@ -187,7 +270,7 @@ static bool sgWsCheckQueryToken(const String& reqLine, const char* expectedToken
   return false;
 }
 
-static void sgWsProcess(const char* expectedToken, SgWsMessageHandler onMessage) {
+static void sgWsProcess(const char* expectedToken, SgWsMessageHandler onMessage, SgWsBinaryHandler onBinary = nullptr, const char* altToken = nullptr) {
   if (!sgWsStarted) return;
 
   // 接入新连接
@@ -202,8 +285,9 @@ static void sgWsProcess(const char* expectedToken, SgWsMessageHandler onMessage)
       }
     }
     if (slot < 0) {
-      // 优先淘汰未鉴权连接，避免未授权探测挤掉已登录控制台
+      // 优先淘汰未鉴权连接，其次淘汰最旧的非桥接连接，避免挤掉正在透传的桥接会话
       int unauthIdx = -1;
+      int oldestNonBridge = -1;
       int oldestIdx = 0;
       for (int i = 0; i < SG_WS_MAX_CLIENTS; i++) {
         if (!sgWsClients[i].authorized) {
@@ -211,16 +295,22 @@ static void sgWsProcess(const char* expectedToken, SgWsMessageHandler onMessage)
             unauthIdx = i;
           }
         }
+        if (!sgWsClients[i].isBridge) {
+          if (oldestNonBridge < 0 || (long)(sgWsClients[i].connectedAt - sgWsClients[oldestNonBridge].connectedAt) < 0) {
+            oldestNonBridge = i;
+          }
+        }
         if ((long)(sgWsClients[i].connectedAt - sgWsClients[oldestIdx].connectedAt) < 0) {
           oldestIdx = i;
         }
       }
-      slot = (unauthIdx >= 0) ? unauthIdx : oldestIdx;
+      slot = (unauthIdx >= 0) ? unauthIdx : ((oldestNonBridge >= 0) ? oldestNonBridge : oldestIdx);
       sgWsClients[slot].sock.stop();
     }
     sgWsClients[slot].sock = incoming;
     sgWsClients[slot].handshakeDone = false;
     sgWsClients[slot].authorized = false;
+    sgWsClients[slot].isBridge = false;
     sgWsClients[slot].hsBuf = "";
     sgWsClients[slot].connectedAt = millis();
   }
@@ -232,6 +322,7 @@ static void sgWsProcess(const char* expectedToken, SgWsMessageHandler onMessage)
       c.sock.stop();
       c.handshakeDone = false;
       c.authorized = false;
+      c.isBridge = false;
       c.hsBuf = "";
       continue;
     }
@@ -248,11 +339,31 @@ static void sgWsProcess(const char* expectedToken, SgWsMessageHandler onMessage)
         }
         continue;
       }
-      // 校验 URL ?token= 精确参数边界（可选，也可在首条 JSON 消息里带 token）
+      // 校验 URL ?token= 精确参数边界与路径（/bridge 为二进制透传桥，必须携带有效 token）
       int lineEnd = c.hsBuf.indexOf("\r\n");
       String reqLine = (lineEnd > 0) ? c.hsBuf.substring(0, lineEnd) : "";
-      if (sgWsCheckQueryToken(reqLine, expectedToken)) {
+      if (sgWsCheckQueryToken(reqLine, expectedToken, altToken)) {
         c.authorized = true;
+      }
+      c.isBridge = sgWsIsBridgePath(reqLine);
+      if (c.isBridge && !c.authorized) {
+        c.sock.print("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
+        c.sock.stop();
+        c.isBridge = false;
+        c.hsBuf = "";
+        continue;
+      }
+      if (c.isBridge) {
+        // 只保留最新一个 /bridge 会话，断开旧的残留连接
+        for (int j = 0; j < SG_WS_MAX_CLIENTS; j++) {
+          if (j != i && sgWsClients[j].isBridge) {
+            sgWsClients[j].sock.stop();
+            sgWsClients[j].handshakeDone = false;
+            sgWsClients[j].authorized = false;
+            sgWsClients[j].isBridge = false;
+            sgWsClients[j].hsBuf = "";
+          }
+        }
       }
 
       // 提取 Sec-WebSocket-Key（不区分大小写）
@@ -261,6 +372,7 @@ static void sgWsProcess(const char* expectedToken, SgWsMessageHandler onMessage)
       int kPos = lower.indexOf("sec-websocket-key:");
       if (kPos < 0) {
         c.sock.stop();
+        c.isBridge = false;
         c.hsBuf = "";
         continue;
       }
@@ -279,8 +391,9 @@ static void sgWsProcess(const char* expectedToken, SgWsMessageHandler onMessage)
       continue;
     }
 
-    // 处理已握手客户端帧（每轮最多 4 帧，兼顾低延迟与主循环流畅）
-    for (int f = 0; f < 4 && c.sock.available() >= 2; f++) {
+    // 处理已握手客户端帧（透传通道每轮最多处理 8 帧以提升吞吐）
+    int maxFrames = c.isBridge ? 8 : 4;
+    for (int f = 0; f < maxFrames && c.sock.available() >= 2; f++) {
       uint8_t h2[2];
       if (!sgWsReadExact(c.sock, h2, 2, 20)) break;
       uint8_t opcode = h2[0] & 0x0F;
@@ -309,43 +422,52 @@ static void sgWsProcess(const char* expectedToken, SgWsMessageHandler onMessage)
         break;
       }
 
-      String payload = "";
+      uint8_t* rawBuf = nullptr;
       if (plen > 0) {
-        char* buf = (char*)(psramFound() ? ps_malloc((size_t)plen + 1) : malloc((size_t)plen + 1));
-        if (!buf) buf = (char*)malloc((size_t)plen + 1);
-        if (!buf) { c.sock.stop(); break; }
-        bool ok = sgWsReadExact(c.sock, reinterpret_cast<uint8_t*>(buf), (size_t)plen, 120);
+        rawBuf = (uint8_t*)(psramFound() ? ps_malloc((size_t)plen + 1) : malloc((size_t)plen + 1));
+        if (!rawBuf) rawBuf = (uint8_t*)malloc((size_t)plen + 1);
+        if (!rawBuf) { c.sock.stop(); break; }
+        bool ok = sgWsReadExact(c.sock, rawBuf, (size_t)plen, 120);
         if (!ok) {
-          free(buf);
+          free(rawBuf);
           c.sock.stop();
           break;
         }
         if (masked) {
-          for (size_t k = 0; k < (size_t)plen; k++) buf[k] ^= maskKey[k & 3];
+          for (size_t k = 0; k < (size_t)plen; k++) rawBuf[k] ^= maskKey[k & 3];
         }
-        buf[plen] = 0;
-        payload = String(buf);
-        free(buf);
+        rawBuf[plen] = 0;
       }
 
       if (opcode == 0x8) { // Close
+        if (rawBuf) free(rawBuf);
         uint8_t closeFrame[2] = {0x88, 0x00};
         c.sock.write(closeFrame, 2);
         c.sock.stop();
+        c.isBridge = false;
         break;
       }
       if (opcode == 0x9) { // Ping -> Pong
-        uint8_t pongHdr[2] = {0x8A, (uint8_t)(payload.length() < 126 ? payload.length() : 0)};
-        c.sock.write(pongHdr, 2);
-        if (pongHdr[1] > 0) c.sock.write(reinterpret_cast<const uint8_t*>(payload.c_str()), pongHdr[1]);
+        size_t pongLen = (plen < 126) ? (size_t)plen : 0;
+        sgWsSendFrame(c.sock, 0x8A, rawBuf, pongLen);
+        if (rawBuf) free(rawBuf);
         continue;
       }
-      if (opcode == 0x1 && onMessage && payload.length() > 0) {
+      if (opcode == 0x2 && c.isBridge && c.authorized && onBinary && rawBuf && plen > 0) {
+        onBinary(rawBuf, (size_t)plen);
+        free(rawBuf);
+        continue;
+      }
+      if (opcode == 0x1 && onMessage && rawBuf && plen > 0) {
+        String payload(reinterpret_cast<const char*>(rawBuf));
+        free(rawBuf);
         String reply = onMessage(payload, c.authorized);
         if (reply.length() > 0) {
           sgWsSendText(c.sock, reply);
         }
+        continue;
       }
+      if (rawBuf) free(rawBuf);
     }
   }
 }
