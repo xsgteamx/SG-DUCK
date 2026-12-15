@@ -651,9 +651,9 @@ textarea:focus{border-color:var(--teal);box-shadow:0 0 0 3px rgba(0,137,123,.12)
   let initialized = false;
 
   const autoSaveKey = "sg_drop_auto_save";
-  $("autoSaveChk").checked = localStorage.getItem(autoSaveKey) === "1";
+  try { $("autoSaveChk").checked = localStorage.getItem(autoSaveKey) === "1"; } catch (_) {}
   $("autoSaveChk").addEventListener("change", () => {
-    localStorage.setItem(autoSaveKey, $("autoSaveChk").checked ? "1" : "0");
+    try { localStorage.setItem(autoSaveKey, $("autoSaveChk").checked ? "1" : "0"); } catch (_) {}
     toast($("autoSaveChk").checked ? "已开启：收到对方文件将自动下载" : "已关闭自动下载，收到文件需手动点击保存");
   });
 

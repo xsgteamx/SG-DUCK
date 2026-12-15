@@ -491,7 +491,7 @@ class SgDropClient {
     const ok = await this._handshake(mode === "ble" ? 7500 : 5500);
     if (!ok) {
       await this.disconnect(true);
-      throw new Error("未收到目标机握手响应，请确认目标机（L25）已运行 sg-duck-bridge 且已开放 drop 服务");
+      throw new Error("未收到目标机握手响应，请确认目标机已运行 sg-duck-bridge 且已开放 drop 服务");
     }
     this.onLog("SG-Drop (" + mode.toUpperCase() + ") 握手成功");
     this.onStateChange(true, mode);

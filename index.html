@@ -719,22 +719,22 @@ body.l25-focus .container { max-width: 1080px; padding-top: 12px; }
       </div>
     </section>
 
-    <!-- ==================== 1.8 离线解密 / L25 接收页 ==================== -->
+    <!-- ==================== 1.8 离线解密 / 目标机接收页 ==================== -->
     <section class="page" id="page-decrypt">
       <div class="l25-exit-bar hidden" id="l25ExitBar">
-        <span>L25 纯净接收模式（离线可用 · 聚焦下方输入框即可直接承接 SG-DUCK 敲字）</span>
+        <span>目标机纯净接收模式（离线可用 · 聚焦下方输入框即可直接承接 SG-DUCK 敲字）</span>
         <button class="btn btn-secondary btn-xs" type="button" onclick="toggleL25FocusMode(false)">退出纯净模式</button>
       </div>
 
       <div class="card">
         <div class="card-head">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-            <h2>离线解密 & L25 接收</h2>
+            <h2>离线解密 & 目标机接收</h2>
             <span class="badge ok" id="decEngineBadge">离线可用</span>
             <span class="badge" id="decStateBadge">等待输入</span>
           </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap">
-            <button class="btn btn-secondary btn-sm" type="button" id="l25FocusBtn" onclick="toggleL25FocusMode()">纯净接收模式 (L25)</button>
+            <button class="btn btn-secondary btn-sm" type="button" id="l25FocusBtn" onclick="toggleL25FocusMode()">纯净接收模式</button>
             <button class="btn btn-ghost btn-sm" type="button" onclick="clearDecryptBox()">清空</button>
           </div>
         </div>
@@ -760,7 +760,7 @@ body.l25-focus .container { max-width: 1080px; padding-top: 12px; }
         </div>
 
         <div class="row-between" style="margin-top:8px">
-          <span class="muted" id="decInputMeta">0 字符 · 拷贝单文件 <code>index.html</code> 到 L25 即可离线打开（支持 <code>index.html#decrypt</code> 直达本页）</span>
+          <span class="muted" id="decInputMeta">0 字符 · 拷贝单文件 <code>index.html</code> 到目标机即可离线打开（支持 <code>index.html#decrypt</code> 直达本页）</span>
           <button class="btn btn-ghost btn-xs" type="button" onclick="focusDecryptInput()">聚焦接收框</button>
         </div>
       </div>
@@ -1123,7 +1123,7 @@ body.l25-focus .container { max-width: 1080px; padding-top: 12px; }
             <span class="muted">目标机持久化目录：<code>&lt;桌面&gt;/workspace/sg-duck/</code></span>
           </div>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
-            <input id="bridgeInitCmd" readonly value="curl -fsSL https://raw.githubusercontent.com/xsgteamx/SG-DUCK/7761a9223427245958f4e9087f247af37709ab32/ESP32_HID_Console_LittleFS/tools/init-linux.sh -o init-linux.sh && less init-linux.sh && bash init-linux.sh --ref 7761a9223427245958f4e9087f247af37709ab32" style="flex:1;min-width:260px;font-family:var(--font-mono);font-size:12px;padding:7px 10px;border:1px solid var(--border);border-radius:8px;background:var(--bg-elev);color:var(--text)">
+            <input id="bridgeInitCmd" readonly value="curl -fsSL https://raw.githubusercontent.com/xsgteamx/SG-DUCK/3c07a140352cb7cf4e0d504660127cc13053d36d/ESP32_HID_Console_LittleFS/tools/init-linux.sh -o init-linux.sh && less init-linux.sh && bash init-linux.sh --ref 3c07a140352cb7cf4e0d504660127cc13053d36d" style="flex:1;min-width:260px;font-family:var(--font-mono);font-size:12px;padding:7px 10px;border:1px solid var(--border);border-radius:8px;background:var(--bg-elev);color:var(--text)">
             <button class="btn btn-secondary btn-xs" onclick="copyBridgeInitCmd()">复制安全初始化命令</button>
             <button class="btn btn-primary btn-xs" id="bridgeHidTypeBtn" onclick="typeBridgeInitCmd()" title="通过 USB/BLE HID 键盘将下载与预览命令敲入目标机终端">HID 敲入目标机</button>
           </div>
@@ -3216,7 +3216,7 @@ class SgDropClient {
     const ok = await this._handshake(mode === "ble" ? 7500 : 5500);
     if (!ok) {
       await this.disconnect(true);
-      throw new Error("未收到目标机握手响应，请确认目标机（L25）已运行 sg-duck-bridge 且已开放 drop 服务");
+      throw new Error("未收到目标机握手响应，请确认目标机已运行 sg-duck-bridge 且已开放 drop 服务");
     }
     this.onLog("SG-Drop (" + mode.toUpperCase() + ") 握手成功");
     this.onStateChange(true, mode);
@@ -3613,7 +3613,7 @@ async function copyLog() {
   } catch (_) {}
 }
 
-const GITHUB_TOOLS_REF = "7761a9223427245958f4e9087f247af37709ab32";
+const GITHUB_TOOLS_REF = "3c07a140352cb7cf4e0d504660127cc13053d36d";
 const GITHUB_TOOLS_RAW_BASE = "https://raw.githubusercontent.com/xsgteamx/SG-DUCK/" + GITHUB_TOOLS_REF + "/ESP32_HID_Console_LittleFS/tools/";
 
 function sanitizeLogPayload(obj) {

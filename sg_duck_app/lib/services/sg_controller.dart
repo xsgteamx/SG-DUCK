@@ -18,6 +18,29 @@ class SgController extends ChangeNotifier {
   String authToken = '';
   String wifiIp = '';
   bool wifiReachable = false;
+  bool _wifiIpManualOverride = false;
+  String _lastSyncedWifiIp = '';
+
+  static const Set<String> _mutatingTypes = <String>{
+    'wifi_save',
+    'wifi_connect',
+    'wifi_delete',
+    'wifi_clear',
+    'wifi_ap_stop',
+    'type',
+    'settings',
+    'reboot',
+    'macros_save',
+    'macro_run',
+    'fs_delete',
+    'bridge_start',
+    'bridge_stop',
+    'msc_mount',
+    'msc_eject',
+    'msc_wipe',
+    'msc_delete',
+    'msc_put',
+  };
 
   // 工作台状态
   String draftText = '';
@@ -304,9 +327,54 @@ class SgController extends ChangeNotifier {
 
   void setWifiIp(String v) {
     wifiIp = v.trim();
+    _wifiIpManualOverride = wifiIp.isNotEmpty;
     wifiReachable = false;
     _savePrefs();
     notifyListeners();
+  }
+
+  static bool _isValidIpv4(String ip) {
+    final m = RegExp(r'^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$').firstMatch(ip.trim());
+    if (m == null) return false;
+    final parts = [
+      int.parse(m.group(1)!),
+      int.parse(m.group(2)!),
+      int.parse(m.group(3)!),
+      int.parse(m.group(4)!),
+    ];
+    if (parts.any((p) => p < 0 || p > 255)) return false;
+    if (parts.every((p) => p == 0)) return false;
+    return true;
+  }
+
+  void _syncDeviceIp(String rawIp, {bool force = false}) {
+    final cleanIp = rawIp.trim();
+    if (!_isValidIpv4(cleanIp)) return;
+    final canOverwrite =
+        wifiIp.isEmpty || wifiIp == _lastSyncedWifiIp || force;
+    if (_wifiIpManualOverride && !canOverwrite) {
+      if (cleanIp != wifiIp) {
+        addLog('检测到开发板新 IP $cleanIp，保留当前手动指定的目标地址 $wifiIp');
+      }
+      return;
+    }
+    if (cleanIp != wifiIp) {
+      wifiIp = cleanIp;
+      _lastSyncedWifiIp = cleanIp;
+      _wifiIpManualOverride = false;
+      _savePrefs();
+      addLog('已自动同步开发板 Wi-Fi IP: $wifiIp');
+    } else {
+      _lastSyncedWifiIp = cleanIp;
+    }
+  }
+
+  Map<String, dynamic> _assertDeviceOk(Map<String, dynamic> res, String fallbackMsg) {
+    if (res['ok'] == false) {
+      final msg = res['msg']?.toString().trim();
+      throw StateError((msg != null && msg.isNotEmpty) ? msg : fallbackMsg);
+    }
+    return res;
   }
 
   void setPadSensitivity(double v) {
@@ -430,6 +498,8 @@ class SgController extends ChangeNotifier {
   }
 
   Future<Map<String, dynamic>> sendViaAnyTransport(Map<String, dynamic> obj) async {
+    final type = obj['type']?.toString() ?? '';
+    final isMutating = _mutatingTypes.contains(type);
     if (mode == ControlMode.ble) {
       if (bleTx.connected) return bleTx.send(obj);
       if (wifiTx.hasEndpoint) return wifiTx.send(obj);
@@ -437,7 +507,10 @@ class SgController extends ChangeNotifier {
       if (wifiTx.hasEndpoint) {
         try {
           return await wifiTx.send(obj);
-        } catch (_) {
+        } catch (e) {
+          if (isMutating) {
+            throw StateError('变更指令经 Wi-Fi 发送失败或超时（为防重复执行已禁止自动回退 BLE）: $e');
+          }
           if (bleTx.connected) return bleTx.send(obj);
           rethrow;
         }
@@ -775,7 +848,7 @@ class SgController extends ChangeNotifier {
   Future<void> sendKeyCombo(String combo) async {
     _hapticLight();
     try {
-      await sendMessage({'type': 'hid_key', 'combo': combo});
+      _assertDeviceOk(await sendMessage({'type': 'hid_key', 'combo': combo}), '组合键被设备拒绝');
       addLog('已触发组合键: $combo');
     } catch (e) {
       addLog('组合键失败: $e');
@@ -790,10 +863,13 @@ class SgController extends ChangeNotifier {
     const maxChunk = 60;
     for (int i = 0; i < text.length; i += maxChunk) {
       final end = (i + maxChunk > text.length) ? text.length : i + maxChunk;
-      await sendMessage({
-        'type': 'hid_text_raw',
-        'text': text.substring(i, end),
-      });
+      _assertDeviceOk(
+        await sendMessage({
+          'type': 'hid_text_raw',
+          'text': text.substring(i, end),
+        }),
+        '实时直发被设备拒绝',
+      );
     }
     addLog('实时直发: ${text.length} 字符');
   }
@@ -802,6 +878,7 @@ class SgController extends ChangeNotifier {
   Future<void> loadMacros() async {
     if (!canSendNow) return;
     final res = await sendMessage({'type': 'macros_get'});
+    if (res['ok'] == false) return;
     if (res['macros'] is List) {
       macros = (res['macros'] as List)
           .whereType<Map<String, dynamic>>()
@@ -812,10 +889,13 @@ class SgController extends ChangeNotifier {
   }
 
   Future<void> saveMacrosToDevice() async {
-    await sendMessage({
-      'type': 'macros_save',
-      'macros': macros.map((e) => e.toJson()).toList(),
-    });
+    _assertDeviceOk(
+      await sendMessage({
+        'type': 'macros_save',
+        'macros': macros.map((e) => e.toJson()).toList(),
+      }),
+      '保存宏库被设备拒绝',
+    );
     addLog('宏库已同步到板载 LittleFS (${macros.length} 条)');
     notifyListeners();
   }
@@ -845,30 +925,32 @@ class SgController extends ChangeNotifier {
       return;
     }
     if (m.kind == 'text') {
-      final resp = await sendMessage({
-        'type': 'type',
-        'text': m.content,
-        'config': typingConfig.toJson(),
-      });
-      if (resp['ok'] != false) {
-        isDeviceBusy = true;
-        _startCountdown(typingConfig.startDelay, '执行文本宏: ${m.name}');
-        _startProgressPoll();
-        notifyListeners();
-      }
-      return;
-    }
-    final resp = await sendMessage({
-      'type': 'macro_run',
-      'script': m.content,
-      'startDelay': 1200,
-    });
-    if (resp['ok'] != false) {
+      _assertDeviceOk(
+        await sendMessage({
+          'type': 'type',
+          'text': m.content,
+          'config': typingConfig.toJson(),
+        }),
+        '执行文本宏被设备拒绝',
+      );
       isDeviceBusy = true;
-      _startCountdown(1200, '执行宏脚本: ${m.name}');
+      _startCountdown(typingConfig.startDelay, '执行文本宏: ${m.name}');
       _startProgressPoll();
       notifyListeners();
+      return;
     }
+    _assertDeviceOk(
+      await sendMessage({
+        'type': 'macro_run',
+        'script': m.content,
+        'startDelay': 1200,
+      }),
+      '执行宏脚本被设备拒绝',
+    );
+    isDeviceBusy = true;
+    _startCountdown(1200, '执行宏脚本: ${m.name}');
+    _startProgressPoll();
+    notifyListeners();
     addLog('已触发宏: ${m.name}');
   }
 
@@ -882,12 +964,15 @@ class SgController extends ChangeNotifier {
     required int interval,
     required String action,
   }) async {
-    await sendViaAnyTransport({
-      'type': 'settings',
-      'keepAliveEnabled': enabled,
-      'keepAliveInterval': interval.clamp(10, 86400),
-      'keepAliveAction': action,
-    });
+    _assertDeviceOk(
+      await sendViaAnyTransport({
+        'type': 'settings',
+        'keepAliveEnabled': enabled,
+        'keepAliveInterval': interval.clamp(10, 86400),
+        'keepAliveAction': action,
+      }),
+      '保存保活设置被设备拒绝',
+    );
     status.keepAliveEnabled = enabled;
     status.keepAliveInterval = interval;
     status.keepAliveAction = action;
@@ -901,13 +986,16 @@ class SgController extends ChangeNotifier {
     required int rgbPin,
     required int rgbBrightness,
   }) async {
-    await sendViaAnyTransport({
-      'type': 'settings',
-      'bleEnabled': bleEnabled,
-      'rgbEnabled': rgbEnabled,
-      'rgbPin': rgbPin,
-      'rgbBrightness': rgbBrightness.clamp(0, 255),
-    });
+    _assertDeviceOk(
+      await sendViaAnyTransport({
+        'type': 'settings',
+        'bleEnabled': bleEnabled,
+        'rgbEnabled': rgbEnabled,
+        'rgbPin': rgbPin,
+        'rgbBrightness': rgbBrightness.clamp(0, 255),
+      }),
+      '保存硬件设置被设备拒绝',
+    );
     status.bleEnabled = bleEnabled;
     status.rgbEnabled = rgbEnabled;
     status.rgbPin = rgbPin;
@@ -918,11 +1006,14 @@ class SgController extends ChangeNotifier {
 
   Future<void> startSerialBridge(int baud) async {
     _hapticMedium();
-    final res = await sendViaAnyTransport({
-      'type': 'bridge_start',
-      'baud': baud,
-      'save': true,
-    });
+    final res = _assertDeviceOk(
+      await sendViaAnyTransport({
+        'type': 'bridge_start',
+        'baud': baud,
+        'save': true,
+      }),
+      '开启双串口透传被设备拒绝',
+    );
     status.updateFromJson(res);
     addLog('已开启 V11 双串口透传 ($baud bps)');
     notifyListeners();
@@ -930,7 +1021,10 @@ class SgController extends ChangeNotifier {
 
   Future<void> stopSerialBridge() async {
     _hapticMedium();
-    final res = await sendViaAnyTransport({'type': 'bridge_stop'});
+    final res = _assertDeviceOk(
+      await sendViaAnyTransport({'type': 'bridge_stop'}),
+      '停止双串口透传被设备拒绝',
+    );
     status.updateFromJson(res);
     addLog('已停止双串口透传，恢复 115200 控制台');
     notifyListeners();
@@ -938,16 +1032,20 @@ class SgController extends ChangeNotifier {
 
   Future<void> refreshBridgeStatus() async {
     final res = await sendViaAnyTransport({'type': 'bridge_status'});
+    if (res['ok'] == false) return;
     status.updateFromJson(res);
     notifyListeners();
   }
 
   Future<void> saveBridgeDefaults(int baud, bool autoStart) async {
-    await sendViaAnyTransport({
-      'type': 'settings',
-      'bridgeBaud': baud,
-      'bridgeAutoStart': autoStart,
-    });
+    _assertDeviceOk(
+      await sendViaAnyTransport({
+        'type': 'settings',
+        'bridgeBaud': baud,
+        'bridgeAutoStart': autoStart,
+      }),
+      '保存透传配置被设备拒绝',
+    );
     status.bridgeBaud = baud;
     status.bridgeAutoStart = autoStart;
     addLog('透传默认配置已保存: $baud bps，开机自启=${autoStart ? "开" : "关"}');
@@ -955,7 +1053,10 @@ class SgController extends ChangeNotifier {
   }
 
   Future<void> scanDeviceWifi() async {
-    final res = await sendViaAnyTransport({'type': 'wifi_scan'});
+    final res = _assertDeviceOk(
+      await sendViaAnyTransport({'type': 'wifi_scan'}),
+      'Wi-Fi 扫描被设备拒绝',
+    );
     if (res['networks'] is List) {
       wifiNetworks = (res['networks'] as List)
           .whereType<Map<String, dynamic>>()
@@ -968,17 +1069,23 @@ class SgController extends ChangeNotifier {
   }
 
   Future<void> saveDeviceWifi(String ssid, String password) async {
-    await sendViaAnyTransport({
-      'type': 'wifi_save',
-      'ssid': ssid.trim(),
-      'password': password,
-    });
+    _assertDeviceOk(
+      await sendViaAnyTransport({
+        'type': 'wifi_save',
+        'ssid': ssid.trim(),
+        'password': password,
+      }),
+      '保存 Wi-Fi 配网被设备拒绝',
+    );
     addLog('已提交配网: $ssid，正在等待开发板回传 IP...');
     _startWifiPoll();
   }
 
   Future<void> clearDeviceWifi() async {
-    await sendViaAnyTransport({'type': 'wifi_clear'});
+    _assertDeviceOk(
+      await sendViaAnyTransport({'type': 'wifi_clear'}),
+      '清空 Wi-Fi 配置被设备拒绝',
+    );
     addLog('已清空开发板 Wi-Fi 配置（切回 SG_Duck 配网热点）');
     notifyListeners();
   }
@@ -1011,7 +1118,10 @@ class SgController extends ChangeNotifier {
   }
 
   Future<void> deleteFsFile(String path) async {
-    await sendViaAnyTransport({'type': 'fs_delete', 'path': path});
+    _assertDeviceOk(
+      await sendViaAnyTransport({'type': 'fs_delete', 'path': path}),
+      '删除板载文件被设备拒绝',
+    );
     addLog('已删除板载文件: $path');
     await refreshFsList();
   }
@@ -1028,7 +1138,7 @@ class SgController extends ChangeNotifier {
       bytes: bytes,
       onProgress: onProgress,
     );
-    addLog('Web OTA 结果: ${res['msg'] ?? res}');
+    addLog('Web OTA ${res['ok'] == false ? "失败" : "结果"}: ${res['msg'] ?? res}');
     return res;
   }
 
@@ -1042,13 +1152,18 @@ class SgController extends ChangeNotifier {
       filename: filename,
       bytes: bytes,
     );
-    addLog('LittleFS 上传结果: ${res['path'] ?? res['msg']}');
-    await refreshFsList();
+    addLog('LittleFS 上传${res['ok'] == false ? "失败" : "结果"}: ${res['path'] ?? res['msg']}');
+    if (res['ok'] != false) {
+      await refreshFsList();
+    }
     return res;
   }
 
   Future<void> rebootDevice() async {
-    await sendViaAnyTransport({'type': 'reboot'});
+    _assertDeviceOk(
+      await sendViaAnyTransport({'type': 'reboot'}),
+      '重启指令被设备拒绝',
+    );
     addLog('已发送重启指令');
   }
 
@@ -1087,14 +1202,20 @@ class SgController extends ChangeNotifier {
 
   Future<void> ejectMsc() async {
     _hapticLight();
-    final res = await sendViaAnyTransport({'type': 'msc_eject'});
+    final res = _assertDeviceOk(
+      await sendViaAnyTransport({'type': 'msc_eject'}),
+      '弹出虚拟 U 盘被设备拒绝',
+    );
     _applyMscJson(res);
     addLog('4 MB 虚拟 U 盘已弹出');
   }
 
   Future<void> wipeMsc() async {
     _hapticMedium();
-    final res = await sendViaAnyTransport({'type': 'msc_wipe'});
+    final res = _assertDeviceOk(
+      await sendViaAnyTransport({'type': 'msc_wipe'}),
+      '清空虚拟 U 盘被设备拒绝',
+    );
     _applyMscJson(res);
     addLog('4 MB 虚拟 U 盘已一键即焚清零');
   }
@@ -1435,15 +1556,8 @@ class SgController extends ChangeNotifier {
       statusRevision++;
       isDeviceBusy = status.typingActive;
 
-      if (status.wifiConnected && status.ip.isNotEmpty && status.ip != wifiIp) {
-        wifiIp = status.ip;
-        _savePrefs();
-        addLog('已自动同步开发板 Wi-Fi IP: $wifiIp');
-      }
-      if (status.encPass.isNotEmpty && encPassword.isEmpty) {
-        encPassword = status.encPass;
-        _savePrefs();
-        addLog('已从 SG-DUCK 自动同步加密密码');
+      if (status.wifiConnected && status.ip.isNotEmpty) {
+        _syncDeviceIp(status.ip, force: false);
       }
 
       if (isDeviceBusy && (status.typingState == 'typing' || status.typingState == 'macro')) {
@@ -1475,10 +1589,8 @@ class SgController extends ChangeNotifier {
 
     if (type == 'wifi_status' || type == 'wifi_save') {
       final ipStr = obj['ip']?.toString() ?? '';
-      if (ipStr.isNotEmpty && ipStr != wifiIp) {
-        wifiIp = ipStr;
-        _savePrefs();
-        addLog('已自动同步开发板 IP: $wifiIp');
+      if (ipStr.isNotEmpty) {
+        _syncDeviceIp(ipStr, force: type == 'wifi_save');
       }
       if (obj['connected'] == true) {
         _wifiPollTimer?.cancel();

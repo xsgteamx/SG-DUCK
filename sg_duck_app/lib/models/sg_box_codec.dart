@@ -54,7 +54,7 @@ class SgBoxUnpackResult {
 }
 
 /// 纯 Dart 标准 PBKDF2-HMAC-SHA256 + AES-256-GCM 与 SGBOX v1 封包编解码器。
-/// 与 Web 控制台 / L25 离线解密页 (web_src/codec.js) 逐字节完全互通。
+/// 与 Web 控制台 / 目标机离线解密页 (web_src/codec.js) 逐字节完全互通。
 class SgBoxCodec {
   static const String beginMarker = '-----BEGIN SGBOX-----';
   static const String endMarker = '-----END SGBOX-----';
