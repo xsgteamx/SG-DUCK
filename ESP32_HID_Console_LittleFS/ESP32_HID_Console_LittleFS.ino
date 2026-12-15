@@ -402,8 +402,13 @@ const unsigned long WIFI_CONNECT_TIMEOUT_MS = 15000;
 // ===================== BLE 5.0 State =====================
 const bool DEFAULT_BLE_ENABLED = true;
 bool bleEnabled = DEFAULT_BLE_ENABLED;
+#ifndef SG_BLE_REQUIRE_ENCRYPTION
+#define SG_BLE_REQUIRE_ENCRYPTION 1
+#endif
+
 bool bleInitialized = false;
 volatile bool bleConnected = false;
+volatile bool bleLinkEncrypted = false;
 volatile uint16_t bleConnHandle = BLE_HS_CONN_HANDLE_NONE;
 volatile uint16_t bleNegotiatedMtu = 23;
 volatile uint32_t bleSessionGen = 0;
@@ -1155,6 +1160,7 @@ class SGServerCallbacks : public NimBLEServerCallbacks {
     }
     bleSessionGen++;
     bleConnected = true;
+    bleLinkEncrypted = connInfo.isEncrypted();
     bleBridgeSubscribed = false;
     bleAuthorizedConnHandle = BLE_HS_CONN_HANDLE_NONE;
     bleAuthorizedSessionGen = 0;
@@ -1163,7 +1169,8 @@ class SGServerCallbacks : public NimBLEServerCallbacks {
     bleNegotiatedMtu = pServer->getPeerMTU(bleConnHandle);
     // 请求低连接间隔并设置 6s 监督超时，避免 Wi-Fi 信道扫描期间断连
     pServer->updateConnParams(bleConnHandle, 6, 12, 0, 600);
-    CONSOLE_LOG_PRINTF("BLE connected, handle=%u, mtu=%u\n", bleConnHandle, bleNegotiatedMtu);
+    CONSOLE_LOG_PRINTF("BLE connected, handle=%u, mtu=%u, encrypted=%d\n",
+                       bleConnHandle, bleNegotiatedMtu, (int)bleLinkEncrypted);
   }
 
   void onDisconnect(NimBLEServer* pServer, NimBLEConnInfo& connInfo, int reason) override {
@@ -1171,6 +1178,7 @@ class SGServerCallbacks : public NimBLEServerCallbacks {
     if (connInfo.getConnHandle() != bleConnHandle) return;
     bleSessionGen++;
     bleConnected = false;
+    bleLinkEncrypted = false;
     bleBridgeSubscribed = false;
     bleAuthorizedConnHandle = BLE_HS_CONN_HANDLE_NONE;
     bleAuthorizedSessionGen = 0;
@@ -1194,11 +1202,34 @@ class SGServerCallbacks : public NimBLEServerCallbacks {
     bleNegotiatedMtu = MTU;
     CONSOLE_LOG_PRINTF("BLE MTU updated: %u\n", MTU);
   }
+
+  void onAuthenticationComplete(NimBLEConnInfo& connInfo) override {
+    if (connInfo.getConnHandle() != bleConnHandle) return;
+    if (connInfo.isEncrypted()) {
+      bleLinkEncrypted = true;
+      CONSOLE_LOG_PRINTF("BLE link encrypted & authenticated, handle=%u\n", bleConnHandle);
+    } else {
+      bleLinkEncrypted = false;
+      CONSOLE_LOG_PRINTF("BLE authentication incomplete/unencrypted, handle=%u\n", bleConnHandle);
+#if SG_BLE_REQUIRE_ENCRYPTION
+      if (bleServer) {
+        bleServer->disconnect(bleConnHandle);
+      }
+#endif
+    }
+  }
 };
 
 class SGRxCallbacks : public NimBLECharacteristicCallbacks {
   void onWrite(NimBLECharacteristic* pCharacteristic, NimBLEConnInfo& connInfo) override {
     if (connInfo.getConnHandle() != bleConnHandle) return;
+#if SG_BLE_REQUIRE_ENCRYPTION
+    if (!connInfo.isEncrypted()) {
+      CONSOLE_LOG_PRINTF("BLE RX rejected: unencrypted link handle=%u\n", connInfo.getConnHandle());
+      return;
+    }
+    bleLinkEncrypted = true;
+#endif
     std::string val = pCharacteristic->getValue();
     if (!val.empty()) {
       blePushRxBytes(reinterpret_cast<const uint8_t*>(val.data()), val.size());
@@ -1208,9 +1239,12 @@ class SGRxCallbacks : public NimBLECharacteristicCallbacks {
 
 class SGBridgeRxCallbacks : public NimBLECharacteristicCallbacks {
   void onWrite(NimBLECharacteristic* pCharacteristic, NimBLEConnInfo& connInfo) override {
-    // 原始桥接数据必须来自已授权的当前连接句柄，且与桥接会话绑定
+    // 原始桥接数据必须来自已授权且已加密的当前连接句柄，且与桥接会话绑定
     if (!bleConnected || bridgeMode != BRIDGE_MODE_BLE || bleSessionGen != bridgeBleSessionGen) return;
     if (connInfo.getConnHandle() != bridgeBleConnHandle || bridgeBleConnHandle != bleAuthorizedConnHandle) return;
+#if SG_BLE_REQUIRE_ENCRYPTION
+    if (!connInfo.isEncrypted()) return;
+#endif
     std::string val = pCharacteristic->getValue();
     if (!val.empty()) {
       bleBridgePushRxBytes(reinterpret_cast<const uint8_t*>(val.data()), val.size());
@@ -1222,6 +1256,13 @@ class SGBridgeTxCallbacks : public NimBLECharacteristicCallbacks {
   void onSubscribe(NimBLECharacteristic* pCharacteristic, NimBLEConnInfo& connInfo, uint16_t subValue) override {
     (void)pCharacteristic;
     if (connInfo.getConnHandle() != bleConnHandle) return;
+#if SG_BLE_REQUIRE_ENCRYPTION
+    if (subValue != 0 && !connInfo.isEncrypted()) {
+      bleBridgeSubscribed = false;
+      CONSOLE_LOG_PRINTF("BLE bridge subscribe rejected: unencrypted link handle=%u\n", connInfo.getConnHandle());
+      return;
+    }
+#endif
     bleBridgeSubscribed = (subValue != 0);
     CONSOLE_LOG_PRINTF("BLE bridge TX subscribed=%u\n", (unsigned)subValue);
   }
@@ -1262,17 +1303,30 @@ void initBleIfNeeded() {
   NimBLEDevice::init(DEVICE_NAME);
   NimBLEDevice::setMTU(517);
   NimBLEDevice::setPower(ESP_PWR_LVL_P9);
+#if SG_BLE_REQUIRE_ENCRYPTION
+  // 开启 LE Secure Connections + Bonding（Just Works 无屏配对，首次连接触发系统配对弹窗并加密链路）
+  NimBLEDevice::setSecurityAuth(true, false, true);
+  NimBLEDevice::setSecurityIOCap(BLE_HS_IO_NO_INPUT_OUTPUT);
+#endif
 
   bleServer = NimBLEDevice::createServer();
   bleServer->setCallbacks(&sgBleServerCallbacks);
 
   NimBLEService* svc = bleServer->createService(BLE_SERVICE_UUID);
   bleTxChar = svc->createCharacteristic(BLE_CHAR_TX_UUID, NIMBLE_PROPERTY::NOTIFY);
+#if SG_BLE_REQUIRE_ENCRYPTION
+  bleRxChar = svc->createCharacteristic(BLE_CHAR_RX_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR | NIMBLE_PROPERTY::WRITE_ENC);
+#else
   bleRxChar = svc->createCharacteristic(BLE_CHAR_RX_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
+#endif
   bleRxChar->setCallbacks(&sgBleRxCallbacks);
   bleBridgeTxChar = svc->createCharacteristic(BLE_BRIDGE_TX_UUID, NIMBLE_PROPERTY::NOTIFY);
   bleBridgeTxChar->setCallbacks(&sgBleBridgeTxCallbacks);
+#if SG_BLE_REQUIRE_ENCRYPTION
+  bleBridgeRxChar = svc->createCharacteristic(BLE_BRIDGE_RX_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR | NIMBLE_PROPERTY::WRITE_ENC);
+#else
   bleBridgeRxChar = svc->createCharacteristic(BLE_BRIDGE_RX_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
+#endif
   bleBridgeRxChar->setCallbacks(&sgBleBridgeRxCallbacks);
   svc->start();
 
@@ -1283,7 +1337,11 @@ void initBleIfNeeded() {
   adv->start();
 
   bleInitialized = true;
+#if SG_BLE_REQUIRE_ENCRYPTION
+  Serial.println("BLE 5.0 (NimBLE NUS, encrypted+bonded) advertising started.");
+#else
   Serial.println("BLE 5.0 (NimBLE NUS) advertising started.");
+#endif
 }
 
 void setBleAdvertisingState(bool enable) {
@@ -1305,6 +1363,9 @@ void setBleAdvertisingState(bool enable) {
 
 void sendBleLine(const String& line) {
   if (!bleInitialized || !bleConnected || !bleTxChar) return;
+#if SG_BLE_REQUIRE_ENCRYPTION
+  if (!bleLinkEncrypted) return;
+#endif
   String framed = line + "\n";
   size_t total = framed.length();
   uint16_t mtu = bleNegotiatedMtu;

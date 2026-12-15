@@ -66,6 +66,8 @@ cp ESP32_HID_Console_LittleFS/secrets.example.h ESP32_HID_Console_LittleFS/secre
 ```
 
 > **Fail-closed**：固件不再回退到公开示例文件。未创建 `secrets.h` 将**编译失败**；`WEB_PASSWORD` / `SETUP_AP_PASS` 为空、少于 8 位或仍是示例值时，设备在运行时**拒绝全部 HTTP/WS/BLE 鉴权并禁用配网热点**（串口会打印指引）。
+>
+> **BLE 配对加密**：BLE 5.0 NUS 默认启用链路层配对加密（LE Secure Connections + Bonding），首次连接时手机/浏览器将弹出系统配对确认。
 
 编辑 `secrets.h`，将 `WEB_PASSWORD` 和 `SETUP_AP_PASS` 修改为你自己的密码：
 
