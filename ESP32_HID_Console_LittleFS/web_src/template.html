@@ -271,11 +271,11 @@
             <span class="badge" id="dropPeerBadge">对端未知</span>
           </div>
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-            <select id="dropUsbBaud" style="padding:5px 8px;border:1px solid var(--border);border-radius:8px;background:var(--bg-subtle);color:var(--text);font-size:12px" title="仅 USB 串口互传时生效">
-              <option value="921600" selected>USB 921600 bps</option>
-              <option value="1500000">USB 1500000 bps</option>
-              <option value="460800">USB 460800 bps</option>
-              <option value="115200">USB 115200 bps</option>
+            <select id="dropUsbBaud" style="padding:5px 8px;border:1px solid var(--border);border-radius:8px;background:var(--bg-subtle);color:var(--text);font-size:12px" title="仅 USB 串口互传时生效；115200 免重开串口零复位">
+              <option value="115200" selected>USB 115200 bps（免复位推荐）</option>
+              <option value="460800">USB 460800 bps（重开串口）</option>
+              <option value="921600">USB 921600 bps（重开串口）</option>
+              <option value="1500000">USB 1500000 bps（重开串口）</option>
             </select>
             <button class="btn btn-primary btn-sm" id="dropConnectBtn" onclick="dropConnect()">连接互传通道</button>
             <button class="btn btn-danger btn-sm hidden" id="dropDisconnectBtn" onclick="dropDisconnect()">断开互传</button>
@@ -286,7 +286,7 @@
           <div id="dropAlertText"></div>
         </div>
         <div class="muted" id="dropModeDesc">
-          直接复用当前页面的 BLE 5.0（独立特征值 6e400004/05，与控板并发零冲突）、Wi-Fi WebSocket（端口 81 /bridge，并发零冲突）或 USB Web Serial（同句柄自动切波特率，免开 SG-Drop.cmd），直连目标机 <code>sg_drop.py</code>。
+          直接复用当前页面的 BLE 5.0（独立特征值 6e400004/05，与控板并发零冲突）、Wi-Fi WebSocket（端口 81 /bridge，并发零冲突）或 USB Web Serial（默认 115200 原地零复位切换；需 921600 满速请用 BLE/Wi-Fi 或桌面 SG-Drop.cmd），直连目标机 <code>sg_drop.py</code>。
         </div>
       </div>
 

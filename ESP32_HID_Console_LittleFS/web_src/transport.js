@@ -102,10 +102,12 @@ class UsbTransport {
     this.writer = null;
     this.reader = null;
     this.reading = false;
+    this.currentBaud = 115200;
     this.rawBridgeMode = false;
     this.onRawBridgeBytes = null;
     this.onBridgeDisconnected = null;
     this._rawWriteChain = Promise.resolve();
+    this._textDecoder = new TextDecoder();
     this.onMessage = onMessage;
     this.onState = onState;
     this.onLog = onLog;
@@ -127,8 +129,10 @@ class UsbTransport {
     this.port = selected;
     try {
       await this.port.open({ baudRate: 115200 });
+      this.currentBaud = 115200;
       try { await this.port.setSignals({ dataTerminalReady: false, requestToSend: false }); } catch (_) {}
       this.framer.reset();
+      this._textDecoder = new TextDecoder();
       this.port.addEventListener("disconnect", this._onDisconnect);
       this.writer = this.port.writable.getWriter();
       this.reading = true;
@@ -197,14 +201,24 @@ class UsbTransport {
   }
   async enterRawBridge(baud, onBytes) {
     if (!this.port || !this.writer) throw new Error("请先连接 USB 串口");
+    const targetBaud = Number(baud) || 115200;
+    this.queue.clear("已切换至 USB SG-Drop 透传");
+    // 同波特率（默认 115200）原地切换字节路由，避免 Web Serial close/open 触发 CH343 DTR/RTS 复位
+    if (targetBaud === this.currentBaud && this.reading) {
+      this.onRawBridgeBytes = onBytes;
+      this._rawWriteChain = Promise.resolve();
+      this.rawBridgeMode = true;
+      this.onLog("USB 串口已原地切入 " + targetBaud + " bps 透传模式（免重开零复位）");
+      return;
+    }
     const savedPort = this.port;
     this.reading = false;
-    this.queue.clear("已切换至 USB SG-Drop 透传");
     if (this.reader) { try { await this.reader.cancel(); } catch (_) {} this.reader = null; }
     if (this.writer) { try { this.writer.releaseLock(); } catch (_) {} this.writer = null; }
     try { await savedPort.close(); } catch (_) {}
     await new Promise((r) => setTimeout(r, 80));
-    await savedPort.open({ baudRate: Number(baud) || 921600 });
+    await savedPort.open({ baudRate: targetBaud });
+    this.currentBaud = targetBaud;
     try { await savedPort.setSignals({ dataTerminalReady: false, requestToSend: false }); } catch (_) {}
     this.port = savedPort;
     this.rawBridgeMode = true;
@@ -212,25 +226,8 @@ class UsbTransport {
     this._rawWriteChain = Promise.resolve();
     this.writer = savedPort.writable.getWriter();
     this.reading = true;
-    this._rawReadLoop();
-    this.onLog("USB 串口已无缝切换至 " + (Number(baud) || 921600) + " bps 透传模式");
-  }
-  async _rawReadLoop() {
-    try {
-      this.reader = this.port.readable.getReader();
-      while (this.reading && this.rawBridgeMode) {
-        const { value, done } = await this.reader.read();
-        if (done) break;
-        if (value && value.length && this.onRawBridgeBytes) {
-          this.onRawBridgeBytes(new Uint8Array(value));
-        }
-      }
-    } catch (e) {
-      if (this.reading && this.rawBridgeMode) this.onLog("USB 透传读取异常：" + e.message);
-    } finally {
-      try { if (this.reader) this.reader.releaseLock(); } catch (_) {}
-      this.reader = null;
-    }
+    this._readLoop();
+    this.onLog("USB 串口已重开切换至 " + targetBaud + " bps 透传模式");
   }
   writeRawBridge(bytes) {
     if (!this.rawBridgeMode || !this.writer) return Promise.reject(new Error("USB 透传未就绪"));
@@ -245,18 +242,27 @@ class UsbTransport {
   async exitRawBridge(sendExitMagic = true) {
     if (!this.rawBridgeMode) return;
     const savedPort = this.port;
+    const stayInPlace = this.currentBaud === 115200 && this.reading && !!this.writer;
     this.onRawBridgeBytes = null;
     if (sendExitMagic && this.writer) {
       try {
-        // 等待固件静默窗口 (BRIDGE_EXIT_QUIET_MS = 600ms) 后发送退出魔术字
+        // 先排空在途写操作，再满足固件静默窗口 (BRIDGE_EXIT_QUIET_MS = 600ms) 后发退出魔术字
+        await this._rawWriteChain.catch(() => {});
         await new Promise((r) => setTimeout(r, 650));
         await this.writer.write(new TextEncoder().encode("SG_EXIT_BRIDGE_NOW!\n"));
         await new Promise((r) => setTimeout(r, 150));
       } catch (_) {}
     }
+    this._rawWriteChain = Promise.resolve();
+    if (stayInPlace) {
+      this.framer.reset();
+      this._textDecoder = new TextDecoder();
+      this.rawBridgeMode = false;
+      this.onLog("已退出透传并原地恢复 USB 115200 控制台（零复位）");
+      return;
+    }
     this.reading = false;
     this.rawBridgeMode = false;
-    this._rawWriteChain = Promise.resolve();
     if (this.reader) { try { await this.reader.cancel(); } catch (_) {} this.reader = null; }
     if (this.writer) { try { this.writer.releaseLock(); } catch (_) {} this.writer = null; }
     if (savedPort) {
@@ -268,16 +274,20 @@ class UsbTransport {
     }
   }
   async _readLoop() {
-    const dec = new TextDecoder();
     try {
       this.reader = this.port.readable.getReader();
       while (this.reading) {
         const { value, done } = await this.reader.read();
         if (done) break;
-        if (value) this.framer.push(dec.decode(value, { stream: true }));
+        if (!value || !value.length) continue;
+        if (this.rawBridgeMode) {
+          if (this.onRawBridgeBytes) this.onRawBridgeBytes(new Uint8Array(value));
+        } else {
+          this.framer.push(this._textDecoder.decode(value, { stream: true }));
+        }
       }
     } catch (e) {
-      if (this.reading) this.onLog("USB 读取异常：" + e.message);
+      if (this.reading) this.onLog(this.rawBridgeMode ? ("USB 透传读取异常：" + e.message) : ("USB 读取异常：" + e.message));
     } finally {
       try { if (this.reader) this.reader.releaseLock(); } catch (_) {}
       this.reader = null;

@@ -2637,7 +2637,7 @@ async function dropConnect() {
     return;
   }
   const mode = (IS_LOCAL || currentMode === "wifi") ? "ws" : currentMode;
-  const baud = Number($("dropUsbBaud")?.value || 921600);
+  const baud = Number($("dropUsbBaud")?.value || 115200);
   if ($("dropConnectBtn")) $("dropConnectBtn").disabled = true;
   showDropAlert("warn", "正在建立 SG-Drop 通道 (" + mode.toUpperCase() + ")", "正在通知开发板进入透传并与目标机握手...");
   try {
@@ -2654,13 +2654,16 @@ async function dropConnect() {
     dropInitializedList = true;
 
     const note = mode === "usb"
-      ? "USB 串口已切换 921600 bps 透传（互传完毕点「断开并恢复 USB 控板」即可秒回控制模式）。"
+      ? ("USB 串口已切换 " + baud + " bps 透传（" + (baud === 115200 ? "免重开串口零复位；" : "") + "互传完毕点「断开并恢复 USB 控板」即可秒回控制模式）。")
       : (mode === "ble" ? "BLE 5.0 独立特征值并发运行中，可同时切回工作台使用 HID 键鼠/宏。" : "Wi-Fi WebSocket /bridge 并发运行中，可同时切回工作台使用 HID 键鼠/宏。");
     showDropAlert("ok", "SG-Drop 已就绪 (" + mode.toUpperCase() + ")", note);
     dropStartPoll();
   } catch (e) {
     showDropAlert("err", "连接 SG-Drop 失败", e.message);
     onDropStateChange(false, mode);
+    if (mode === "usb" && usbTx.connected && !usbTx.rawBridgeMode) {
+      refreshBridgeStatus().catch(() => {});
+    }
   }
 }
 
@@ -2668,6 +2671,9 @@ async function dropDisconnect() {
   if (!dropClient) return;
   showDropAlert("warn", "正在断开 SG-Drop...", "正在释放透传通道...");
   await dropClient.disconnect(true);
+  if (currentMode === "usb" && usbTx.connected && !usbTx.rawBridgeMode) {
+    refreshBridgeStatus().catch(() => {});
+  }
   showDropAlert("ok", "已断开 SG-Drop", "透传通道已安全关闭。");
 }
 

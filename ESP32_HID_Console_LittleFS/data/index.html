@@ -638,11 +638,11 @@ body.l25-focus .container { max-width: 1080px; padding-top: 12px; }
             <span class="badge" id="dropPeerBadge">对端未知</span>
           </div>
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-            <select id="dropUsbBaud" style="padding:5px 8px;border:1px solid var(--border);border-radius:8px;background:var(--bg-subtle);color:var(--text);font-size:12px" title="仅 USB 串口互传时生效">
-              <option value="921600" selected>USB 921600 bps</option>
-              <option value="1500000">USB 1500000 bps</option>
-              <option value="460800">USB 460800 bps</option>
-              <option value="115200">USB 115200 bps</option>
+            <select id="dropUsbBaud" style="padding:5px 8px;border:1px solid var(--border);border-radius:8px;background:var(--bg-subtle);color:var(--text);font-size:12px" title="仅 USB 串口互传时生效；115200 免重开串口零复位">
+              <option value="115200" selected>USB 115200 bps（免复位推荐）</option>
+              <option value="460800">USB 460800 bps（重开串口）</option>
+              <option value="921600">USB 921600 bps（重开串口）</option>
+              <option value="1500000">USB 1500000 bps（重开串口）</option>
             </select>
             <button class="btn btn-primary btn-sm" id="dropConnectBtn" onclick="dropConnect()">连接互传通道</button>
             <button class="btn btn-danger btn-sm hidden" id="dropDisconnectBtn" onclick="dropDisconnect()">断开互传</button>
@@ -653,7 +653,7 @@ body.l25-focus .container { max-width: 1080px; padding-top: 12px; }
           <div id="dropAlertText"></div>
         </div>
         <div class="muted" id="dropModeDesc">
-          直接复用当前页面的 BLE 5.0（独立特征值 6e400004/05，与控板并发零冲突）、Wi-Fi WebSocket（端口 81 /bridge，并发零冲突）或 USB Web Serial（同句柄自动切波特率，免开 SG-Drop.cmd），直连目标机 <code>sg_drop.py</code>。
+          直接复用当前页面的 BLE 5.0（独立特征值 6e400004/05，与控板并发零冲突）、Wi-Fi WebSocket（端口 81 /bridge，并发零冲突）或 USB Web Serial（默认 115200 原地零复位切换；需 921600 满速请用 BLE/Wi-Fi 或桌面 SG-Drop.cmd），直连目标机 <code>sg_drop.py</code>。
         </div>
       </div>
 
@@ -1350,7 +1350,7 @@ body.l25-focus .container { max-width: 1080px; padding-top: 12px; }
   </footer>
 
   <script>
-    const WEB_VERSION = "2026-12-15-local-v12.5";
+    const WEB_VERSION = "2026-12-17-local-v12.5";
     const TARGET_MODE = "local";
     // ===================== Shared Codec, Presets & SGBOX (AES-256-GCM) =====================
 const MAX_B64_PICK_BYTES = 2 * 1024 * 1024;
@@ -2120,10 +2120,12 @@ class UsbTransport {
     this.writer = null;
     this.reader = null;
     this.reading = false;
+    this.currentBaud = 115200;
     this.rawBridgeMode = false;
     this.onRawBridgeBytes = null;
     this.onBridgeDisconnected = null;
     this._rawWriteChain = Promise.resolve();
+    this._textDecoder = new TextDecoder();
     this.onMessage = onMessage;
     this.onState = onState;
     this.onLog = onLog;
@@ -2145,8 +2147,10 @@ class UsbTransport {
     this.port = selected;
     try {
       await this.port.open({ baudRate: 115200 });
+      this.currentBaud = 115200;
       try { await this.port.setSignals({ dataTerminalReady: false, requestToSend: false }); } catch (_) {}
       this.framer.reset();
+      this._textDecoder = new TextDecoder();
       this.port.addEventListener("disconnect", this._onDisconnect);
       this.writer = this.port.writable.getWriter();
       this.reading = true;
@@ -2215,14 +2219,24 @@ class UsbTransport {
   }
   async enterRawBridge(baud, onBytes) {
     if (!this.port || !this.writer) throw new Error("请先连接 USB 串口");
+    const targetBaud = Number(baud) || 115200;
+    this.queue.clear("已切换至 USB SG-Drop 透传");
+    // 同波特率（默认 115200）原地切换字节路由，避免 Web Serial close/open 触发 CH343 DTR/RTS 复位
+    if (targetBaud === this.currentBaud && this.reading) {
+      this.onRawBridgeBytes = onBytes;
+      this._rawWriteChain = Promise.resolve();
+      this.rawBridgeMode = true;
+      this.onLog("USB 串口已原地切入 " + targetBaud + " bps 透传模式（免重开零复位）");
+      return;
+    }
     const savedPort = this.port;
     this.reading = false;
-    this.queue.clear("已切换至 USB SG-Drop 透传");
     if (this.reader) { try { await this.reader.cancel(); } catch (_) {} this.reader = null; }
     if (this.writer) { try { this.writer.releaseLock(); } catch (_) {} this.writer = null; }
     try { await savedPort.close(); } catch (_) {}
     await new Promise((r) => setTimeout(r, 80));
-    await savedPort.open({ baudRate: Number(baud) || 921600 });
+    await savedPort.open({ baudRate: targetBaud });
+    this.currentBaud = targetBaud;
     try { await savedPort.setSignals({ dataTerminalReady: false, requestToSend: false }); } catch (_) {}
     this.port = savedPort;
     this.rawBridgeMode = true;
@@ -2230,25 +2244,8 @@ class UsbTransport {
     this._rawWriteChain = Promise.resolve();
     this.writer = savedPort.writable.getWriter();
     this.reading = true;
-    this._rawReadLoop();
-    this.onLog("USB 串口已无缝切换至 " + (Number(baud) || 921600) + " bps 透传模式");
-  }
-  async _rawReadLoop() {
-    try {
-      this.reader = this.port.readable.getReader();
-      while (this.reading && this.rawBridgeMode) {
-        const { value, done } = await this.reader.read();
-        if (done) break;
-        if (value && value.length && this.onRawBridgeBytes) {
-          this.onRawBridgeBytes(new Uint8Array(value));
-        }
-      }
-    } catch (e) {
-      if (this.reading && this.rawBridgeMode) this.onLog("USB 透传读取异常：" + e.message);
-    } finally {
-      try { if (this.reader) this.reader.releaseLock(); } catch (_) {}
-      this.reader = null;
-    }
+    this._readLoop();
+    this.onLog("USB 串口已重开切换至 " + targetBaud + " bps 透传模式");
   }
   writeRawBridge(bytes) {
     if (!this.rawBridgeMode || !this.writer) return Promise.reject(new Error("USB 透传未就绪"));
@@ -2263,18 +2260,27 @@ class UsbTransport {
   async exitRawBridge(sendExitMagic = true) {
     if (!this.rawBridgeMode) return;
     const savedPort = this.port;
+    const stayInPlace = this.currentBaud === 115200 && this.reading && !!this.writer;
     this.onRawBridgeBytes = null;
     if (sendExitMagic && this.writer) {
       try {
-        // 等待固件静默窗口 (BRIDGE_EXIT_QUIET_MS = 600ms) 后发送退出魔术字
+        // 先排空在途写操作，再满足固件静默窗口 (BRIDGE_EXIT_QUIET_MS = 600ms) 后发退出魔术字
+        await this._rawWriteChain.catch(() => {});
         await new Promise((r) => setTimeout(r, 650));
         await this.writer.write(new TextEncoder().encode("SG_EXIT_BRIDGE_NOW!\n"));
         await new Promise((r) => setTimeout(r, 150));
       } catch (_) {}
     }
+    this._rawWriteChain = Promise.resolve();
+    if (stayInPlace) {
+      this.framer.reset();
+      this._textDecoder = new TextDecoder();
+      this.rawBridgeMode = false;
+      this.onLog("已退出透传并原地恢复 USB 115200 控制台（零复位）");
+      return;
+    }
     this.reading = false;
     this.rawBridgeMode = false;
-    this._rawWriteChain = Promise.resolve();
     if (this.reader) { try { await this.reader.cancel(); } catch (_) {} this.reader = null; }
     if (this.writer) { try { this.writer.releaseLock(); } catch (_) {} this.writer = null; }
     if (savedPort) {
@@ -2286,16 +2292,20 @@ class UsbTransport {
     }
   }
   async _readLoop() {
-    const dec = new TextDecoder();
     try {
       this.reader = this.port.readable.getReader();
       while (this.reading) {
         const { value, done } = await this.reader.read();
         if (done) break;
-        if (value) this.framer.push(dec.decode(value, { stream: true }));
+        if (!value || !value.length) continue;
+        if (this.rawBridgeMode) {
+          if (this.onRawBridgeBytes) this.onRawBridgeBytes(new Uint8Array(value));
+        } else {
+          this.framer.push(this._textDecoder.decode(value, { stream: true }));
+        }
       }
     } catch (e) {
-      if (this.reading) this.onLog("USB 读取异常：" + e.message);
+      if (this.reading) this.onLog(this.rawBridgeMode ? ("USB 透传读取异常：" + e.message) : ("USB 读取异常：" + e.message));
     } finally {
       try { if (this.reader) this.reader.releaseLock(); } catch (_) {}
       this.reader = null;
@@ -2995,7 +3005,7 @@ class SgDropClient {
     }
   }
 
-  async connect(mode, baud = 921600) {
+  async connect(mode, baud = 115200) {
     await this.disconnect(false);
     this.bytesTx = 0;
     this.bytesRx = 0;
@@ -3008,6 +3018,7 @@ class SgDropClient {
     this.rxBuf = [];
     this.reasmChunks = [];
     this.sendMsgChain = Promise.resolve();
+    let usbTargetBaud = Number(baud) || 115200;
 
     if (mode === "ble") {
       if (!this.bleTx.connected) throw new Error("请先连接 BLE 5.0 设备");
@@ -3020,6 +3031,10 @@ class SgDropClient {
 
       const resp = await this.bleTx.send({ type: "bridge_start", mode: "ble" });
       if (resp && resp.ok === false) throw new Error("开启 BLE 透传失败：" + (resp.msg || "error"));
+      if (resp && resp.usbCdcConnected === false) {
+        await this.bleTx.send({ type: "bridge_stop" }).catch(() => {});
+        throw new Error("开发板 OTG CDC 显示「目标机未打开」，请检查开发板 OTG 线缆及目标机（L25）的 sg-duck-bridge 服务");
+      }
 
       this.linkMode = "ble";
       this.active = true;
@@ -3029,20 +3044,27 @@ class SgDropClient {
       };
     } else if (mode === "usb") {
       if (!this.usbTx.connected) throw new Error("请先连接 USB 串口");
-      const targetBaud = Number(baud) || 921600;
-      this.maxFramePayload = 768;
+      usbTargetBaud = Number(baud) || 115200;
+      const highSpeed = usbTargetBaud >= 460800;
+      this.maxFramePayload = highSpeed ? 768 : 512;
       this.windowSize = 4;
-      this.retxMs = 260;
-      this.uploadChunkSize = 64 * 1024;
-      this.downloadChunkSize = 64 * 1024;
+      this.retxMs = highSpeed ? 260 : 450;
+      this.uploadChunkSize = highSpeed ? 64 * 1024 : 32 * 1024;
+      this.downloadChunkSize = highSpeed ? 64 * 1024 : 32 * 1024;
 
-      const resp = await this.usbTx.send({ type: "bridge_start", mode: "uart", baud: targetBaud, save: false });
+      const resp = await this.usbTx.send({ type: "bridge_start", mode: "uart", baud: usbTargetBaud, save: false });
       if (resp && resp.ok === false) throw new Error("开启 USB 透传失败：" + (resp.msg || "error"));
-      // 等待固件 45ms 后完成波特率切换
+      // 等待固件 45ms 后完成透传切换
       await new Promise((r) => setTimeout(r, 90));
+      if (resp && resp.usbCdcConnected === false) {
+        // 固件已计划切入透传，主动发送退出魔术字拉回控制台再报错，避免串口卡在透传态
+        await this.usbTx.enterRawBridge(usbTargetBaud, () => {});
+        await this.usbTx.exitRawBridge(true);
+        throw new Error("开发板 OTG CDC 显示「目标机未打开」，请检查开发板 OTG 线缆及目标机（L25）的 sg-duck-bridge 服务");
+      }
       this.linkMode = "usb";
       this.active = true;
-      await this.usbTx.enterRawBridge(targetBaud, (b) => this._onRawBytes(b));
+      await this.usbTx.enterRawBridge(usbTargetBaud, (b) => this._onRawBytes(b));
       this.usbTx.onBridgeDisconnected = () => {
         if (this.active && this.linkMode === "usb") this.disconnect(false);
       };
@@ -3056,6 +3078,10 @@ class SgDropClient {
 
       const resp = await this.wifiTx.send({ type: "bridge_start", mode: "ws" });
       if (resp && resp.ok === false) throw new Error("开启 Wi-Fi WS 透传失败：" + (resp.msg || "error"));
+      if (resp && resp.usbCdcConnected === false) {
+        await this.wifiTx.send({ type: "bridge_stop" }).catch(() => {});
+        throw new Error("开发板 OTG CDC 显示「目标机未打开」，请检查开发板 OTG 线缆及目标机（L25）的 sg-duck-bridge 服务");
+      }
       const wsUrl = this.wifiTx.getBridgeWsUrl(resp?.wsToken || "");
       if (!wsUrl) throw new Error("无法构建 WebSocket 桥接地址，请先填写开发板 IP 与鉴权密码");
 
@@ -3119,6 +3145,9 @@ class SgDropClient {
     const ok = await this._handshake(mode === "ble" ? 7500 : 5500);
     if (!ok) {
       await this.disconnect(true);
+      if (mode === "usb" && usbTargetBaud !== 115200) {
+        throw new Error("未收到目标机握手响应：Web Serial 切换 " + usbTargetBaud + " bps 重开 CH343 串口可能触发 ESP32-S3 复位，建议改用 USB 115200（免复位）、BLE 5.0 / Wi-Fi 或桌面 SG-Drop.cmd");
+      }
       throw new Error("未收到目标机握手响应，请确认目标机（L25）已运行 sg-duck-bridge 且已开放 drop 服务");
     }
     this.onLog("SG-Drop (" + mode.toUpperCase() + ") 握手成功");
@@ -6053,7 +6082,7 @@ async function dropConnect() {
     return;
   }
   const mode = (IS_LOCAL || currentMode === "wifi") ? "ws" : currentMode;
-  const baud = Number($("dropUsbBaud")?.value || 921600);
+  const baud = Number($("dropUsbBaud")?.value || 115200);
   if ($("dropConnectBtn")) $("dropConnectBtn").disabled = true;
   showDropAlert("warn", "正在建立 SG-Drop 通道 (" + mode.toUpperCase() + ")", "正在通知开发板进入透传并与目标机握手...");
   try {
@@ -6070,13 +6099,16 @@ async function dropConnect() {
     dropInitializedList = true;
 
     const note = mode === "usb"
-      ? "USB 串口已切换 921600 bps 透传（互传完毕点「断开并恢复 USB 控板」即可秒回控制模式）。"
+      ? ("USB 串口已切换 " + baud + " bps 透传（" + (baud === 115200 ? "免重开串口零复位；" : "") + "互传完毕点「断开并恢复 USB 控板」即可秒回控制模式）。")
       : (mode === "ble" ? "BLE 5.0 独立特征值并发运行中，可同时切回工作台使用 HID 键鼠/宏。" : "Wi-Fi WebSocket /bridge 并发运行中，可同时切回工作台使用 HID 键鼠/宏。");
     showDropAlert("ok", "SG-Drop 已就绪 (" + mode.toUpperCase() + ")", note);
     dropStartPoll();
   } catch (e) {
     showDropAlert("err", "连接 SG-Drop 失败", e.message);
     onDropStateChange(false, mode);
+    if (mode === "usb" && usbTx.connected && !usbTx.rawBridgeMode) {
+      refreshBridgeStatus().catch(() => {});
+    }
   }
 }
 
@@ -6084,6 +6116,9 @@ async function dropDisconnect() {
   if (!dropClient) return;
   showDropAlert("warn", "正在断开 SG-Drop...", "正在释放透传通道...");
   await dropClient.disconnect(true);
+  if (currentMode === "usb" && usbTx.connected && !usbTx.rawBridgeMode) {
+    refreshBridgeStatus().catch(() => {});
+  }
   showDropAlert("ok", "已断开 SG-Drop", "透传通道已安全关闭。");
 }
 

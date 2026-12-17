@@ -367,7 +367,7 @@ class SgDropClient {
     }
   }
 
-  async connect(mode, baud = 921600) {
+  async connect(mode, baud = 115200) {
     await this.disconnect(false);
     this.bytesTx = 0;
     this.bytesRx = 0;
@@ -380,6 +380,7 @@ class SgDropClient {
     this.rxBuf = [];
     this.reasmChunks = [];
     this.sendMsgChain = Promise.resolve();
+    let usbTargetBaud = Number(baud) || 115200;
 
     if (mode === "ble") {
       if (!this.bleTx.connected) throw new Error("请先连接 BLE 5.0 设备");
@@ -392,6 +393,10 @@ class SgDropClient {
 
       const resp = await this.bleTx.send({ type: "bridge_start", mode: "ble" });
       if (resp && resp.ok === false) throw new Error("开启 BLE 透传失败：" + (resp.msg || "error"));
+      if (resp && resp.usbCdcConnected === false) {
+        await this.bleTx.send({ type: "bridge_stop" }).catch(() => {});
+        throw new Error("开发板 OTG CDC 显示「目标机未打开」，请检查开发板 OTG 线缆及目标机（L25）的 sg-duck-bridge 服务");
+      }
 
       this.linkMode = "ble";
       this.active = true;
@@ -401,20 +406,27 @@ class SgDropClient {
       };
     } else if (mode === "usb") {
       if (!this.usbTx.connected) throw new Error("请先连接 USB 串口");
-      const targetBaud = Number(baud) || 921600;
-      this.maxFramePayload = 768;
+      usbTargetBaud = Number(baud) || 115200;
+      const highSpeed = usbTargetBaud >= 460800;
+      this.maxFramePayload = highSpeed ? 768 : 512;
       this.windowSize = 4;
-      this.retxMs = 260;
-      this.uploadChunkSize = 64 * 1024;
-      this.downloadChunkSize = 64 * 1024;
+      this.retxMs = highSpeed ? 260 : 450;
+      this.uploadChunkSize = highSpeed ? 64 * 1024 : 32 * 1024;
+      this.downloadChunkSize = highSpeed ? 64 * 1024 : 32 * 1024;
 
-      const resp = await this.usbTx.send({ type: "bridge_start", mode: "uart", baud: targetBaud, save: false });
+      const resp = await this.usbTx.send({ type: "bridge_start", mode: "uart", baud: usbTargetBaud, save: false });
       if (resp && resp.ok === false) throw new Error("开启 USB 透传失败：" + (resp.msg || "error"));
-      // 等待固件 45ms 后完成波特率切换
+      // 等待固件 45ms 后完成透传切换
       await new Promise((r) => setTimeout(r, 90));
+      if (resp && resp.usbCdcConnected === false) {
+        // 固件已计划切入透传，主动发送退出魔术字拉回控制台再报错，避免串口卡在透传态
+        await this.usbTx.enterRawBridge(usbTargetBaud, () => {});
+        await this.usbTx.exitRawBridge(true);
+        throw new Error("开发板 OTG CDC 显示「目标机未打开」，请检查开发板 OTG 线缆及目标机（L25）的 sg-duck-bridge 服务");
+      }
       this.linkMode = "usb";
       this.active = true;
-      await this.usbTx.enterRawBridge(targetBaud, (b) => this._onRawBytes(b));
+      await this.usbTx.enterRawBridge(usbTargetBaud, (b) => this._onRawBytes(b));
       this.usbTx.onBridgeDisconnected = () => {
         if (this.active && this.linkMode === "usb") this.disconnect(false);
       };
@@ -428,6 +440,10 @@ class SgDropClient {
 
       const resp = await this.wifiTx.send({ type: "bridge_start", mode: "ws" });
       if (resp && resp.ok === false) throw new Error("开启 Wi-Fi WS 透传失败：" + (resp.msg || "error"));
+      if (resp && resp.usbCdcConnected === false) {
+        await this.wifiTx.send({ type: "bridge_stop" }).catch(() => {});
+        throw new Error("开发板 OTG CDC 显示「目标机未打开」，请检查开发板 OTG 线缆及目标机（L25）的 sg-duck-bridge 服务");
+      }
       const wsUrl = this.wifiTx.getBridgeWsUrl(resp?.wsToken || "");
       if (!wsUrl) throw new Error("无法构建 WebSocket 桥接地址，请先填写开发板 IP 与鉴权密码");
 
@@ -491,6 +507,9 @@ class SgDropClient {
     const ok = await this._handshake(mode === "ble" ? 7500 : 5500);
     if (!ok) {
       await this.disconnect(true);
+      if (mode === "usb" && usbTargetBaud !== 115200) {
+        throw new Error("未收到目标机握手响应：Web Serial 切换 " + usbTargetBaud + " bps 重开 CH343 串口可能触发 ESP32-S3 复位，建议改用 USB 115200（免复位）、BLE 5.0 / Wi-Fi 或桌面 SG-Drop.cmd");
+      }
       throw new Error("未收到目标机握手响应，请确认目标机（L25）已运行 sg-duck-bridge 且已开放 drop 服务");
     }
     this.onLog("SG-Drop (" + mode.toUpperCase() + ") 握手成功");
